@@ -729,9 +729,9 @@ extension View {
     @ViewBuilder func adaptiveDuoFullscreenChrome(
         isHidden: Bool, statusBarHidden: Bool? = nil, persistentOverlaysHidden: Bool? = nil
     ) -> some View {
-        let effectiveStatusBarHidden = statusBarHidden ?? isHidden
         let effectiveOverlaysHidden = persistentOverlaysHidden ?? isHidden
         #if HAS_IOS27_SDK
+        let effectiveStatusBarHidden = statusBarHidden ?? isHidden
         if #available(iOS 27.1, *) {
             self.toolbarVerticalBehavior(isHidden ? .disabled : .automatic)
                 .toolbarVisibility(effectiveStatusBarHidden ? .hidden : .automatic, for: .statusBar)
@@ -743,12 +743,7 @@ extension View {
             self.persistentSystemOverlays(effectiveOverlaysHidden ? .hidden : .visible)
         }
         #else
-        if #available(iOS 27.0, *) {
-            self.toolbarVisibility(effectiveStatusBarHidden ? .hidden : .automatic, for: .statusBar)
-                .persistentSystemOverlays(effectiveOverlaysHidden ? .hidden : .visible)
-        } else {
-            self.persistentSystemOverlays(effectiveOverlaysHidden ? .hidden : .visible)
-        }
+        self.persistentSystemOverlays(effectiveOverlaysHidden ? .hidden : .visible)
         #endif
     }
 }
