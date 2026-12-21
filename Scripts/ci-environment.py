@@ -24,7 +24,7 @@ def parse_xcode_version(output: str) -> tuple[int, ...]:
 
 
 def supported_xcode(version: tuple[int, ...]) -> bool:
-    return version[0] == 26 and version >= MINIMUM_XCODE
+    return version >= MINIMUM_XCODE
 
 
 def select_simulator(payload: dict) -> tuple[str, str]:
@@ -37,7 +37,7 @@ def select_simulator(payload: dict) -> tuple[str, str]:
         if not match:
             continue
         version = tuple(int(part) for part in match.group(1).split("-"))
-        if version[0] != 26 or version < MINIMUM_IOS:
+        if version < MINIMUM_IOS:
             continue
         for device in devices:
             name = device.get("name", "")
@@ -49,7 +49,7 @@ def select_simulator(payload: dict) -> tuple[str, str]:
             candidates.append((version, name == "iPhone 17", name, udid))
     if not candidates:
         raise RuntimeError(
-            "No available iPhone simulator running iOS 26.1+ within iOS 26. "
+            "No available iPhone simulator running iOS 26.1+. "
             "Inspect the runner inventory; this helper never creates simulators."
         )
     version, _, name, udid = max(candidates)
@@ -96,7 +96,7 @@ def select_xcode() -> None:
         if supported_xcode(version):
             candidates.append((version, str(path)))
     if not candidates:
-        raise RuntimeError("Xcode 26.5 or a newer Xcode 26 release is required")
+        raise RuntimeError("Xcode 26.5 or newer is required")
     version, path = max(candidates)
     append_environment("GITHUB_ENV", {
         "DEVELOPER_DIR": path,

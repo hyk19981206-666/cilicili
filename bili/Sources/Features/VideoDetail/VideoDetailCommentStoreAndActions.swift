@@ -486,10 +486,12 @@ nonisolated struct VideoDetailCommentsRenderChangeSignature: Equatable {
     var inputDisable: Bool { snapshot.inputDisable }
     var inputDisableText: String? { snapshot.inputDisableText }
     func commentsLoadTaskID(autoLoads: Bool) -> String {
-        [
-            detail?.aid.map(String.init) ?? "aid-", detail?.bvid ?? "", detail?.cid.map(String.init) ?? "cid-",
-            detail?.pgcEpisodeID.map { "ep\($0)" } ?? "ep-", String(autoLoads),
-        ].joined(separator: "|")
+        let aidPart = detail?.aid.map(String.init) ?? "aid-"
+        let bvidPart = detail?.bvid ?? ""
+        let cidPart = detail?.cid.map(String.init) ?? "cid-"
+        let epPart = detail?.pgcEpisodeID.map { "ep\($0)" } ?? "ep-"
+        let autoPart = String(autoLoads)
+        return [aidPart, bvidPart, cidPart, epPart, autoPart].joined(separator: "|")
     }
     func updateSnapshot(_ transform: (inout VideoDetailCommentsRenderSnapshot) -> Void) {
         var next = deferredSnapshot.pendingOrNil ?? snapshot
