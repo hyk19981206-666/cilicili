@@ -2084,6 +2084,7 @@ private struct AppSplitCommentsSheetConfigurator: UIViewControllerRepresentable 
                     sheet.largestUndimmedDetentIdentifier = targetUndimmedID
                 }
             }
+            #if HAS_IOS27_SDK
             if #available(iOS 27.0, *) {
                 if sheet.sourceView != nil {
                     sheet.sourceView = nil
@@ -2096,6 +2097,11 @@ private struct AppSplitCommentsSheetConfigurator: UIViewControllerRepresentable 
             } else if let anchorView, anchorView.window != nil, sheet.sourceView !== anchorView {
                 sheet.sourceView = anchorView
             }
+            #else
+            if let anchorView, anchorView.window != nil, sheet.sourceView !== anchorView {
+                sheet.sourceView = anchorView
+            }
+            #endif
             if let resolvedHeight, resolvedHeight > 0 {
                 if abs(presentedVC.preferredContentSize.width - clampedWidth) > 0.5
                     || abs(presentedVC.preferredContentSize.height - resolvedHeight) > 0.5
@@ -2255,11 +2261,15 @@ private struct AppSplitCommentsSheetPresentationModifier: ViewModifier {
                 .frame(width: 0, height: 0)
                 .allowsHitTesting(false)
             }
+        #if HAS_IOS27_SDK
         if #available(iOS 27.0, *) {
             configured.presentationPlacement(.trailing)
         } else {
             configured
         }
+        #else
+        configured
+        #endif
     }
 }
 
@@ -2318,11 +2328,15 @@ private struct AppSplitPlayerSheetPresentationModifier: ViewModifier {
             .onAppear {
                 selectedDetent = spec.restingDetent
             }
+        #if HAS_IOS27_SDK
         if #available(iOS 27.0, *) {
             configured.presentationPlacement(.leading)
         } else {
             configured
         }
+        #else
+        configured
+        #endif
     }
 }
 

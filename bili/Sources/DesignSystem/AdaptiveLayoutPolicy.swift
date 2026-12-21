@@ -731,6 +731,7 @@ extension View {
     ) -> some View {
         let effectiveStatusBarHidden = statusBarHidden ?? isHidden
         let effectiveOverlaysHidden = persistentOverlaysHidden ?? isHidden
+        #if HAS_IOS27_SDK
         if #available(iOS 27.1, *) {
             self.toolbarVerticalBehavior(isHidden ? .disabled : .automatic)
                 .toolbarVisibility(effectiveStatusBarHidden ? .hidden : .automatic, for: .statusBar)
@@ -741,5 +742,13 @@ extension View {
         } else {
             self.persistentSystemOverlays(effectiveOverlaysHidden ? .hidden : .visible)
         }
+        #else
+        if #available(iOS 27.0, *) {
+            self.toolbarVisibility(effectiveStatusBarHidden ? .hidden : .automatic, for: .statusBar)
+                .persistentSystemOverlays(effectiveOverlaysHidden ? .hidden : .visible)
+        } else {
+            self.persistentSystemOverlays(effectiveOverlaysHidden ? .hidden : .visible)
+        }
+        #endif
     }
 }

@@ -18,6 +18,22 @@ BUNDLE_IDENTIFIER="${UNSIGNED_IPA_BUNDLE_IDENTIFIER:-com.rayc.cilicili}"
 mkdir -p "$EXPORT_DIR" "$LOG_DIR"
 
 echo "Building Release (unsigned, device, bundle ID: $BUNDLE_IDENTIFIER) ..."
+SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo "")"
+SDK_MAJOR="${SDK_VERSION%%.*}"
+typeset -a EXTRA_XCODEBUILD_ARGS=()
+case "$SDK_MAJOR" in
+  ''|*[!0-9]*)
+    echo "Detected iPhoneOS SDK ${SDK_VERSION:-unknown} (< 27); building without HAS_IOS27_SDK"
+    ;;
+  *)
+    if (( SDK_MAJOR >= 27 )); then
+      EXTRA_XCODEBUILD_ARGS+=('OTHER_SWIFT_FLAGS=$(inherited) -DHAS_IOS27_SDK')
+      echo "Detected iPhoneOS SDK $SDK_VERSION (>= 27); enabling HAS_IOS27_SDK"
+    else
+      echo "Detected iPhoneOS SDK $SDK_VERSION (< 27); building without HAS_IOS27_SDK"
+    fi
+    ;;
+esac
 if ! xcodebuild build \
     -project "$ROOT_DIR/bili.xcodeproj" \
     -scheme bili \
@@ -30,7 +46,8 @@ if ! xcodebuild build \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGNING_ALLOWED=NO \
     AD_HOC_CODE_SIGNING_ALLOWED=YES \
-    ENABLE_DEBUG_DYLIB=NO > "$LOG_PATH" 2>&1; then
+    ENABLE_DEBUG_DYLIB=NO \
+    "${EXTRA_XCODEBUILD_ARGS[@]}" > "$LOG_PATH" 2>&1; then
   echo "Build failed. Log: $LOG_PATH" >&2
   tail -120 "$LOG_PATH" >&2
   exit 1

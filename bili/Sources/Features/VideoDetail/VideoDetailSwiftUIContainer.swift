@@ -2592,7 +2592,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
             [weak self] _ in
             self?.syncNavigationBarTouchPassthrough()
             self?.syncPortraitFeedDarkBarAppearance()
+            #if HAS_IOS27_SDK
             if #available(iOS 27.1, *) { self?.setNeedsUpdateOfVerticalBarConfiguration() }
+            #endif
         }.store(in: &cancellables)
         viewModel.portraitFeedTopToolbarModel.$isPortraitFeedActive.removeDuplicates().receive(on: RunLoop.main).sink {
             [weak self] isActive in
@@ -2600,7 +2602,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
             self.reconcileTransparentNavigationBarSafeAreaIfNeeded()
             self.syncNavigationBarTouchPassthrough()
             self.syncPortraitFeedDarkBarAppearance()
+            #if HAS_IOS27_SDK
             if #available(iOS 27.1, *) { self.setNeedsUpdateOfVerticalBarConfiguration() }
+            #endif
             if !isActive, self.isViewActive {
                 self.contentController.contentModel.contentState.sheetDriver.refreshBottomEdgeBindings(force: true)
             }
@@ -2615,7 +2619,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
                         for: self.view.bounds.size, isLandscapeFullscreen: self.rotationCoordinator.layoutLandscape))
             }
             self.setNeedsStatusBarAppearanceUpdate()
+            #if HAS_IOS27_SDK
             if #available(iOS 27.1, *) { self.setNeedsUpdateOfVerticalBarConfiguration() }
+            #endif
         }.store(in: &cancellables)
         contentController.contentModel.$videoAspectRatio
             .map { $0 < 0.9 }
@@ -2773,6 +2779,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     override var prefersHomeIndicatorAutoHidden: Bool { isImmersivePlayback }
     override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { isImmersivePlayback ? .bottom : [] }
+    #if HAS_IOS27_SDK
     @available(iOS 27.1, *) override var preferredVerticalBarBehavior: UIVerticalBarBehavior {
         let allowsPortraitFeedVerticalBar = PortraitFeedChromePolicy.allowsDuoVerticalBar(
             isPortraitFeedPresentationActive: isPortraitFeedPresentationActive,
@@ -2788,6 +2795,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
         return .automatic
     }
+    #endif
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
@@ -2829,9 +2837,11 @@ struct VideoRotationFrameReportFloatingWindow: View {
             setImmersivePlayback(
                 shouldUseImmersiveChrome(for: view.bounds.size, isLandscapeFullscreen: resolvedLandscapeForRecovery))
         }
+        #if HAS_IOS27_SDK
         if #available(iOS 27.1, *), isPortraitFeedPresentationActive {
             setNeedsUpdateOfVerticalBarConfiguration()
         }
+        #endif
     }
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
@@ -2897,9 +2907,11 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
         updateOrientationLock()
         reconcileTransparentNavigationBarSafeAreaIfNeeded()
+        #if HAS_IOS27_SDK
         if #available(iOS 27.1, *), isPortraitFeedPresentationActive {
             setNeedsUpdateOfVerticalBarConfiguration()
         }
+        #endif
         awaitsSystemBackTransitionCompletion = false
         contentController.setSystemBackGestureActive(false)
         restoreSystemBackGestures()
@@ -3221,9 +3233,11 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 if statusBarChanged { self?.setNeedsStatusBarAppearanceUpdate() }
                 self?.setNeedsUpdateOfHomeIndicatorAutoHidden()
                 self?.setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+                #if HAS_IOS27_SDK
                 if #available(iOS 27.1, *), self?.isPortraitFeedPresentationActive == true {
                     self?.setNeedsUpdateOfVerticalBarConfiguration()
                 }
+                #endif
                 self?.contentController.view.layoutIfNeeded()
             },
             completion: { [weak self] _ in
@@ -3246,9 +3260,11 @@ struct VideoRotationFrameReportFloatingWindow: View {
                     }
                     self.setNeedsUpdateOfHomeIndicatorAutoHidden()
                     self.setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+                    #if HAS_IOS27_SDK
                     if #available(iOS 27.1, *), self.isPortraitFeedPresentationActive {
                         self.setNeedsUpdateOfVerticalBarConfiguration()
                     }
+                    #endif
                 }
             })
     }
@@ -3442,7 +3458,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
         setNeedsUpdateOfHomeIndicatorAutoHidden()
         setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+        #if HAS_IOS27_SDK
         if #available(iOS 27.1, *) { setNeedsUpdateOfVerticalBarConfiguration() }
+        #endif
     }
     private func bindApplicationLifecycleForRotationRecovery() {
         NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification).sink { [weak self] _ in

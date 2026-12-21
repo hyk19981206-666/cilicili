@@ -333,13 +333,15 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
                     continue
                 }
                 let unselected = appTab.tabBarIconImage(isSelected: false)
-                let selected = appTab.tabBarIconImage(isSelected: true)
                 if uiTab.image !== unselected {
                     uiTab.image = unselected
                 }
+                #if HAS_IOS27_SDK
+                let selected = appTab.tabBarIconImage(isSelected: true)
                 if uiTab.selectedImage !== selected {
                     uiTab.selectedImage = selected
                 }
+                #endif
             }
             if tabBar.overrideUserInterfaceStyle != targetStyle {
                 UIView.performWithoutAnimation {
