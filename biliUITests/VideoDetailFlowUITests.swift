@@ -771,6 +771,20 @@ final class VideoDetailFlowUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [revealed], timeout: 3), .completed)
         XCTAssertEqual(playerFrame.frame.height, initialPlayerFrame.height, accuracy: 1)
     }
+    @MainActor func testPortraitFullscreenRightSwipeReturnsToSameDetail() {
+        let app = launchVideoDetail(extraArguments: ["--ui-test-video-portrait"])
+        let picker = element("video.detail.toolbar-picker", in: app).firstMatch
+        revealPlayerControls(in: app)
+        XCTAssertTrue(waitForVisiblePlayerControl(in: app, { fullscreenControl(in: app) }, timeout: 5))
+        tapPlayerControl(fullscreenControl(in: app), in: app)
+        XCTAssertTrue(picker.waitForNonExistence(timeout: 5))
+        let window = app.windows.firstMatch
+        XCTAssertGreaterThan(window.frame.height, window.frame.width)
+        let start = window.coordinate(withNormalizedOffset: CGVector(dx: 0.13, dy: 0.48))
+        start.press(forDuration: 0.05, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.48)))
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any)["ui.videoDetail.playerFrame"].firstMatch.waitForExistence(timeout: 5))
+    }
     @MainActor func testVideoDetailPlayerFullscreenRoundTripKeepsDetailShellMounted() {
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()

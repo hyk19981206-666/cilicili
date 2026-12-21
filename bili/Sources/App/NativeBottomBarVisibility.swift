@@ -12,14 +12,16 @@ extension View {
     @ViewBuilder func coordinatesRootTabBarTransitions(
         isDetailPresented: Bool, isEnabled: Bool = true, hidesRootTabBar: Bool = false,
         tabBarColorScheme: ColorScheme? = nil,
-        onRootTabTap: (() -> Void)? = nil, capturesSelectedTabTap: Bool = false, isSearchTab: Bool = false
+        onRootTabTap: (() -> Void)? = nil, capturesSelectedTabTap: Bool = false, isSearchTab: Bool = false,
+        swipeConfiguration: RootTabSwipeConfiguration? = nil
     ) -> some View {
         if isEnabled {
             background(
                 NativeRootTabBarTransitionSource(
                     isDetailPresented: isDetailPresented, hidesRootTabBar: hidesRootTabBar,
                     tabBarColorScheme: tabBarColorScheme, onRootTabTap: onRootTabTap,
-                    capturesSelectedTabTap: capturesSelectedTabTap, isSearchTab: isSearchTab))
+                    capturesSelectedTabTap: capturesSelectedTabTap, isSearchTab: isSearchTab,
+                    swipeConfiguration: swipeConfiguration))
         } else { self }
     }
 }
@@ -29,6 +31,7 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
     let tabBarColorScheme: ColorScheme?
     let onRootTabTap: (() -> Void)?
     let capturesSelectedTabTap, isSearchTab: Bool
+    let swipeConfiguration: RootTabSwipeConfiguration?
     func makeUIViewController(context _: Context) -> Controller {
         Controller(
             isDetailPresented: isDetailPresented, hidesRootTabBar: hidesRootTabBar,
@@ -43,9 +46,47 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         controller.update(
             isDetailPresented: isDetailPresented, hidesRootTabBar: hidesRootTabBar,
             tabBarColorScheme: tabBarColorScheme)
+        controller.swipeConfiguration = swipeConfiguration
+        controller.syncRootSwipe()
     }
     static func dismantleUIViewController(_ controller: Controller, coordinator: ()) { controller.cleanup() }
     final class Controller: UIViewController, UIGestureRecognizerDelegate {
+        var swipeConfiguration: RootTabSwipeConfiguration?
+        private let rootSwipe = RootTabSwipeController()
+
+        private func selectedRootNavigation() -> UINavigationController? {
+            guard !isDetailPresented, !hidesRootTabBar, viewIfLoaded?.window != nil,
+                let tabs = enclosingTabBarController(), tabs.selectedViewController != nil, isInSelectedTab(of: tabs),
+                !tabs.isTabBarHidden,
+                let nav = selectedNavigationController(), nav.viewControllers.count == 1,
+                nav.viewIfLoaded?.window != nil
+            else { return nil }
+            return nav
+        }
+
+        func syncRootSwipe() {
+            guard let config = swipeConfiguration, let nav = selectedRootNavigation(),
+                config.allowsSwipe(
+                    traitCollection.userInterfaceIdiom == .phone && traitCollection.horizontalSizeClass == .compact)
+            else {
+                rootSwipe.detach()
+                return
+            }
+            rootSwipe.update(config, in: nav.view) { [weak self, weak nav] in
+                // A sheet may dismiss without another layout pass. Keep the attachment and gate every swipe.
+                guard let self, let nav, self.selectedRootNavigation() === nav,
+                    let tabs = self.enclosingTabBarController(), tabs.transitionCoordinator == nil,
+                    tabs.presentedViewController == nil, nav.transitionCoordinator == nil,
+                    nav.presentedViewController == nil, nav.topViewController?.presentedViewController == nil,
+                    nav.topViewController?.navigationItem.searchController?.isActive != true
+                else { return false }
+                return true
+            }
+        }
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            rootSwipe.detach()
+        }
         var onRootTabTap: (() -> Void)?
         var capturesSelectedTabTap, isSearchTab: Bool
         private lazy var rootTabTap: UITapGestureRecognizer = {
@@ -129,10 +170,12 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
             super.viewDidAppear(animated)
             reconcile(animated: false)
             installRootTabTap()
+            syncRootSwipe()
         }
         override func viewDidLayoutSubviews() {
             super.viewDidLayoutSubviews()
             enforceHiddenTabBarIfNeeded()
+            syncRootSwipe()
         }
         override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
             super.viewWillTransition(to: size, with: coordinator)
@@ -176,12 +219,15 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
                 setRootTabBarHidden(false, animated: true)
                 coordinator.animate(alongsideTransition: nil) { [weak self] _ in
                     self?.reconcile(animated: false)
+                    self?.syncRootSwipe()
                 }
                 return
             }
             reconcileSoon()
         }
         func cleanup() {
+            swipeConfiguration = nil
+            rootSwipe.detach()
             reconcileTask?.cancel()
             reconcileTask = nil
             settleCheckTask?.cancel()
@@ -284,6 +330,7 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
             let actuallyHasDetail = navigationController.viewControllers.count > 1
             let shouldHide = hidesRootTabBar || (isDetailPresented && actuallyHasDetail)
             setRootTabBarHidden(shouldHide, animated: false)
+            syncRootSwipe()
         }
         private func reconcile(animated: Bool) {
             guard viewIfLoaded?.window != nil, let tabBarController = enclosingTabBarController(),

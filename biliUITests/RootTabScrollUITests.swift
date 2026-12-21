@@ -2,6 +2,23 @@ import XCTest
 
 @MainActor final class RootTabScrollUITests: XCTestCase {
     private let tabs = ["首页", "动态", "搜索", "我的"]
+    func testRealRootTabSwipeRoundTrip() {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-test-reset-state", "--start-tab", "home"]
+        app.launch()
+        let bar = app.tabBars.firstMatch
+        XCTAssertTrue(bar.buttons["首页"].waitForExistence(timeout: 10))
+        let window = app.windows.firstMatch
+        for (left, title) in [(true, "动态"), (true, "我的"), (false, "动态"), (false, "首页")] {
+            let start = window.coordinate(withNormalizedOffset: CGVector(dx: left ? 0.78 : 0.22, dy: 0.63))
+            let end = window.coordinate(withNormalizedOffset: CGVector(dx: left ? 0.22 : 0.78, dy: 0.63))
+            start.press(forDuration: 0.05, thenDragTo: end)
+            let selected = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "selected == YES"), object: bar.buttons[title])
+            XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed, title)
+        }
+    }
     func testSingleHomeHasNoTabBarAfterReturningFromMine() {
         let app = XCUIApplication()
         app.launchArguments = [

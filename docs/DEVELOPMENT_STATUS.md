@@ -2,6 +2,14 @@
 
 更新于 2026-12-22（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-22 · Build 1042 工作区
+
+- 分支 `main`，基线 `015bfd5`。本轮按要求未提交、未推送。三个 target 的 Debug / Release 均为 `2.2.3 (1042)`。
+- G-01 以窗口左侧 1/6 起点和右滑方向仲裁。刷视频和单视频 PortraitFeed 使用原生边缘及内容返回，普通竖屏全屏由 Stage 交互退出，无 Stage 时由播放器调用现有退出回调。保留原有纵滑和区域外拖进度路径。
+- G-02 在紧凑底栏的手机根页按首页、动态、我的顺序过滤实际可见项。复用选中导航容器与 Tab Binding，子视图横滑优先，取消或状态失效不切页。
+- 新增或更新 XCTest，覆盖宽度、方向、全屏退出、Tab 边界、隐藏项、取消与状态限制。UI 用例使用竖屏测试视频配置和真实 RootTabView。Windows 已核对同步目录、版本、Swift 括号与条件编译配对、增量 API 和变量引用及 `git diff --check`。
+- 待 macos-26-intel 核实 Xcode 26.6 / iPhoneOS 26.5 SDK、严格并发与编译告警、未签名 Release IPA，并另跑 XCTest 和 UI 回归。待设备检查交互返回取消、全屏回收与续播、横屏及小窗、头像栏与列表侧滑、底栏最小化和切页滚动位置。
+
 ## 2026-12-22 · Build 1041 工作区
 
 - 分支 `main`，基线提交 `0e06c37`。本轮仅修改工作区，未提交、未推送。三个 target 的 Debug / Release 均为 `2.2.3 (1041)`。

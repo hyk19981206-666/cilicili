@@ -13,6 +13,10 @@ nonisolated struct VideoFullscreenInteractiveDragMetrics: Equatable {
     static func shouldCommit(translationY: CGFloat, velocityY: CGFloat) -> Bool {
         translationY > 92 || velocityY > 620
     }
+
+    static func shouldCommitRightSwipe(distance: CGFloat, speed: CGFloat) -> Bool {
+        distance > 0 && speed > -180 && shouldCommit(translationY: distance, velocityY: speed)
+    }
 }
 
 nonisolated enum VideoFullscreenTransitionGeometry {
@@ -83,24 +87,27 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         translation: CGSize,
         velocity: CGPoint,
         containerSize: CGSize,
-        isLandscape: Bool
+        isLandscape: Bool, horizontal: Bool = false
     ) -> VideoFullscreenInteractiveDragMetrics {
-        let distanceDenominator = max(min(containerSize.height * 0.48, 240), 140)
-        let progress = min(max(translation.height / distanceDenominator, 0), 1)
+        let extent = horizontal ? containerSize.width : containerSize.height
+        let distanceDenominator = max(min(extent * 0.48, 240), 140)
+        let distance = horizontal ? translation.width : translation.height
+        let progress = min(max(distance / distanceDenominator, 0), 1)
         let scale = 1.0 - 0.30 * progress
         let cornerRadius = 22.0 * progress
         let backdropAlpha = isLandscape ? (1.0 - 0.48 * progress) : (1.0 - 0.92 * progress)
-        let offset = CGPoint(x: translation.width * 0.35, y: max(translation.height, -24) * 0.80)
+        let offset = horizontal
+            ? CGPoint(x: max(translation.width, -24) * 0.80, y: translation.height * 0.35)
+            : CGPoint(x: translation.width * 0.35, y: max(translation.height, -24) * 0.80)
         return VideoFullscreenInteractiveDragMetrics(
             progress: progress,
             scale: scale,
             cornerRadius: cornerRadius,
             backdropAlpha: backdropAlpha,
             offset: offset,
-            shouldCommit: VideoFullscreenInteractiveDragMetrics.shouldCommit(
-                translationY: translation.height,
-                velocityY: velocity.y
-            )
+            shouldCommit: horizontal
+                ? VideoFullscreenInteractiveDragMetrics.shouldCommitRightSwipe(distance: distance, speed: velocity.x)
+                : VideoFullscreenInteractiveDragMetrics.shouldCommit(translationY: distance, velocityY: velocity.y)
         )
     }
 
@@ -674,6 +681,8 @@ nonisolated enum VideoFullscreenTransitionGeometry {
     private var activePropertyAnimator: UIViewPropertyAnimator?
     private var isInteractiveDragging = false
     private var interactiveStartLocation: CGPoint = .zero
+    private var rightDismissCandidate = false
+    private var dismissesHorizontally = false
     private var interactiveDragIsLandscape = false
 
     private var leaseOwnerID: ObjectIdentifier { ObjectIdentifier(self) }
@@ -1505,7 +1514,13 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         }
     }
 
-    // MARK: - Interactive Swipe-Down Dismiss
+    // MARK: - Interactive fullscreen dismissal
+
+    private var allowsRightDismiss: Bool {
+        mode == .activeInPlace(isPortraitVideo: true) && !keepsPortraitFullscreenAfterExit()
+            && rotationCoordinator.isPortraitFullscreen && !rotationCoordinator.layoutLandscape
+            && !rotationCoordinator.isTransitioning && surfaceHost?.isScreenLocked == false
+    }
 
     @objc private func handleDismissPan(_ gesture: UIPanGestureRecognizer) {
         let translation = gesture.translation(in: stageRootView)
@@ -1525,7 +1540,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
                 translation: CGSize(width: translation.x, height: translation.y),
                 velocity: velocity,
                 containerSize: stageRootView.bounds.size,
-                isLandscape: interactiveDragIsLandscape
+                isLandscape: interactiveDragIsLandscape, horizontal: dismissesHorizontally
             )
             stageClipView.layer.cornerRadius = metrics.cornerRadius
             backdropView.alpha = metrics.backdropAlpha
@@ -1534,11 +1549,11 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         case .ended, .cancelled, .failed:
             guard isInteractiveDragging else { return }
             isInteractiveDragging = false
-            let shouldCommit = gesture.state == .ended
-                && VideoFullscreenInteractiveDragMetrics.shouldCommit(
-                    translationY: translation.y,
-                    velocityY: velocity.y
-                )
+            let shouldCommit = gesture.state == .ended && (dismissesHorizontally
+                ? allowsRightDismiss && VideoFullscreenInteractiveDragMetrics.shouldCommitRightSwipe(
+                    distance: translation.x, speed: velocity.x)
+                : VideoFullscreenInteractiveDragMetrics.shouldCommit(translationY: translation.y, velocityY: velocity.y))
+            dismissesHorizontally = false
             if shouldCommit {
                 exitFullscreen()
             } else {
@@ -1575,6 +1590,11 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             cursor = current.superview
         }
         interactiveStartLocation = touch.location(in: stageRootView)
+        rightDismissCandidate = false
+        if allowsRightDismiss, let window = stageRootView.window, window.bounds.height > window.bounds.width {
+            rightDismissCandidate = PlayerPortraitBackMode.exitFullscreen.accepts(
+                touchX: touch.location(in: window).x, width: window.bounds.width)
+        }
         return true
     }
 
@@ -1597,6 +1617,10 @@ nonisolated enum VideoFullscreenTransitionGeometry {
                 || mode == .activeInPlace(isPortraitVideo: false)
         else { return false }
         let velocity = dismissPanGesture.velocity(in: stageRootView)
+        dismissesHorizontally = rightDismissCandidate && allowsRightDismiss
+            && PlayerPortraitBackMode.isRightSwipe(
+                velocity: velocity, translation: dismissPanGesture.translation(in: stageRootView))
+        if dismissesHorizontally { return true }
         return VideoFullscreenTransitionGeometry.shouldBeginInteractiveDismiss(
             startLocation: interactiveStartLocation,
             velocity: velocity,
@@ -1614,6 +1638,9 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         guard PlayerFullscreenScreenLockPolicy.allowsFullscreenInteractiveDismiss(
             isLocked: surfaceHost?.isScreenLocked == true
         ) else { return false }
+        if rightDismissCandidate, allowsRightDismiss, otherGestureRecognizer is PlayerSurfacePanGestureRecognizer {
+            return true
+        }
         guard otherGestureRecognizer is UIPanGestureRecognizer,
               !(otherGestureRecognizer.view is UIScrollView)
         else { return false }

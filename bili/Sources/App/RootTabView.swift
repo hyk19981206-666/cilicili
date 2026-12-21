@@ -515,6 +515,21 @@ struct RootTabView: View {
             navigationBarColorScheme: navigationBarColorScheme
         ).dynamicDetailDestinations(path: detailPath, api: dependencies.api)
     }
+    private func rootSwipeConfiguration(for tab: AppTab, disablesDuoVerticalBar: Bool) -> RootTabSwipeConfiguration? {
+        let tabs = RootTabSwipePolicy.available(visible: visibleRootTabs, displayed: displayedRootTabs)
+        guard selectedTab == tab, tabs.contains(tab), tabs.count > 1 else { return nil }
+        let usesDuoVerticalBar = isDuoVerticalBarSupported && !disablesDuoVerticalBar
+        return RootTabSwipeConfiguration(source: tab, tabs: tabs, tabSelection: tabSelection) { compactPhone in
+            guard RootTabSwipePolicy.available(visible: visibleRootTabs, displayed: displayedRootTabs) == tabs
+            else { return false }
+            return RootTabSwipePolicy.allowsSwipe(
+                compactPhone: compactPhone, verticalBar: usesDuoVerticalBar,
+                atRoot: selectedTab == tab && activeRootNavigationPathIsEmpty && !isShowingHiddenRootPage,
+                searching: isRootSearchFocused || isMineSearchFocused
+                    || (tab == .mine && !mineSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
+                blocked: inAppBrowserItem != nil || showsColdLaunchPortraitCurtain || visibleRootTabs.count <= 1)
+        }
+    }
     @ViewBuilder private func rootTabNavigationStack(
         for tab: AppTab, detailPath: Binding<NavigationPath>, showsPageSwitcher: Bool
     ) -> some View {
@@ -560,7 +575,8 @@ struct RootTabView: View {
             isDetailPresented: !detailPath.wrappedValue.isEmpty, hidesRootTabBar: visibleRootTabs.count == 1,
             tabBarColorScheme: navigationBarColorScheme,
             onRootTabTap: selectedTab == tab ? { tabSelection.wrappedValue = showsPageSwitcher ? .home : tab } : nil,
-            capturesSelectedTabTap: showsPageSwitcher, isSearchTab: false
+            capturesSelectedTabTap: showsPageSwitcher, isSearchTab: false,
+            swipeConfiguration: rootSwipeConfiguration(for: tab, disablesDuoVerticalBar: disablesDuoVerticalBar)
         ).navigationHistoryStack(path: detailPath, rootTitle: tab.title).nativeBottomScrollEdgeBlur()
     }
     private func searchRootTabNavigationStack(detailPath: Binding<NavigationPath>) -> some View {

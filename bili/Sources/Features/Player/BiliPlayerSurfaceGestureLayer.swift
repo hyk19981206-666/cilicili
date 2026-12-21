@@ -181,11 +181,25 @@ struct PlayerSurfacePortraitFeedGestures {
     let onAccessibilityPage: (PortraitFeedDirection) -> Void
 }
 
-/// In the portrait player every vertical swipe pages between videos; there is no brightness or volume swipe.
-nonisolated enum PlayerSurfacePortraitFeedZonePolicy {
-    /// Touches starting this close to the left edge are left to the navigation back gesture.
-    static let systemBackEdgeWidth: CGFloat = 24
-    static func reservesSystemBackEdge(touchX: CGFloat) -> Bool { touchX <= systemBackEdgeWidth }
+nonisolated enum PlayerPortraitBackMode: Equatable, Sendable {
+    case disabled, navigationPop, exitFullscreen
+
+    static func surfaceMode(stablePortrait: Bool, feedActive: Bool, stageLoaned: Bool) -> Self {
+        guard stablePortrait, !stageLoaned else { return .disabled }
+        return feedActive ? .navigationPop : .exitFullscreen
+    }
+    func accepts(touchX: CGFloat, width: CGFloat) -> Bool {
+        self != .disabled && width > 0 && touchX >= 0 && touchX <= width / 6
+    }
+
+    static func isRightSwipe(velocity: CGPoint, translation: CGPoint) -> Bool {
+        let vector = max(abs(velocity.x), abs(velocity.y)) < 10 ? translation : velocity
+        return vector.x > abs(vector.y) * 1.25
+    }
+}
+
+@MainActor final class PlayerSurfacePanGestureRecognizer: UIPanGestureRecognizer {
+    var backCandidate: PlayerPortraitBackMode = .disabled
 }
 
 nonisolated enum PlayerSurfacePinchFullscreenPolicy {
@@ -488,6 +502,7 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
     var onRequestFullscreen: (() -> Void)? = nil
     var onExitFullscreen: (() -> Void)? = nil
     var portraitFeedGestures: PlayerSurfacePortraitFeedGestures? = nil
+    var portraitBackMode: PlayerPortraitBackMode = .disabled
     @StateObject private var systemControlsController = PlayerSystemControlsController()
     @State private var verticalAdjustmentTarget: PlayerSurfaceVerticalAdjustmentTarget?
     @State private var verticalAdjustmentValue: Float?
@@ -571,7 +586,7 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                     isVerticalAdjusting = false
                     verticalAdjustmentTarget = nil
                     verticalAdjustmentValue = nil
-                }, portraitFeedPaging: portraitFeedGestures
+                }, portraitFeedPaging: portraitFeedGestures, portraitBackMode: portraitBackMode
             ).frame(maxWidth: .infinity, maxHeight: .infinity).accessibilityHidden(true)
             if isVerticalAdjusting, let verticalAdjustmentTarget, let verticalAdjustmentValue {
                 PlayerSurfaceVerticalAdjustmentIndicator(
@@ -662,6 +677,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
     let onVerticalAdjustmentEnded: () -> Void
     /// Portrait player only: vertical swipes page between videos.
     var portraitFeedPaging: PlayerSurfacePortraitFeedGestures? = nil
+    var portraitBackMode: PlayerPortraitBackMode = .disabled
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
     func makeUIView(context: Context) -> UIView {
         let view = UIView(frame: .zero)
@@ -682,11 +698,12 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
             case adjusting(target: PlayerSurfaceVerticalAdjustmentTarget, initialValue: Float, didApplyValue: Bool)
             case fullscreenToggle(didTrigger: Bool)
             case paging
+            case exitPortraitFullscreen
         }
         private var parent: BiliPlayerUIKitSurfaceGestureOverlay
         private lazy var singleTapGesture = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
         private lazy var doubleTapGesture = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
-        private lazy var panGesture = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        private lazy var panGesture = PlayerSurfacePanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         private lazy var longPressGesture = UILongPressGestureRecognizer(
             target: self, action: #selector(handleLongPress(_:)))
         private lazy var pinchGesture = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
@@ -833,6 +850,13 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 currentSeekProgress = nil
                 isHorizontalSeekCancelPending = false
                 panMode = (isSpeedBoostActive || isPinchInteractionActive) ? .ignored : .undecided
+                if case .undecided = panMode, panGesture.backCandidate == .exitFullscreen,
+                    parent.portraitBackMode == .exitFullscreen,
+                    PlayerPortraitBackMode.isRightSwipe(
+                        velocity: gesture.velocity(in: nil), translation: gesture.translation(in: nil))
+                {
+                    panMode = .exitPortraitFullscreen
+                }
             case .changed: guard !isSpeedBoostActive, !isPinchInteractionActive else { return }
                 let translation = gesture.translation(in: view)
                 let location = gesture.location(in: view)
@@ -872,7 +896,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
         }
         private var isPanInteractionActive: Bool {
             switch panMode {
-            case .seeking, .adjusting, .fullscreenToggle, .paging: true
+            case .seeking, .adjusting, .fullscreenToggle, .paging, .exitPortraitFullscreen: true
             case .undecided, .ignored: false
             }
         }
@@ -979,7 +1003,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 Haptics.light()
                 if direction == .enterFullscreen { parent.onRequestFullscreen?() } else { parent.onExitFullscreen?() }
             case .paging: parent.portraitFeedPaging?.onPagingChanged(translation.y)
-            case .undecided, .ignored: break
+            case .undecided, .ignored, .exitPortraitFullscreen: break
             }
         }
         private func finishPan(
@@ -1007,6 +1031,13 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
             case .paging:
                 parent.portraitFeedPaging?.onPagingEnded(
                     gesture.translation(in: nil).y, gesture.velocity(in: nil).y, rollsBackVerticalAdjustment)
+            case .exitPortraitFullscreen:
+                if commitsSeek, !parent.isScreenLocked, parent.portraitBackMode == .exitFullscreen,
+                    VideoFullscreenInteractiveDragMetrics.shouldCommitRightSwipe(
+                        distance: gesture.translation(in: nil).x, speed: gesture.velocity(in: nil).x)
+                {
+                    parent.onExitFullscreen?()
+                }
             case .fullscreenToggle, .undecided, .ignored: break
             }
             resetPanState()
@@ -1047,13 +1078,13 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
         }
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             if gestureRecognizer === panGesture, let view = gestureRecognizer.view {
-                let location = touch.location(in: view)
-                if parent.portraitFeedPaging != nil,
-                    PlayerSurfacePortraitFeedZonePolicy.reservesSystemBackEdge(touchX: location.x)
+                panTouchBeganLocation = touch.location(in: view)
+                panGesture.backCandidate = .disabled
+                if let window = view.window, window.bounds.height > window.bounds.width,
+                    parent.portraitBackMode.accepts(touchX: touch.location(in: window).x, width: window.bounds.width)
                 {
-                    return false
+                    panGesture.backCandidate = parent.portraitBackMode
                 }
-                panTouchBeganLocation = location
             }
             return true
         }

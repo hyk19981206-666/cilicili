@@ -2544,6 +2544,13 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     private var portraitFeedShowsRotateControl: Bool {
         isPortraitFeedChromeActive && videoAspectRatio > PortraitFeedChromePolicy.landscapeAspectRatioThreshold
     }
+    private var portraitBackMode: PlayerPortraitBackMode {
+        PlayerPortraitBackMode.surfaceMode(
+            stablePortrait: isPortraitFullscreen && !isLandscape && !rotationCoordinator.layoutLandscape
+                && !rotationCoordinator.isTransitioning && !isScreenLocked && !isAudioOnlyPlayback
+                && !isBareSurfaceTransitionActive,
+            feedActive: isPortraitFeedChromeActive, stageLoaned: state.isFullscreenStageLoaned)
+    }
     private var portraitFeedGestures: PlayerSurfacePortraitFeedGestures? {
         guard isPortraitFeedChromeActive, let session = detailViewModel.portraitFeed, session.allowsVerticalPaging
         else { return nil }
@@ -2727,7 +2734,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                             onLockedSingleTap: { screenLockModel.toggleUnlockButtonVisibility() },
                             onRequestFullscreen: renderContext.configuration.onRequestFullscreen,
                             onExitFullscreen: renderContext.configuration.onExitFullscreen,
-                            portraitFeedGestures: portraitFeedGestures
+                            portraitFeedGestures: portraitFeedGestures, portraitBackMode: portraitBackMode
                         ).zIndex(1)
                         BiliPlayerSurfaceOverlayLayer(
                             state: surfaceOverlayChromeState(

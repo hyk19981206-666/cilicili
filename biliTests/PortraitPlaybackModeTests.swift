@@ -361,9 +361,51 @@ final class PortraitPlaybackModeTests: XCTestCase {
 
     // MARK: - Gesture zones
 
-    func testLeftEdgeStaysWithTheBackGesture() {
-        XCTAssertTrue(PlayerSurfacePortraitFeedZonePolicy.reservesSystemBackEdge(touchX: 10))
-        XCTAssertFalse(PlayerSurfacePortraitFeedZonePolicy.reservesSystemBackEdge(touchX: 60))
+    func testOnlyStableUnloanedPortraitSurfaceHandlesBack() {
+        XCTAssertEqual(PlayerPortraitBackMode.surfaceMode(
+            stablePortrait: false, feedActive: false, stageLoaned: false), .disabled)
+        XCTAssertEqual(PlayerPortraitBackMode.surfaceMode(
+            stablePortrait: true, feedActive: false, stageLoaned: true), .disabled)
+        XCTAssertEqual(PlayerPortraitBackMode.surfaceMode(
+            stablePortrait: true, feedActive: false, stageLoaned: false), .exitFullscreen)
+    }
+    func testPortraitBackUsesWindowSixthIncludingBoundary() {
+        for mode in [PlayerPortraitBackMode.navigationPop, .exitFullscreen] {
+            for x in [5, 23, 25, 40, 60, 65] as [CGFloat] {
+                XCTAssertTrue(mode.accepts(touchX: x, width: 390))
+            }
+            for x in [-1, 65.1, 80, 195, 350] as [CGFloat] {
+                XCTAssertFalse(mode.accepts(touchX: x, width: 390))
+            }
+            for width in [375, 402, 430, 440] as [CGFloat] {
+                XCTAssertTrue(mode.accepts(touchX: width / 6, width: width))
+                XCTAssertFalse(mode.accepts(touchX: width / 6 + 0.1, width: width))
+            }
+            XCTAssertFalse(mode.accepts(touchX: 0, width: 0))
+        }
+        XCTAssertFalse(PlayerPortraitBackMode.disabled.accepts(touchX: 10, width: 390))
+    }
+
+    func testPortraitBackLeavesVerticalAndLeftDragsToPlayer() {
+        let bounds = CGRect(x: 0, y: 0, width: 390, height: 844)
+        for x in [CGFloat(10), CGFloat(50), CGFloat(64)] {
+            XCTAssertTrue(PlayerSurfaceVerticalAdjustmentPolicy.allowsVerticalGestureStart(
+                at: CGPoint(x: x, y: 400), in: bounds, safeAreaInsets: .zero, isFullscreenActive: true))
+        }
+        for vector in [CGPoint(x: 0, y: -200), CGPoint(x: 0, y: 200), CGPoint(x: -200, y: 0), CGPoint(x: 125, y: 100)] {
+            XCTAssertFalse(PlayerPortraitBackMode.isRightSwipe(velocity: vector, translation: .zero))
+        }
+        XCTAssertTrue(PlayerPortraitBackMode.isRightSwipe(velocity: CGPoint(x: 126, y: 100), translation: .zero))
+        XCTAssertTrue(PlayerPortraitBackMode.isRightSwipe(velocity: .zero, translation: CGPoint(x: 20, y: 1)))
+    }
+
+    func testPortraitStageDismissUsesHorizontalDistanceAndCancelsOnReversal() {
+        let metrics = VideoFullscreenTransitionGeometry.interactiveDragState(
+            translation: CGSize(width: 110, height: 1), velocity: .zero,
+            containerSize: CGSize(width: 390, height: 844), isLandscape: false, horizontal: true)
+        XCTAssertGreaterThan(metrics.progress, 0.5)
+        XCTAssertTrue(metrics.shouldCommit)
+        XCTAssertFalse(VideoFullscreenInteractiveDragMetrics.shouldCommitRightSwipe(distance: 110, speed: -200))
     }
 
     // MARK: - Session pagination
@@ -775,6 +817,8 @@ final class PortraitPlaybackModeTests: XCTestCase {
         let session = PortraitFeedSession(
             startVideo: first, candidates: [first, second], source: source, allowsVerticalPaging: false)
         XCTAssertFalse(session.allowsVerticalPaging)
+        XCTAssertEqual(PlayerPortraitBackMode.surfaceMode(
+            stablePortrait: true, feedActive: true, stageLoaned: false), .navigationPop)
         XCTAssertEqual(session.items.map(\.bvid), ["BV1singleA"])
         XCTAssertNil(session.neighbor(.next))
         XCTAssertNil(session.neighbor(.previous))

@@ -2429,6 +2429,13 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private let contentController: VideoDetailSwiftUIContainerViewController
     private let systemBackGestureDelegateLease = SystemBackGestureDelegateLease()
     private var observedSystemBackGestures: [UIGestureRecognizer] = []
+    private var portraitBackStarts = Set<ObjectIdentifier>()
+    private lazy var portraitFallbackPan: UIPanGestureRecognizer = {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(finishPortraitFallback(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = self
+        return pan
+    }()
     private var awaitsSystemBackTransitionCompletion = false
     private let onSystemChromeVisibilityChange: (Bool) -> Void
     private let onStatusBarCoveredBySheetChange: (Bool) -> Void
@@ -3594,6 +3601,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private func restoreSystemBackGestures() {
         guard let navigationController else { return }
         systemBackGestureDelegateLease.acquire(in: navigationController, owner: self)
+        if navigationController.interactiveContentPopGestureRecognizer == nil, portraitFallbackPan.view == nil {
+            view.addGestureRecognizer(portraitFallbackPan)
+        }
         let gestures = [
             navigationController.interactivePopGestureRecognizer,
             navigationController.interactiveContentPopGestureRecognizer,
@@ -3605,6 +3615,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     private func releaseSystemBackGestureOwnership(preserveSuppressionDuringInteractiveTransition: Bool = false) {
         systemBackGestureDelegateLease.release()
+        portraitBackStarts.removeAll()
+        portraitFallbackPan.view?.removeGestureRecognizer(portraitFallbackPan)
         guard !preserveSuppressionDuringInteractiveTransition else { return }
         for gesture in observedSystemBackGestures {
             gesture.removeTarget(self, action: #selector(handleSystemBackGestureStateChanged(_:)))
@@ -3677,14 +3689,33 @@ extension VideoDetailRotationBridgeViewController {
         setNeedsStatusBarAppearanceUpdate()
         setNeedsUpdateOfHomeIndicatorAutoHidden()
     }
-    /// Only the left-edge pop returns to the home feed; the full-width content pop would fight with seeking.
-    fileprivate func portraitFeedAllowsSystemBackGesture(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard let navigationController, gestureRecognizer === navigationController.interactivePopGestureRecognizer,
-            !fullscreenStage.isActive, !rotationCoordinator.isSystemRotationTransitioning,
-            navigationController.viewControllers.count > 1, navigationController.transitionCoordinator == nil,
+    private var canNavigateFromPortraitFeed: Bool {
+        guard isViewActive, isPortraitFeedPresentationActive, rotationCoordinator.isPortraitFullscreen,
+            !rotationCoordinator.layoutLandscape, !rotationCoordinator.isTransitioning, !fullscreenStage.isActive,
+            let window = view.window, window.bounds.height > window.bounds.width,
+            let navigationController, navigationController.viewControllers.count > 1,
+            navigationController.transitionCoordinator == nil, navigationController.presentedViewController == nil,
+            !contentController.hasActiveSplitColumnOverlay,
             contentController.contentModel.activeSurfaceHost?.isScreenLocked != true
         else { return false }
         return true
+    }
+
+    private func portraitFeedAllowsSystemBackGesture(_ gesture: UIGestureRecognizer) -> Bool {
+        guard canNavigateFromPortraitFeed else { return false }
+        if gesture === portraitFallbackPan {
+            return navigationController?.interactiveContentPopGestureRecognizer == nil
+        }
+        return isSystemBackGesture(gesture)
+    }
+
+    @objc private func finishPortraitFallback(_ pan: UIPanGestureRecognizer) {
+        guard pan.state == .ended, portraitFeedAllowsSystemBackGesture(pan),
+            !observedSystemBackGestures.contains(where: { $0.state == .began || $0.state == .changed }),
+            VideoFullscreenInteractiveDragMetrics.shouldCommitRightSwipe(
+                distance: pan.translation(in: nil).x, speed: pan.velocity(in: nil).x)
+        else { return }
+        contentController.navigateBack()
     }
 }
 
@@ -3699,11 +3730,15 @@ extension VideoDetailRotationBridgeViewController: UIGestureRecognizerDelegate {
         contentController.isSwipeTabSwitchEnabled && !contentController.isTwoColumnSplitActive
     }
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard isSystemBackGesture(gestureRecognizer) else { return true }
-        if isPortraitFeedPresentationActive {
-            let allows = portraitFeedAllowsSystemBackGesture(gestureRecognizer)
-            if allows { contentController.markSystemBackGestureShouldBegin() }
-            return allows
+        guard isSystemBackGesture(gestureRecognizer) || gestureRecognizer === portraitFallbackPan else { return true }
+        if isPortraitFeedPresentationActive || gestureRecognizer === portraitFallbackPan {
+            guard portraitBackStarts.contains(ObjectIdentifier(gestureRecognizer)),
+                portraitFeedAllowsSystemBackGesture(gestureRecognizer),
+                let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                PlayerPortraitBackMode.isRightSwipe(velocity: pan.velocity(in: nil), translation: pan.translation(in: nil))
+            else { return false }
+            if pan !== portraitFallbackPan { contentController.markSystemBackGestureShouldBegin() }
+            return true
         }
         guard !rotationCoordinator.isAnyFullscreen else { return false }
         guard !contentController.hasActiveSplitColumnOverlay else { return false }
@@ -3725,8 +3760,17 @@ extension VideoDetailRotationBridgeViewController: UIGestureRecognizerDelegate {
         return true
     }
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        guard isSystemBackGesture(gestureRecognizer) else { return true }
-        if isPortraitFeedPresentationActive { return portraitFeedAllowsSystemBackGesture(gestureRecognizer) }
+        guard isSystemBackGesture(gestureRecognizer) || gestureRecognizer === portraitFallbackPan else { return true }
+        if isPortraitFeedPresentationActive || gestureRecognizer === portraitFallbackPan {
+            let key = ObjectIdentifier(gestureRecognizer)
+            portraitBackStarts.remove(key)
+            guard portraitFeedAllowsSystemBackGesture(gestureRecognizer), let window = view.window,
+                PlayerPortraitBackMode.navigationPop.accepts(
+                    touchX: touch.location(in: window).x, width: window.bounds.width)
+            else { return false }
+            portraitBackStarts.insert(key)
+            return true
+        }
         guard !rotationCoordinator.isAnyFullscreen else { return false }
         guard !contentController.hasActiveSplitColumnOverlay else { return false }
         guard
@@ -3739,6 +3783,12 @@ extension VideoDetailRotationBridgeViewController: UIGestureRecognizerDelegate {
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
+        if isPortraitFeedPresentationActive, portraitFeedAllowsSystemBackGesture(gestureRecognizer) {
+            if otherGestureRecognizer === portraitFallbackPan { return isSystemBackGesture(gestureRecognizer) }
+            if let player = otherGestureRecognizer as? PlayerSurfacePanGestureRecognizer {
+                return player.backCandidate == .navigationPop
+            }
+        }
         guard let navigationController, gestureRecognizer === navigationController.interactivePopGestureRecognizer,
             !rotationCoordinator.isAnyFullscreen, !contentController.hasActiveSplitColumnOverlay,
             VideoDetailTabSwipeNavigationPolicy.allowsSystemBackGesture(

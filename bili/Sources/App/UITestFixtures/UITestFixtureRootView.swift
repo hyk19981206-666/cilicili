@@ -1353,11 +1353,13 @@ struct UITestFixtureRootView: View {
                     firstPage, ["cid": 1002, "page": 2, "part": "第二分 P", "duration": fixtureDuration],
                     ["cid": 1003, "page": 3, "part": "第三分 P", "duration": fixtureDuration],
                 ] : [firstPage]
+            let portrait = FixtureSupport.hasArg("--ui-test-video-portrait")
             var video: [String: Any] = [
                 "aid": 100, "bvid": "BV1xx411c7mD", "cid": 1001, "title": "固定视频详情回归", "desc": "视频详情测试正文",
                 "duration": fixtureDuration, "pubdate": 1_700_000_000, "pic": "https://ui-test.invalid/pic.jpg",
                 "owner": ["mid": 1001, "name": "测试 UP", "face": "https://ui-test.invalid/face.png"],
-                "dimension": ["width": 1920, "height": 1080, "rotate": 0], "pages": pages,
+                "dimension": ["width": portrait ? 1080 : 1920, "height": portrait ? 1920 : 1080, "rotate": 0],
+                "pages": pages,
                 "stat": ["view": 1000, "like": 20, "reply": totalCommentCount],
             ]
             if FixtureSupport.hasArg("--ui-test-video-season") {
@@ -2048,7 +2050,10 @@ struct UITestHistoryBackFixtureView: View {
     var isPictureInPictureActive: Bool { false }
     var usesNativePlaybackControls: Bool { false }
     var diagnostics: PlayerEngineDiagnostics { .empty }
-    var presentationSize: CGSize { CGSize(width: 1920, height: 1080) }
+    var presentationSize: CGSize {
+        FixtureSupport.hasArg("--ui-test-video-portrait")
+            ? CGSize(width: 1080, height: 1920) : CGSize(width: 1920, height: 1080)
+    }
     private(set) var volume: Float = 1
     private(set) var isMuted = false
     var onPlaybackStateChange: (@MainActor (PlayerEnginePlaybackState) -> Void)?
