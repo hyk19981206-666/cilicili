@@ -4,6 +4,16 @@ import XCTest
 @testable import bili
 
 final class ZoomyLongImageViewerTests: XCTestCase {
+    func testOriginalAutoRequestRequiresEligibleSelectedIdlePageAndRunsOnce() {
+        let idle = ZoomyOriginalLoadState.idle
+        XCTAssertTrue(idle.shouldAutoRequest(isSelected: true, alreadyRequested: false, canRequest: true))
+        XCTAssertFalse(idle.shouldAutoRequest(isSelected: false, alreadyRequested: false, canRequest: true))
+        XCTAssertFalse(idle.shouldAutoRequest(isSelected: true, alreadyRequested: true, canRequest: true))
+        XCTAssertFalse(idle.shouldAutoRequest(isSelected: true, alreadyRequested: false, canRequest: false))
+        for state in [ZoomyOriginalLoadState.failed, .loading] {
+            XCTAssertFalse(state.shouldAutoRequest(isSelected: true, alreadyRequested: false, canRequest: true))
+        }
+    }
     @MainActor func testEnhancedPreviewRequestsBoundedCDNImageAndOriginalHasSeparateCacheKey() throws {
         let original = try XCTUnwrap(URL(string: "https://i0.hdslb.com/bfs/new_dyn/example.jpg"))
         let item = ZoomyImagePreviewItem(

@@ -1069,7 +1069,7 @@ extension BiliAPIClient {
 
         let racedAttempt = await withTaskGroup(
             of: LiveStreamHedgeEvent.self,
-            returning: (result: LiveStreamFetchResult?, error: Error?, qualities: [LiveStreamQuality]).self
+            returning: (result: LiveStreamFetchResult?, error: Error?).self
         ) { group in
             group.addTask { [self] in
                 do {
@@ -1089,7 +1089,6 @@ extension BiliAPIClient {
 
             var hasLaunchedAndroid = false
             var pendingAttempts = 1
-            var collectedQualities: [LiveStreamQuality] = []
             var lastAttemptError: Error?
 
             func launchAndroidIfNeeded() {
@@ -1117,7 +1116,6 @@ extension BiliAPIClient {
                     pendingAttempts -= 1
                     switch attemptResult {
                     case .success(let outcome):
-                        collectedQualities.append(contentsOf: outcome.qualities)
                         if !outcome.candidates.isEmpty {
                             group.cancelAll()
                             PlayerMetricsLog.logger.info(
@@ -1127,9 +1125,8 @@ extension BiliAPIClient {
                             let unique = outcome.candidates.filter { seen.insert($0.url.absoluteString).inserted }
                             return (
                                 LiveStreamFetchResult(
-                                    candidates: unique, qualities: LiveStreamQuality.merged(collectedQualities)),
-                                nil,
-                                collectedQualities
+                                    candidates: unique, qualities: outcome.qualities),
+                                nil
                             )
                         }
                         lastAttemptError = BiliAPIError.missingPayload
@@ -1140,11 +1137,11 @@ extension BiliAPIClient {
                     }
                     if pendingAttempts <= 0 {
                         group.cancelAll()
-                        return (nil, lastAttemptError, collectedQualities)
+                        return (nil, lastAttemptError)
                     }
                 }
             }
-            return (nil, lastAttemptError, collectedQualities)
+            return (nil, lastAttemptError)
         }
         if let result = racedAttempt.result { return result }
         lastError = racedAttempt.error
@@ -1156,7 +1153,7 @@ extension BiliAPIClient {
                     "liveStreamInfoLegacyReady room=\(roomID, privacy: .public) candidates=\(legacyCandidates.count, privacy: .public) elapsedMs=\(PlayerMetricsLog.elapsedMilliseconds(since: legacyStart), format: .fixed(precision: 1), privacy: .public)"
                 )
                 return LiveStreamFetchResult(
-                    candidates: legacyCandidates, qualities: LiveStreamQuality.merged(racedAttempt.qualities))
+                    candidates: legacyCandidates, qualities: [])
             }
         } catch { lastError = error }
         throw lastError ?? BiliAPIError.missingPayload

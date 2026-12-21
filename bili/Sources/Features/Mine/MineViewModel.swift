@@ -27,6 +27,9 @@ import Foundation
     private let sessionStore: SessionStore
     private var qrLoginTask: Task<Void, Never>?
     private let accountLibraryPageSize = 20
+    private var historyIdentity: BiliAPIClient.RequestSnapshot?
+    private var historyGeneration = 0
+    private var historyRefresh: Task<AccountVideoEntryPage, Error>?
     private var historyCursor: AccountHistoryCursor?
     private var favoriteFolderPages: [Int: Int] = [:]
     private var managedLibraryIdentity: [BiliAccountPurpose: String] = [:]
@@ -48,19 +51,58 @@ import Foundation
             }
         } catch { sessionStore.updateUser(nil) }
     }
-    func refreshHistory() async {
-        guard sessionStore.isLoggedIn else { return }
-        historyState = .loading
-        historyLoadMoreState = .idle
-        historyCursor = nil
-        historyHasMore = false
-        do {
-            let page = try await api.fetchAccountHistoryPage(pageSize: accountLibraryPageSize)
-            accountHistory = Self.uniqued(page.entries)
+    func synchronizeHistoryAccount() {
+        let current = api.requestSnapshot(purpose: .historyRead)
+        guard sessionStore.isLoggedIn, current.isLoggedIn else {
+            if historyIdentity != nil || !accountHistory.isEmpty { resetHistory() }
+            return
+        }
+        if let previous = historyIdentity,
+            previous.currentUserMID != current.currentUserMID
+                || previous.playbackCredentialVersion != current.playbackCredentialVersion
+                || previous.cookieHeader != current.cookieHeader {
+            resetHistory()
+        }
+        historyIdentity = current
+    }
+    private func historyRequestIsCurrent(_ generation: Int) -> Bool {
+        synchronizeHistoryAccount()
+        return generation == historyGeneration && historyIdentity != nil
+    }
+    func refreshHistory(silent: Bool = false) async {
+        synchronizeHistoryAccount()
+        guard !Task.isCancelled, historyIdentity != nil else { return }
+        if let historyRefresh, !historyRefresh.isCancelled { return }
+        historyGeneration &+= 1
+        let generation = historyGeneration
+        let keepsList = silent && !accountHistory.isEmpty
+        historyState = keepsList ? .loaded : .loading
+        if historyLoadMoreState.isLoading { historyLoadMoreState = .idle }
+        let request = Task { [api, accountLibraryPageSize] in
+            try await api.fetchAccountHistoryPage(pageSize: accountLibraryPageSize)
+        }
+        historyRefresh = request
+        let result = await withTaskCancellationHandler {
+            await request.result
+        } onCancel: {
+            request.cancel()
+        }
+        guard historyRequestIsCurrent(generation) else { return }
+        historyRefresh = nil
+        guard !Task.isCancelled, !request.isCancelled else {
+            historyState = accountHistory.isEmpty ? .idle : .loaded
+            return
+        }
+        switch result {
+        case .success(let page):
             historyCursor = page.nextHistoryCursor
             historyHasMore = page.hasMore
+            historyLoadMoreState = .idle
+            accountHistory = Self.uniqued(page.entries)
             historyState = .loaded
-        } catch { historyState = .failed(error.localizedDescription) }
+        case .failure(let error):
+            if !keepsList { historyState = .failed(error.localizedDescription) }
+        }
     }
     func refreshFavorites() async {
         let revision = api.libraryStore.accountFavoriteChangeRevision
@@ -153,18 +195,29 @@ import Foundation
         await loadMoreHistory()
     }
     func loadMoreHistory() async {
-        guard sessionStore.isLoggedIn, historyHasMore, !historyState.isLoading, !historyLoadMoreState.isLoading else {
+        synchronizeHistoryAccount()
+        guard !Task.isCancelled, historyIdentity != nil, historyRefresh == nil, historyHasMore,
+            !historyState.isLoading, !historyLoadMoreState.isLoading else {
             return
         }
+        let generation = historyGeneration
         historyLoadMoreState = .loading
         do {
             let page = try await api.fetchAccountHistoryPage(cursor: historyCursor, pageSize: accountLibraryPageSize)
+            guard historyRequestIsCurrent(generation) else { return }
+            guard !Task.isCancelled else {
+                historyLoadMoreState = .idle
+                return
+            }
             let previousCount = accountHistory.count
             accountHistory = Self.appendingUnique(page.entries, to: accountHistory)
             historyCursor = page.nextHistoryCursor
             historyHasMore = page.hasMore && accountHistory.count > previousCount
             historyLoadMoreState = .idle
-        } catch { historyLoadMoreState = .failed(error.localizedDescription) }
+        } catch {
+            guard historyRequestIsCurrent(generation) else { return }
+            historyLoadMoreState = Task.isCancelled ? .idle : .failed(error.localizedDescription)
+        }
     }
     func loadMoreFavoriteFolderIfNeeded(_ folder: FavoriteFolder, current item: AccountVideoEntry?) async {
         guard let item, favoriteFolderEntries[folder.id]?.last?.id == item.id else { return }
@@ -368,13 +421,20 @@ import Foundation
         favoriteFolderHasMore = [:]
         favoriteState = .idle
     }
-    private func resetAccountLibraryState() {
+    private func resetHistory() {
+        historyGeneration &+= 1
+        historyRefresh?.cancel()
+        historyRefresh = nil
+        historyIdentity = nil
         accountHistory = []
-        accountWatchLater = []
         historyLoadMoreState = .idle
         historyHasMore = false
         historyCursor = nil
         historyState = .idle
+    }
+    private func resetAccountLibraryState() {
+        resetHistory()
+        accountWatchLater = []
         watchLaterState = .idle
         resetFavoriteLibraryState()
     }

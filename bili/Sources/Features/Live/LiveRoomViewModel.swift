@@ -66,6 +66,7 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
     let api: BiliAPIClient
     let libraryStore: LibraryStore
     var streamCandidates: [LiveStreamURLCandidate] = []
+    private var rejectedQualityQNs = Set<Int>()
     var availableQualities: [LiveStreamQuality] = []
     var currentCandidateIndex = 0
     var selectedQualityQN: Int? = LiveStreamQuality.defaultPreferredQN
@@ -214,15 +215,18 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         guard streamCandidates.indices.contains(currentCandidateIndex) else { return nil }
         return Self.streamTitle(for: streamCandidates[currentCandidateIndex], index: currentCandidateIndex)
     }
-    var castAvailableQualities: [CastQualityOption] {
+    private var roomQualities: [LiveStreamQuality] {
         let source: [LiveStreamQuality] = availableQualities.isEmpty
             ? LiveStreamQuality.merged(streamCandidates.compactMap { candidate in
                 guard let qn = candidate.currentQN, qn > 0 else { return nil }
                 return LiveStreamQuality(qn: qn, description: candidate.qualityTitle)
             })
             : availableQualities
+        return source.filter { !rejectedQualityQNs.contains($0.qn) }
+    }
+    var castAvailableQualities: [CastQualityOption] {
         return CastQualityOption.normalized(
-            source.map { CastQualityOption(qn: $0.qn, title: $0.title) }
+            roomQualities.map { CastQualityOption(qn: $0.qn, title: $0.title) }
         )
     }
     var currentCastQualityQN: Int? {
@@ -264,15 +268,15 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         let previousCandidate = streamCandidates.indices.contains(currentCandidateIndex)
             ? streamCandidates[currentCandidateIndex]
             : nil
+        let generation = currentLoadGeneration
         let streamResult = try await api.fetchLiveStreamInfo(roomID: roomID, quality: qn)
+        guard !Task.isCancelled, isCurrentLoad(generation) else { throw CancellationError() }
         guard !streamResult.candidates.isEmpty else {
             throw BiliAPIError.emptyPlayURL
         }
         let candidates = LiveStreamStartupHealthMemory.shared.orderedStartupCandidates(streamResult.candidates)
         streamCandidates = candidates
-        if !streamResult.playableQualities.isEmpty {
-            availableQualities = streamResult.playableQualities
-        }
+        availableQualities = streamResult.playableQualities
         currentCandidateIndex = Self.preferredCandidateIndex(
             in: candidates,
             preferredQuality: qn,
@@ -329,6 +333,7 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
     }
     private func resetStreamSelectionState() {
         streamCandidates = []
+        rejectedQualityQNs.removeAll()
         availableQualities = []
         streamHTTPHeaders = [:]
         currentCandidateIndex = 0
@@ -811,6 +816,12 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         state = .loaded
         playerViewModel?.play()
     }
+    func applyQualitySwitch(requested qn: Int, selectedCandidate: LiveStreamURLCandidate) {
+        selectedQualityQN = selectedCandidate.currentQN ?? qn
+        if let actual = selectedCandidate.currentQN, actual > 0, actual != qn {
+            rejectedQualityQNs.insert(qn)
+        }
+    }
     func selectQuality(qn: Int) {
         guard qn > 0, qn != selectedQualityQN || currentQualityTitle == nil else { return }
         let generation = currentLoadGeneration
@@ -838,11 +849,11 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
             currentCandidateIndex = Self.preferredCandidateIndex(
                 in: candidates, preferredQuality: qn, preferredSource: previousCandidate)
             let selectedCandidate = streamCandidates[currentCandidateIndex]
-            selectedQualityQN = qn
+            applyQualitySwitch(requested: qn, selectedCandidate: selectedCandidate)
             updateStreamMenuItems()
             updateQualityMenuItems()
             streamFallbackMessage =
-                selectedCandidate.currentQN != qn ? "该画质暂不可用，已切到 \(currentQualityTitle ?? "可用画质")" : nil
+                selectedQualityQN != qn ? "该画质暂不可用，已切到 \(currentQualityTitle ?? "可用画质")" : nil
             triedSlowStartupHosts.removeAll()
             remainingSlowStartupRouteSwitches = LivePlaybackPolicy.maxSlowStartupRouteSwitches
             installPlayer(for: selectedCandidate, generation: generation, warmStartup: preloaded.warmStartup)
@@ -990,9 +1001,7 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
     func updateQualityMenuItems() {
         let currentQN = streamCandidates.indices.contains(currentCandidateIndex)
             ? streamCandidates[currentCandidateIndex].currentQN : selectedQualityQN
-        let qualities = availableQualities.isEmpty ? LiveStreamQuality.merged(streamCandidates.compactMap { candidate in
-                    candidate.currentQN.map { LiveStreamQuality(qn: $0, description: candidate.qualityTitle) }
-                }) : availableQualities
+        let qualities = roomQualities
         qualityMenuItems = qualities.map { quality in
             LiveStreamQualityMenuItem(qn: quality.qn, title: quality.title,
                 isSelected: quality.qn == currentQN || (currentQN == nil && quality.qn == selectedQualityQN))

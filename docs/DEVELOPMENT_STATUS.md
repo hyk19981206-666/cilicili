@@ -1,8 +1,15 @@
 # 开发接续状态
 
-更新于 2026-12-17（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+更新于 2026-12-22（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
-## 当前基线与环境
+## 2026-12-22 · Build 1041 工作区
+
+- 分支 `main`，基线提交 `0e06c37`。本轮仅修改工作区，未提交、未推送。三个 target 的 Debug / Release 均为 `2.2.3 (1041)`。
+- 已实现双列封面角标自适应、直播按可播放线路生成画质菜单及本地降档排除、全屏静态图渐进升级原图、观看记录每次进入刷新并隔离账号和分页请求。
+- 新增 XCTest 覆盖直播协议过滤与降档重置、原图自动请求条件、历史静默失败保留游标和成功空列表。Windows 仅做静态核对，未执行 Swift 编译或 XCTest。
+- 待 macos-26 / Xcode 26 运行单测并编译未签名 Release IPA。待设备确认窄封面显示、直播切档与投屏、快速翻图与失败重试、历史刷新及切换账号。
+
+## 已发布基线与环境
 
 - **仓库与分支**：https://github.com/Rone89/cilicili · 当前主分支 `main` 处于 `2.2.3`（Build `1040`，已同步推送 `origin/main` 与标签 `v2.2.3`）
 - **最新已发布版本**：`2.2.3`（Build `1040`）· GitHub Release：https://github.com/Rone89/cilicili/releases/tag/v2.2.3

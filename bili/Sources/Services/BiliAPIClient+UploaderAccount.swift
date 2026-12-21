@@ -829,10 +829,17 @@ extension BiliAPIClient {
         let response: BiliResponse<DynamicJSONValue> = try await get(
             base: baseURL, path: "/x/web-interface/history/cursor", query: [
                 "type": "archive", "ps": String(pageSize), "max": String(cursor?.max ?? 0),
-                "view_at": String(cursor?.viewAt ?? 0), ], cookieHeader: context.cookieHeader)
+                "view_at": String(cursor?.viewAt ?? 0),
+            ], cookieHeader: context.cookieHeader,
+            cachePolicy: cursor == nil ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy)
         try response.checkCode()
-        let entries = response.payload?.accountVideoEntries ?? []
-        let payloadCursor: AccountHistoryCursor? = response.payload?.objectValueForDynamicParsing?["cursor"]?
+        guard let payload = response.payload else { throw BiliAPIError.missingPayload }
+        let entries = payload.accountVideoEntries
+        if entries.isEmpty {
+            let list = payload.objectValueForDynamicParsing?["list"] ?? payload
+            guard case .array(let values) = list, values.isEmpty else { throw BiliAPIError.missingPayload }
+        }
+        let payloadCursor: AccountHistoryCursor? = payload.objectValueForDynamicParsing?["cursor"]?
             .objectValueForDynamicParsing.flatMap { c in
                 guard let max = c["max"]?.intValueForDynamicParsing,
                     let viewAt = (c["view_at"] ?? c["viewAt"])?.intValueForDynamicParsing

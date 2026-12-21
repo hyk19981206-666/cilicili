@@ -1646,6 +1646,44 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         XCTAssertEqual(Self.queryValues(in: components)["pn"], "3")
         XCTAssertEqual(Self.queryValues(in: components)["ps"], "15")
     }
+    @MainActor func testSilentHistoryRefreshPreservesCursorOnFailureAndClearsOnEmptySuccess() async throws {
+        let recorder = RequestContractRecorder()
+        RequestContractURLProtocol.install { request in
+            recorder.record(request)
+            switch recorder.requests.count {
+            case 1:
+                return Self.response(for: request, body: """
+                    {"code":0,"data":{"cursor":{"max":42,"view_at":1234},
+                    "list":[{"bvid":"BV42","title":"A"},{"bvid":"BV42","title":"A"}]}}
+                    """)
+            case 2:
+                return Self.response(for: request, body: #"{"code":-404,"message":"unavailable"}"#)
+            case 3:
+                return Self.response(for: request, body: #"{"code":0,"data":{"list":[{"bvid":"BV43"}]}}"#)
+            default:
+                return Self.response(for: request, body: #"{"code":0,"data":{"list":[]}}"#)
+            }
+        }
+        defer { RequestContractURLProtocol.reset() }
+        let api = try makeAPI(cookieHeader: "SESSDATA=test; DedeUserID=1001; bili_jct=csrf")
+        let model = MineViewModel(api: api, sessionStore: api.sessionStore)
+        await model.refreshHistory()
+        XCTAssertEqual(model.accountHistory.count, 1)
+        await model.refreshHistory(silent: true)
+        XCTAssertEqual(model.historyState, .loaded)
+        XCTAssertTrue(model.historyHasMore)
+        XCTAssertEqual(model.accountHistory.count, 1)
+        XCTAssertEqual(recorder.request?.cachePolicy, .reloadIgnoringLocalCacheData)
+        await model.loadMoreHistory()
+        let page = try XCTUnwrap(recorder.request)
+        XCTAssertEqual(Self.queryValue(named: "max", in: page), "42")
+        XCTAssertEqual(Self.queryValue(named: "view_at", in: page), "1234")
+        XCTAssertEqual(model.accountHistory.count, 2)
+        await model.refreshHistory(silent: true)
+        XCTAssertEqual(model.historyState, .loaded)
+        XCTAssertTrue(model.accountHistory.isEmpty)
+        XCTAssertFalse(model.historyHasMore)
+    }
     @MainActor func testAccountHistoryRequiresAuthenticatedHistoryAccount() async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
         let recorder = RequestContractRecorder()

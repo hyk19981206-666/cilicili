@@ -129,12 +129,8 @@ nonisolated enum ZoomyViewerImageSizing {
 
 nonisolated enum ZoomyOriginalLoadState: Equatable {
     case idle, loading, failed
-    var buttonTitle: String {
-        switch self {
-        case .idle: "查看原图"
-        case .loading: "加载原图"
-        case .failed: "重试原图"
-        }
+    func shouldAutoRequest(isSelected: Bool, alreadyRequested: Bool, canRequest: Bool) -> Bool {
+        self == .idle && isSelected && !alreadyRequested && canRequest
     }
 }
 
@@ -167,6 +163,7 @@ struct ZoomyFullScreenImageViewer: View {
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
     @State private var areActionControlsVisible = true
+    @State private var failedPreviewIDs = Set<String>()
     @State private var originalRequestedItemIDs = Set<String>()
     @State private var originalLoadStates: [String: ZoomyOriginalLoadState] = [:]
     @State private var originalRetryRequests: [String: Int] = [:]
@@ -203,15 +200,17 @@ struct ZoomyFullScreenImageViewer: View {
             if nextHeight > 1 { viewportHeight = nextHeight }
         }.onAppear {
             syncSelectedItemContext()
+            autoRequestOriginalIfNeeded(for: selectedItem.id)
             prewarmNeighborImages()
         }.onChange(of: selectedItemID) { _, _ in
             syncSelectedItemContext()
+            autoRequestOriginalIfNeeded(for: selectedItem.id)
             prewarmNeighborImages()
         }.confirmationDialog("图片操作", isPresented: $isLongPressActionSheetPresented, titleVisibility: .hidden) {
             Button("保存图片") { saveCurrentImage() }
             Button("分享图片") { shareCurrentImage() }
-            if canRequestOriginalSelectedMedia {
-                Button(selectedOriginalLoadState.buttonTitle) { requestOriginalSelectedMedia() }
+            if selectedOriginalLoadState == .failed && canRequestOriginalSelectedMedia {
+                Button("重试原图") { requestOriginalSelectedMedia() }
             }
         }.sheet(item: $sharePayload) { payload in ZoomyActivityView(activityItems: payload.activityItems) }.onDisappear
         { toastTask?.cancel() }.statusBarHidden(true).accessibilityLabel("图片预览")
@@ -301,16 +300,12 @@ struct ZoomyFullScreenImageViewer: View {
                         shareCurrentImage()
                     }.disabled(!canExportSelectedMedia || isSavingImage || isPreparingShare)
                 }.padding(.horizontal, 10).padding(.vertical, 2).biliGlassEffect(interactive: true, in: Capsule())
-                if canRequestOriginalSelectedMedia {
+                if selectedOriginalLoadState == .failed && canRequestOriginalSelectedMedia {
                     Button(action: requestOriginalSelectedMedia) {
-                        HStack(spacing: 6) {
-                            if selectedOriginalLoadState == .loading { ProgressView().controlSize(.small) }
-                            Text(selectedOriginalLoadState.buttonTitle)
-                        }.frame(minHeight: ZoomyViewerInteractionPolicy.minimumControlSide).padding(.horizontal, 14)
-                    }.disabled(selectedOriginalLoadState == .loading).font(.caption.weight(.semibold)).buttonStyle(
-                        .plain
-                    ).foregroundStyle(.primary).biliGlassEffect(interactive: true, in: Capsule()).accessibilityLabel(
-                        selectedOriginalLoadState.buttonTitle)
+                        Text("重试原图").frame(minHeight: ZoomyViewerInteractionPolicy.minimumControlSide)
+                            .padding(.horizontal, 14)
+                    }.font(.caption.weight(.semibold)).buttonStyle(.plain)
+                        .foregroundStyle(.primary).biliGlassEffect(interactive: true, in: Capsule())
                 }
             }.padding(.leading, chromeInsets.leading).padding(.trailing, chromeInsets.trailing)
                 .padding(.bottom, chromeInsets.bottom).opacity(actionBarOpacity)
@@ -360,8 +355,14 @@ struct ZoomyFullScreenImageViewer: View {
             ZoomyViewerImagePage(
                 item: resolved, initialImage: initImg, targetPixelSize: targetPixelSize,
                 loadsOriginalImage: originalRequestedItemIDs.contains(resolved.id),
+                originalFailed: originalLoadStates[resolved.id] == .failed,
                 originalRetryRequestID: originalRetryRequests[resolved.id, default: 0],
-                onOriginalLoadStateChanged: { originalLoadStates[resolved.id] = $0 }, isSelected: isItemSelected,
+                onOriginalLoadStateChanged: { originalLoadStates[resolved.id] = $0 },
+                onPreviewFailed: {
+                    guard resolved.id == selectedItem.id, !resolved.needsOriginalMedia else { return }
+                    failedPreviewIDs.insert(resolved.id)
+                    autoRequestOriginalIfNeeded(for: resolved.id)
+                }, isSelected: isItemSelected,
                 isDismissGestureEnabled: isItemSelected && !isPagingTransitioning, isPresented: $isPresented,
                 onSingleTap: {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { areActionControlsVisible.toggle() }
@@ -376,7 +377,9 @@ struct ZoomyFullScreenImageViewer: View {
                         if let image = snapshot.image { viewerGroup?.setImage(image, for: itemID, quality: .viewer) }
                         guard itemID == selectedItemID else { return }
                     }
+                    guard itemID == selectedItem.id else { return }
                     selectedSnapshot = snapshot
+                    autoRequestOriginalIfNeeded(for: itemID)
                     if let image = snapshot.image { onImageUpdated(image) }
                 })
         } else {
@@ -396,11 +399,19 @@ struct ZoomyFullScreenImageViewer: View {
         originalLoadStates[selectedItem.id, default: .idle]
     }
     private var canRequestOriginalSelectedMedia: Bool {
-        !selectedItem.needsOriginalMedia && selectedItem.displayURL != nil && selectedSnapshot?.isFinal == true
-            && ZoomyViewerImageSizing.shouldOfferOriginalUpgrade(
-                sourcePixelSize: selectedItem.originalPixelSize ?? selectedSnapshot?.sourcePixelSize,
-                baseTargetPixelSize: targetPixelSize)
-            && selectedSnapshot?.isOriginalQuality != true
+        guard !selectedItem.needsOriginalMedia, selectedItem.displayURL != nil,
+            selectedSnapshot?.isOriginalQuality != true else { return false }
+        if failedPreviewIDs.contains(selectedItem.id) || selectedOriginalLoadState == .failed { return true }
+        return selectedSnapshot?.isFinal == true && ZoomyViewerImageSizing.shouldOfferOriginalUpgrade(
+            sourcePixelSize: selectedItem.originalPixelSize ?? selectedSnapshot?.sourcePixelSize,
+            baseTargetPixelSize: targetPixelSize)
+    }
+    private func autoRequestOriginalIfNeeded(for id: String) {
+        guard selectedOriginalLoadState.shouldAutoRequest(
+            isSelected: isPresented && id == selectedItem.id,
+            alreadyRequested: originalRequestedItemIDs.contains(id), canRequest: canRequestOriginalSelectedMedia
+        ) else { return }
+        requestOriginalSelectedMedia()
     }
     private func requestOriginalSelectedMedia() {
         guard canRequestOriginalSelectedMedia, selectedOriginalLoadState != .loading else { return }
@@ -692,8 +703,9 @@ private struct ZoomyViewerImagePage: View {
     let item: ZoomyImagePreviewItem
     let initialImage: UIImage?
     let targetPixelSize: Int
-    let loadsOriginalImage: Bool
+    let loadsOriginalImage, originalFailed: Bool
     let originalRetryRequestID: Int
+    let onPreviewFailed: () -> Void
     let onOriginalLoadStateChanged: (ZoomyOriginalLoadState) -> Void
     let isSelected, isDismissGestureEnabled: Bool
     @Binding var isPresented: Bool
@@ -706,7 +718,9 @@ private struct ZoomyViewerImagePage: View {
     @State private var retryRequestID = 0
     init(
         item: ZoomyImagePreviewItem, initialImage: UIImage?, targetPixelSize: Int, loadsOriginalImage: Bool,
-        originalRetryRequestID: Int, onOriginalLoadStateChanged: @escaping (ZoomyOriginalLoadState) -> Void,
+        originalFailed: Bool, originalRetryRequestID: Int,
+        onOriginalLoadStateChanged: @escaping (ZoomyOriginalLoadState) -> Void,
+        onPreviewFailed: @escaping () -> Void,
         isSelected: Bool, isDismissGestureEnabled: Bool, isPresented: Binding<Bool>, onSingleTap: @escaping () -> Void,
         onLongPress: @escaping () -> Void, onDismissDragChanged: @escaping (String, CGPoint) -> Void,
         onDismissDragEnded: @escaping (String, CGPoint, CGPoint, Bool) -> Void,
@@ -716,7 +730,9 @@ private struct ZoomyViewerImagePage: View {
         self.initialImage = initialImage
         self.targetPixelSize = targetPixelSize
         self.loadsOriginalImage = loadsOriginalImage
+        self.originalFailed = originalFailed
         self.originalRetryRequestID = originalRetryRequestID
+        self.onPreviewFailed = onPreviewFailed
         self.onOriginalLoadStateChanged = onOriginalLoadStateChanged
         self.isSelected = isSelected
         self.isDismissGestureEnabled = isDismissGestureEnabled
@@ -749,7 +765,7 @@ private struct ZoomyViewerImagePage: View {
                     onLongPress: onLongPress, onDismissDragChanged: { onDismissDragChanged(item.id, $0) },
                     onDismissDragEnded: { onDismissDragEnded(item.id, $0, $1, $2) }
                 ).ignoresSafeArea().onAppear { reportSnapshotIfNeeded() }
-            } else if loader.loadFailed {
+            } else if loader.loadFailed || originalFailed {
                 failureIndicator
             } else {
                 GlassEffectContainer(spacing: 8) {
@@ -783,12 +799,20 @@ private struct ZoomyViewerImagePage: View {
                 loader.cancel()
                 return
             }
+            guard !originalFailed else { return }
             if loadsOriginalImage { onOriginalLoadStateChanged(.loading) }
+            let previousVersion = loader.snapshotVersion
             await loader.load(
                 item: item, targetPixelSize: effectiveTargetPixelSize, previewTargetPixelSize: targetPixelSize,
                 marksOriginalQuality: loadsOriginalImage && !item.needsOriginalMedia)
-            guard !Task.isCancelled else { return }
-            if loadsOriginalImage { onOriginalLoadStateChanged(loader.loadFailed ? .failed : .idle) }
+            guard !Task.isCancelled, isPresented else { return }
+            if loadsOriginalImage {
+                onOriginalLoadStateChanged(loader.loadFailed ? .failed : .idle)
+            } else if loader.loadFailed {
+                onPreviewFailed()
+            } else if loader.snapshotVersion == previousVersion {
+                reportSnapshotIfNeeded()
+            }
         }.onAppear { reportSnapshotIfNeeded() }.onChange(of: loader.snapshotVersion) { _, _ in reportSnapshotIfNeeded()
         }.onChange(of: isPresented) { _, presented in if !presented { loader.cancel() } }.onDisappear {
             loader.cancel()
@@ -823,12 +847,14 @@ private struct ZoomyViewerImagePage: View {
         VStack(spacing: 12) {
             Image(systemName: "photo.badge.exclamationmark").font(.system(size: 30, weight: .medium))
             Text("图片加载失败").font(.subheadline.weight(.semibold))
-            Button(action: retryLoading) {
-                Label("重新加载", systemImage: "arrow.clockwise").font(.subheadline.weight(.semibold)).padding(
-                    .horizontal, 14
-                ).frame(height: 38)
-            }.buttonStyle(.plain).biliLiquidGlassForeground(shadowOpacity: 0.34).biliGlassEffect(
-                tint: .black.opacity(0.24), interactive: true, in: Capsule())
+            if !loadsOriginalImage {
+                Button(action: retryLoading) {
+                    Label("重新加载", systemImage: "arrow.clockwise").font(.subheadline.weight(.semibold)).padding(
+                        .horizontal, 14
+                    ).frame(height: 38)
+                }.buttonStyle(.plain).biliLiquidGlassForeground(shadowOpacity: 0.34).biliGlassEffect(
+                    tint: .black.opacity(0.24), interactive: true, in: Capsule())
+            }
         }.foregroundStyle(.primary).accessibilityElement(children: .contain)
     }
     private func retryLoading() {
@@ -851,7 +877,6 @@ private struct ZoomyViewerImagePage: View {
         marksOriginalQuality: Bool = false
     ) async {
         cancel()
-        loadGeneration &+= 1
         let generation = loadGeneration
         guard let url = item.loadingURL(targetPixelSize: previewTargetPixelSize, requestsOriginal: marksOriginalQuality)
         else {
@@ -912,6 +937,7 @@ private struct ZoomyViewerImagePage: View {
         await task?.value
     }
     func cancel() {
+        loadGeneration &+= 1
         task?.cancel()
         task = nil
         isLoadingFinalMedia = false

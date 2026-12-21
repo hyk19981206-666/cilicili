@@ -130,12 +130,18 @@ nonisolated struct LivePlayInfoData: Decodable {
     let playurlInfo: LivePlayURLInfo?
     enum CodingKeys: String, CodingKey { case playurlInfo = "playurl_info" }
     var playableURLCandidates: [LiveStreamURLCandidate] {
-        playurlInfo?.playurl?.stream?.playableURLCandidates(preferHLS: true) ?? []
+        playurlInfo?.playurl?.stream?.playableURLCandidates ?? []
     }
     var availableQualities: [LiveStreamQuality] {
-        let described = playurlInfo?.playurl?.qualityDescriptions ?? []
-        let accepted = playurlInfo?.playurl?.stream?.acceptedQualities ?? []
-        return LiveStreamQuality.merged(described + accepted)
+        guard let playurl = playurlInfo?.playurl else { return [] }
+        let supported = playurl.stream?.playableCodecs.flatMap { $0.codec.acceptedQualities } ?? []
+        var titles: [Int: String] = [:]
+        for quality in playurl.qualityDescriptions ?? [] where titles[quality.qn] == nil {
+            titles[quality.qn] = quality.description?.trimmedNil
+        }
+        return LiveStreamQuality.merged(supported).map {
+            LiveStreamQuality(qn: $0.qn, description: titles[$0.qn])
+        }
     }
 }
 
@@ -322,22 +328,24 @@ nonisolated struct LiveStream: Decodable {
 }
 
 nonisolated extension Array where Element == LiveStream {
-    fileprivate var acceptedQualities: [LiveStreamQuality] {
-        LiveStreamQuality.merged(flatMap { ($0.format ?? []).flatMap { ($0.codec
-            ?? []).flatMap(\.acceptedQualities) } })
-    }
-    fileprivate func playableURLCandidates(preferHLS: Bool) -> [LiveStreamURLCandidate] {
-        var seen = Set<String>()
-        return flatMap { stream in
-            (stream.format ?? []).flatMap { format in
-                (format.codec ?? []).flatMap {
-                    $0.playableURLCandidates(protocolName: stream.protocolName, formatName: format.formatName, source: "v2")
+    fileprivate var playableCodecs: [(codec: LiveStreamCodec, candidates: [LiveStreamURLCandidate])] {
+        var result: [(LiveStreamCodec, [LiveStreamURLCandidate])] = []
+        for stream in self {
+            for format in stream.format ?? [] {
+                for codec in format.codec ?? [] {
+                    let candidates = codec.playableURLCandidates(
+                        protocolName: stream.protocolName, formatName: format.formatName, source: "v2"
+                    ).filter(\.isPlayable)
+                    if !candidates.isEmpty { result.append((codec, candidates)) }
                 }
             }
-        }.filter { candidate in
-            guard candidate.url.scheme == "https" || candidate.url.scheme == "http" else { return false }
-            return !preferHLS || candidate.isLikelyHLS || candidate.url.isLikelyAVPlayerFile
-        }.sorted { $0.livePlaybackPriorityScore < $1.livePlaybackPriorityScore }
+        }
+        return result
+    }
+    fileprivate var playableURLCandidates: [LiveStreamURLCandidate] {
+        var seen = Set<String>()
+        return playableCodecs.flatMap { $0.candidates }
+            .sorted { $0.livePlaybackPriorityScore < $1.livePlaybackPriorityScore }
             .filter { seen.insert($0.url.absoluteString).inserted }
     }
 }
@@ -361,7 +369,7 @@ nonisolated struct LiveStreamCodec: Decodable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         codecName = try c.opt(.codecName)
-        currentQN = c.lossyInt(.currentQN)
+        currentQN = c.lossyInt(.currentQN).flatMap { $0 > 0 ? $0 : nil }
         acceptQN = try c.opt(.acceptQN)
         baseURL = try c.opt(.baseURL) ?? ""
         urlInfo = try c.opt(.urlInfo)
@@ -404,6 +412,11 @@ nonisolated struct LiveStreamURLInfo: Decodable {
 }
 
 nonisolated extension LiveStreamURLCandidate {
+    fileprivate var isPlayable: Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+            url.host?.isEmpty == false else { return false }
+        return isLikelyHLS || url.isLikelyAVPlayerFile
+    }
     fileprivate var livePlaybackPriorityScore: Int {
         var score = isLikelyHLS ? 0 : 10_000
         if formatName?.localizedCaseInsensitiveContains("fmp4") == true { score -= 600 }

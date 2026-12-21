@@ -1096,9 +1096,15 @@ struct AccountLibraryListPage: View {
                 if !searchText.isEmpty { searchText = "" }
                 if sortOrder != .original { sortOrder = .original }
                 if viewingFilter != .all { viewingFilter = .all }
+                if kind == .history {
+                    viewModel.synchronizeHistoryAccount()
+                    guard sessionStore.isLoggedIn else { return }
+                    await viewModel.refreshHistory(silent: !viewModel.accountHistory.isEmpty)
+                    return
+                }
                 guard !viewModel.libraryManagement.isBusy else { return }
                 await viewModel.synchronizeManagedLibrary(kind: kind)
-                if kind == .history || state == .idle, sessionStore.isLoggedIn, items.isEmpty, !state.isLoading {
+                if state == .idle, sessionStore.isLoggedIn, items.isEmpty, !state.isLoading {
                     await reload()
                 }
             }.refreshable { await reload() }
@@ -1159,7 +1165,11 @@ struct AccountLibraryListPage: View {
     }
     private var managementEnabled: Bool { sessionStore.isLoggedIn && kind == .watchLater }
     private var managedTaskID: String {
-        "\(sessionStore.accountConfigurationVersion)-\(sessionStore.interactionAccountCredentialVersion)-\(sessionStore.historyAccountCredentialVersion)-\(sessionStore.playbackCredentialVersion)-\(libraryRevision.revision)"
+        if kind == .history {
+            return "history-\(sessionStore.historyAccountCredentialVersion)-\(sessionStore.playbackCredentialVersion)"
+                + "-\(sessionStore.isLoggedIn)"
+        }
+        return "\(sessionStore.accountConfigurationVersion)-\(sessionStore.interactionAccountCredentialVersion)-\(sessionStore.historyAccountCredentialVersion)-\(sessionStore.playbackCredentialVersion)-\(libraryRevision.revision)"
     }
     private var items: [AccountVideoEntry] {
         switch kind {

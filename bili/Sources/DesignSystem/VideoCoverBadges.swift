@@ -361,9 +361,6 @@ struct VideoCoverMetaOverlay: View {
         return playBadge
     }
     var body: some View {
-        let forcesHighContrast = reduceTransparency || colorSchemeContrast == .increased
-        let backing = VideoCoverLegibilityPolicy.resolvedCapsuleBackingOpacity(forcesHighContrast: forcesHighContrast)
-        let stroke = VideoCoverLegibilityPolicy.resolvedCapsuleStrokeOpacity(forcesHighContrast: forcesHighContrast)
         let activePlayBadge = visiblePlayBadge
         if showsViewCount || showsDuration || activePlayBadge != nil {
             ZStack(alignment: .bottom) {
@@ -373,31 +370,47 @@ struct VideoCoverMetaOverlay: View {
                         maxWidth: .infinity, maxHeight: .infinity, alignment: showsViewCount ? .center : .bottomLeading)
                 }
                 if showsViewCount || showsDuration {
-                    HStack(spacing: 5) {
-                        if showsViewCount {
-                            HStack(spacing: 3) {
-                                Image(systemName: "play.rectangle")
-                                Text(viewText)
-                            }.font(.caption2.monospacedDigit().weight(.medium)).foregroundStyle(.white)
-                                .padding(.horizontal, 6).padding(.vertical, 2.5)
-                                .background(Color.black.opacity(backing), in: Capsule())
-                                .overlay {
-                                    Capsule().strokeBorder(
-                                        Color.white.opacity(stroke), lineWidth: forcesHighContrast ? 0.75 : 0.5)
-                                }
-                                .lineLimit(1).accessibilityElement(children: .ignore).accessibilityLabel("播放量 \(viewText)")
+                    Group {
+                        if showsViewCount && showsDuration {
+                            ViewThatFits(in: .horizontal) {
+                                metadataRow()
+                                metadataRow(compact: true)
+                                metadataRow(compact: true, showsIcon: false)
+                            }
+                        } else {
+                            metadataRow()
                         }
-                        if showsDuration {
-                            Spacer(minLength: 0)
-                            VideoCoverDurationBadge(
-                                durationText, style: usesLightweightDuration || showsViewCount ? .lightweight : .capsule
-                            ).layoutPriority(1)
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, horizontalPadding).padding(
-                        .bottom, bottomPadding)
+                    }.padding(.bottom, bottomPadding)
                 }
             }.allowsHitTesting(false)
         }
+    }
+    private func metadataRow(compact: Bool = false, showsIcon: Bool = true) -> some View {
+        let forcesHighContrast = reduceTransparency || colorSchemeContrast == .increased
+        let backing = VideoCoverLegibilityPolicy.resolvedCapsuleBackingOpacity(forcesHighContrast: forcesHighContrast)
+        let stroke = VideoCoverLegibilityPolicy.resolvedCapsuleStrokeOpacity(forcesHighContrast: forcesHighContrast)
+        return HStack(spacing: compact ? 1 : 5) {
+            if showsViewCount {
+                HStack(spacing: compact ? 2 : 3) {
+                    if showsIcon { Image(systemName: "play.rectangle") }
+                    Text(viewText).lineLimit(1).allowsTightening(true).minimumScaleFactor(0.8)
+                }.font(.caption2.monospacedDigit().weight(.medium)).foregroundStyle(.white)
+                    .padding(.horizontal, compact ? 3 : 6).padding(.vertical, 2.5)
+                    .background(Color.black.opacity(backing), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(
+                            Color.white.opacity(stroke), lineWidth: forcesHighContrast ? 0.75 : 0.5)
+                    }
+                    .lineLimit(1).accessibilityElement(children: .ignore).accessibilityLabel("播放量 \(viewText)")
+            }
+            if showsDuration {
+                Spacer(minLength: 0)
+                VideoCoverDurationBadge(
+                    durationText, style: usesLightweightDuration || showsViewCount ? .lightweight : .capsule
+                ).fixedSize(horizontal: true, vertical: false).layoutPriority(1)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, compact ? min(horizontalPadding, 3) : horizontalPadding)
     }
 }
 

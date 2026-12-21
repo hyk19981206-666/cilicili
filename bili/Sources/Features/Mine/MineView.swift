@@ -62,6 +62,7 @@ struct MineView: View {
                 historyCredentialVersion: sessionStore.historyAccountCredentialVersion,
                 interactionCredentialVersion: sessionStore.interactionAccountCredentialVersion)
         ) {
+            viewModel.synchronizeHistoryAccount()
             guard sessionStore.isLoggedIn else {
                 loadedMainAccountCredentialVersion = nil
                 loadedHistoryAccountCredentialVersion = nil
@@ -83,14 +84,12 @@ struct MineView: View {
                 _ = await (userRefresh, unreadRefresh)
                 return
             }
-            let historyNeeds = historyChanged && viewModel.historyState == .loaded
             let watchLaterNeeds = historyChanged && viewModel.watchLaterState == .loaded
             let favoritesNeed = interactionChanged && viewModel.favoriteState == .loaded
-            if historyNeeds || watchLaterNeeds || favoritesNeed {
-                async let h: Void = historyNeeds ? viewModel.refreshHistory() : ()
+            if watchLaterNeeds || favoritesNeed {
                 async let w: Void = watchLaterNeeds ? viewModel.refreshWatchLater() : ()
                 async let f: Void = favoritesNeed ? viewModel.refreshFavorites() : ()
-                _ = await (h, w, f)
+                _ = await (w, f)
             }
         }
     }

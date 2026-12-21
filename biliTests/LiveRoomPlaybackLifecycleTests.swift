@@ -4,6 +4,45 @@ import XCTest
 @testable import bili
 
 @MainActor final class LiveRoomPlaybackLifecycleTests: XCTestCase {
+    func testOnlyPlayableCodecsContributeRoomQualities() throws {
+        let json = """
+        {"playurl_info":{"playurl":{
+          "g_qn_desc":[{"qn":10000,"desc":"原画"},{"qn":400,"desc":"房间蓝光"},{"qn":250,"desc":"超清"}],
+          "stream":[
+            {"protocol_name":"http_stream","format":[{"format_name":"flv","codec":[
+              {"base_url":"https://example.com/a.flv","current_qn":10000,"accept_qn":[10000]}]}]},
+            {"protocol_name":"http_hls","format":[{"format_name":"ts","codec":[
+              {"base_url":"/missing.m3u8","current_qn":250,"accept_qn":[250]},
+              {"base_url":"https://example.com/a.m3u8","current_qn":400,"accept_qn":[400,150,150,0,-1]},
+              {"base_url":"https://example.com/b.m3u8","current_qn":80}]}]}
+          ]}}}
+        """
+        let data = try JSONDecoder.bili.decode(LivePlayInfoData.self, from: Data(json.utf8))
+        XCTAssertEqual(data.playableURLCandidates.count, 2)
+        XCTAssertEqual(data.availableQualities.map(\.qn), [400, 150, 80])
+        XCTAssertEqual(data.availableQualities.map(\.title), ["房间蓝光", "高清", "流畅"])
+    }
+    func testQualitySwitchDowngradeExpiresOnRoomReset() throws {
+        let name = "LiveRoomQualityTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let model = makeViewModel(defaults: defaults, keychainService: name)
+        let candidate = LiveStreamURLCandidate(
+            url: try XCTUnwrap(URL(string: "https://example.com/live.m3u8")), protocolName: "http_hls",
+            formatName: "ts", codecName: "avc", currentQN: 400, qualityTitle: nil, source: "v2")
+        let menu = [10000, 400, 150].map { LiveStreamQuality(qn: $0, description: nil) }
+        model.availableQualities = menu
+        model.streamCandidates = [candidate]
+        model.applyQualitySwitch(requested: 10000, selectedCandidate: candidate)
+        model.updateQualityMenuItems()
+        XCTAssertEqual(model.selectedQualityQN, 400)
+        XCTAssertEqual(model.qualityMenuItems.map(\.qn), [400, 150])
+        XCTAssertEqual(model.castAvailableQualities.map(\.qn), [400, 150])
+        model.stopPlaybackForNavigation()
+        model.availableQualities = menu
+        model.updateQualityMenuItems()
+        XCTAssertEqual(model.qualityMenuItems.map(\.qn), [10000, 400, 150])
+    }
     func testNavigationStopTerminatesAndUnregistersLivePlayer() {
         let coordinator = ActivePlaybackCoordinator.shared
         coordinator.stopActivePlayback()
