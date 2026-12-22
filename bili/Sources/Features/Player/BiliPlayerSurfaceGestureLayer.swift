@@ -48,6 +48,17 @@ nonisolated enum PlayerSurfaceGestureAxis: Equatable {
 }
 
 nonisolated enum PlayerSurfaceGestureAxisPolicy {
+    static func portraitFeedAxis(translation: CGSize, activationDistance: CGFloat) -> PlayerSurfaceGestureAxis? {
+        let h = abs(translation.width)
+        let v = abs(translation.height)
+        guard max(h, v) >= activationDistance else { return nil }
+        if v >= h { return .vertical }
+        if h > v * 1.4 { return .horizontal }
+        // Give shallow diagonals time to settle before locking the axis.
+        guard h >= 24 else { return nil }
+        return h >= v * 1.25 ? .horizontal : .vertical
+    }
+
     static func axis(translation: CGSize, activationDistance: CGFloat, dominanceRatio: CGFloat)
         -> PlayerSurfaceGestureAxis? {
         let h = abs(translation.width)
@@ -129,8 +140,10 @@ nonisolated enum PlayerSurfaceVerticalAdjustmentPolicy {
         in bounds: CGRect,
         safeAreaInsets: UIEdgeInsets,
         isFullscreenActive: Bool,
-        protectsBottomEdge: Bool = false
+        protectsBottomEdge: Bool = false,
+        isPortraitFeed: Bool = false
     ) -> CGFloat {
+        if isPortraitFeed { return max(safeAreaInsets.bottom + 4, 34) }
         let baseBottom = systemEdgeVerticalExclusionInsets(
             containerHeight: bounds.height,
             safeAreaInsets: safeAreaInsets,
@@ -148,7 +161,8 @@ nonisolated enum PlayerSurfaceVerticalAdjustmentPolicy {
         in bounds: CGRect,
         safeAreaInsets: UIEdgeInsets,
         isFullscreenActive: Bool,
-        protectsBottomEdge: Bool = false
+        protectsBottomEdge: Bool = false,
+        isPortraitFeed: Bool = false
     ) -> Bool {
         guard bounds.width > 0, bounds.height > 0,
               location.x >= 0, location.x <= bounds.width,
@@ -165,7 +179,8 @@ nonisolated enum PlayerSurfaceVerticalAdjustmentPolicy {
             in: bounds,
             safeAreaInsets: safeAreaInsets,
             isFullscreenActive: isFullscreenActive,
-            protectsBottomEdge: protectsBottomEdge
+            protectsBottomEdge: protectsBottomEdge,
+            isPortraitFeed: isPortraitFeed
         )
         return location.y >= topExclusion && location.y <= bounds.height - bottomExclusion
     }
@@ -921,9 +936,14 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
             safeAreaInsets: UIEdgeInsets,
             protectsBottomEdge: Bool
         ) {
-            guard let axis = PlayerSurfaceGestureAxisPolicy.axis(
-                    translation: CGSize(width: translation.x, height: translation.y), activationDistance: 8,
-                    dominanceRatio: 2.0) else { return }
+            let delta = CGSize(width: translation.x, height: translation.y)
+            let isPortraitFeed = parent.portraitFeedPaging != nil
+            let axis = isPortraitFeed
+                ? PlayerSurfaceGestureAxisPolicy.portraitFeedAxis(translation: delta, activationDistance: 8)
+                : PlayerSurfaceGestureAxisPolicy.axis(
+                    translation: delta, activationDistance: 8,
+                    dominanceRatio: parent.isFullscreenActive && size.height > size.width ? 1.25 : 2.0)
+            guard let axis else { return }
             switch axis {
             case .horizontal:
                 guard parent.canSeek, let duration = parent.clock.duration ?? parent.durationHint, duration > 0,
@@ -944,7 +964,8 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                     in: CGRect(origin: .zero, size: size),
                     safeAreaInsets: safeAreaInsets,
                     isFullscreenActive: parent.isFullscreenActive,
-                    protectsBottomEdge: protectsBottomEdge
+                    protectsBottomEdge: protectsBottomEdge,
+                    isPortraitFeed: isPortraitFeed
                 ) else {
                     panMode = .ignored
                     return
@@ -1104,7 +1125,8 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                        in: view.bounds,
                        safeAreaInsets: effectiveSafeAreaInsets(for: view),
                        isFullscreenActive: parent.isFullscreenActive,
-                       protectsBottomEdge: isTouchingWindowBottomEdge(for: view)
+                       protectsBottomEdge: isTouchingWindowBottomEdge(for: view),
+                       isPortraitFeed: parent.portraitFeedPaging != nil
                    )
                 {
                     panTouchBeganLocation = nil
@@ -1163,7 +1185,8 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                        in: view.bounds,
                        safeAreaInsets: effectiveSafeAreaInsets(for: view),
                        isFullscreenActive: parent.isFullscreenActive,
-                       protectsBottomEdge: isTouchingWindowBottomEdge(for: view)
+                       protectsBottomEdge: isTouchingWindowBottomEdge(for: view),
+                       isPortraitFeed: parent.portraitFeedPaging != nil
                    )
                 {
                     panTouchBeganLocation = nil

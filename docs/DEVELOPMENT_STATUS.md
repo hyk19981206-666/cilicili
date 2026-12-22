@@ -1,6 +1,13 @@
 # 开发接续状态
 
-更新于 2026-12-22（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+更新于 2026-12-23（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+
+## 2026-12-23 · Build 1044 工作区
+
+- 分支 `main`，基线 `14b14c2`。三个 target 的 Debug / Release 均为 `2.2.3 (1044)`。按要求未提交、未推送。
+- 竖屏刷视频从 8pt 开始判向，偏离竖直不超过 45° 优先翻页，横向位移超过纵向的 1.4 倍时拖进度。中间斜滑区到 24pt 按 1.25 倍分界。底部避让改为 max(安全区底距 + 4pt, 34pt)。普通竖屏全屏方向比降至 1.25，保留横屏、小窗及左侧 1/6 右滑返回逻辑。
+- 两处播放器控制器取消底边系统手势延迟，保留 Home 条自动隐藏。新增或更新 XCTest 覆盖斜滑决断、底边起点和系统手势。
+- Windows 静态核对版本、手势入口与系统边缘设置。待 Mac 用 Xcode 26.6 / iOS 26.5 SDK 编译、检查严格并发和告警并跑 XCTest。待 iPhone 验证低位斜滑翻页、横拖进度、左侧右滑返回、Home 条淡隐与一次上滑回桌面。
 
 ## 2026-12-22 · Build 1043 工作区
 

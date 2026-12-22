@@ -4,6 +4,40 @@ import XCTest
 @testable import bili
 
 final class PlayerSurfaceVerticalAdjustmentPolicyTests: XCTestCase {
+    func testPortraitFeedAxisResolvesDiagonalsBy24Points() {
+        func axis(_ x: CGFloat, _ y: CGFloat) -> PlayerSurfaceGestureAxis? {
+            PlayerSurfaceGestureAxisPolicy.portraitFeedAxis(
+                translation: CGSize(width: x, height: y), activationDistance: 8)
+        }
+        XCTAssertNil(axis(7, -7))
+        XCTAssertEqual(axis(4.62, -8), .vertical) // 30° from vertical
+        XCTAssertEqual(axis(-6.71, 8), .vertical) // 40°
+        XCTAssertEqual(axis(8, -8), .vertical) // 45°
+        XCTAssertEqual(axis(-8, 5), .horizontal)
+        XCTAssertNil(axis(14, 10))
+        XCTAssertNil(axis(23, -20))
+        XCTAssertEqual(axis(24, -20), .vertical)
+        XCTAssertEqual(axis(-24, 18), .horizontal)
+        XCTAssertEqual(axis(25, 20), .horizontal)
+    }
+
+    func testPortraitFeedProtectsHomeIndicatorButAllowsLowThumbStart() {
+        let bounds = CGRect(x: 0, y: 0, width: 402, height: 874)
+        func allows(_ distance: CGFloat, bottom: CGFloat = 34, feed: Bool = true) -> Bool {
+            PlayerSurfaceVerticalAdjustmentPolicy.allowsVerticalGestureStart(
+                at: CGPoint(x: bounds.midX, y: bounds.height - distance), in: bounds,
+                safeAreaInsets: UIEdgeInsets(top: 62, left: 0, bottom: bottom, right: 0),
+                isFullscreenActive: true, isPortraitFeed: feed)
+        }
+        XCTAssertTrue(allows(55))
+        XCTAssertFalse(allows(15))
+        XCTAssertTrue(allows(38))
+        XCTAssertFalse(allows(37))
+        XCTAssertTrue(allows(34, bottom: 0))
+        XCTAssertFalse(allows(33, bottom: 0))
+        XCTAssertFalse(allows(55, feed: false))
+    }
+
     func testAxisPolicyRequiresClearDirectionalIntent() {
         XCTAssertEqual(
             PlayerSurfaceGestureAxisPolicy.axis(

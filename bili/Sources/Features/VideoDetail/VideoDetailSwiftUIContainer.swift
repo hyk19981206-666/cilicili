@@ -2785,7 +2785,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         contentController.contentModel.updateCollapsedNavigationBarHeight(effectiveHeight)
     }
     override var prefersHomeIndicatorAutoHidden: Bool { isImmersivePlayback }
-    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { isImmersivePlayback ? .bottom : [] }
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { [] }
     #if HAS_IOS27_SDK
     @available(iOS 27.1, *) override var preferredVerticalBarBehavior: UIVerticalBarBehavior {
         let allowsPortraitFeedVerticalBar = PortraitFeedChromePolicy.allowsDuoVerticalBar(

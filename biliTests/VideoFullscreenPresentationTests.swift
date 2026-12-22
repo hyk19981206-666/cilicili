@@ -197,10 +197,11 @@ import XCTest
         XCTAssertFalse(bridge.prefersStatusBarHidden)
         XCTAssertTrue(chromeChanges.isEmpty)
 
-        // Entering portrait in-place fullscreen defers only .bottom edge (never .top Notification/Control Center).
+        // Auto-hide the indicator without deferring the system Home gesture.
         bridge.requestVideoDetailFullscreen()
         XCTAssertTrue(bridge.prefersStatusBarHidden)
-        XCTAssertEqual(bridge.preferredScreenEdgesDeferringSystemGestures, .bottom)
+        XCTAssertTrue(bridge.prefersHomeIndicatorAutoHidden)
+        XCTAssertEqual(bridge.preferredScreenEdgesDeferringSystemGestures, [])
     }
 
     func testOrientationLeaseMaskAndExitRestoration() {
@@ -1104,6 +1105,8 @@ import XCTest
             disablesVerticalBar: true,
             hidesHomeIndicator: true
         )
+        XCTAssertTrue(controller.prefersHomeIndicatorAutoHidden)
+        XCTAssertEqual(controller.preferredScreenEdgesDeferringSystemGestures, [])
         XCTAssertEqual(nav.navigationBar.barStyle, .black)
         XCTAssertEqual(nav.navigationBar.overrideUserInterfaceStyle, .dark)
 
