@@ -663,7 +663,7 @@ private struct DynamicVideoPostContextMenu: ViewModifier {
                                 AccessibilityNotification.Announcement("已添加到稍后再看").post()
                                 onNotice?("已添加到稍后再看")
                             } catch {
-                                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                                Haptics.warning()
                                 AccessibilityNotification.Announcement("添加到稍后再看失败").post()
                                 onNotice?("添加到稍后再看失败")
                             }
@@ -1139,7 +1139,7 @@ struct DynamicFeedActionBar: View {
         let account = dependencies.sessionStore.credentialSnapshot(
             for: .interaction, multiAccountEnabled: dependencies.libraryStore.multiAccountEnabled)
         guard account.isLoggedIn else {
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
             showActionMessage("请先登录账号", playsFeedback: false)
             return
         }
@@ -1161,7 +1161,7 @@ struct DynamicFeedActionBar: View {
                 } else {
                     withAnimation(.snappy(duration: 0.2)) { likeState = previousState }
                 }
-                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                Haptics.warning()
                 showActionMessage("操作失败：\(error.localizedDescription)", playsFeedback: false)
             }
             isMutatingLike = false

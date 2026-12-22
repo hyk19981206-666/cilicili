@@ -733,7 +733,7 @@ struct PlayerPerformanceOverlay: View {
                 UIPasteboard.general.string = PlayerPerformanceOverlayDiagnosticsCopyTextFormatter.text(
                     metricsID: diagnosticsStore.metricsID, session: session, diagnosticsStore: diagnosticsStore,
                     playerViewModel: playerViewModel, experimentSnapshot: experimentSnapshot)
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                Haptics.success()
                 AccessibilityNotification.Announcement("已复制诊断日志").post()
                 didCopy = true
                 Task { @MainActor in

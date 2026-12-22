@@ -823,7 +823,7 @@ struct SMSLoginView: View {
                     }
                 }
             } catch {
-                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                Haptics.warning()
                 message = error.localizedDescription
                 messageIsError = true
             }
@@ -845,7 +845,7 @@ struct SMSLoginView: View {
                 try? await Task.sleep(for: .milliseconds(800))
                 dismiss()
             } catch {
-                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                Haptics.warning()
                 message = error.localizedDescription
                 messageIsError = true
             }

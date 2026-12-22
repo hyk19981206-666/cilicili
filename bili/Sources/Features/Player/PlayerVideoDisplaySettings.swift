@@ -198,7 +198,7 @@ struct PlayerVideoDisplaySelectorsSection: View {
                     }
                 }
             }
-            .sensoryFeedback(.selection, trigger: viewModel.videoAspectMode)
+            .hapticSelection(trigger: viewModel.videoAspectMode)
             .accessibilityIdentifier("ui.player.aspectMode")
         }
     }
@@ -296,7 +296,7 @@ struct PlayerVideoDisplaySelectorsSection: View {
                     }
                 }
             }
-            .sensoryFeedback(.selection, trigger: viewModel.videoMirrorTransform)
+            .hapticSelection(trigger: viewModel.videoMirrorTransform)
         }
     }
 

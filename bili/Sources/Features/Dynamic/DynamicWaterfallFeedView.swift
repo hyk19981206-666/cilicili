@@ -530,7 +530,7 @@ private struct DynamicWaterfallCard: View {
                             Haptics.success()
                             showCardNotice("已加稍后再看", isWarning: false)
                         } catch {
-                            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                            Haptics.warning()
                             showCardNotice("添加稍后再看失败", isWarning: true)
                         }
                     }
@@ -730,7 +730,7 @@ private struct DynamicWaterfallCard: View {
         let account = dependencies.sessionStore.credentialSnapshot(
             for: .interaction, multiAccountEnabled: dependencies.libraryStore.multiAccountEnabled)
         guard account.isLoggedIn else {
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
             showCardNotice("请先登录账号", isWarning: true)
             return
         }
@@ -747,7 +747,7 @@ private struct DynamicWaterfallCard: View {
         Task { @MainActor in
             do { try await dependencies.api.setDynamicLike(dynamicID: display.dynamicID, liked: target.isLiked) } catch
             {
-                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                Haptics.warning()
                 if reduceMotion {
                     likeState = previous
                 } else {

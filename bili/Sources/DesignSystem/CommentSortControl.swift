@@ -137,9 +137,9 @@ struct CommentSortControl: View {
                 .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: selectedSort)
         } primaryAction: {
             selectSort(selectedSort.toggled)
-        }.buttonStyle(.plain).menuIndicator(.hidden).disabled(!isInteractive).sensoryFeedback(
-            .selection, trigger: selectedSort
-        ).accessibilityIdentifier("comments.sort").accessibilityLabel("评论排序").accessibilityValue(selectedSort.title)
+        }.buttonStyle(.plain).menuIndicator(.hidden).disabled(!isInteractive)
+            .hapticSelection(trigger: selectedSort)
+            .accessibilityIdentifier("comments.sort").accessibilityLabel("评论排序").accessibilityValue(selectedSort.title)
             .accessibilityHint("轻点切换最热或最新评论，长按打开排序菜单")
     }
 }

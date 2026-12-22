@@ -437,7 +437,7 @@ private struct AccountMessageFeedbackBannerModifier: ViewModifier {
             .task(id: activeBanner?.message) {
                 guard let banner = activeBanner else { return }
                 if banner.isError {
-                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                    Haptics.warning()
                 }
                 AccessibilityNotification.Announcement(banner.message).post()
                 let isAssistive = UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning

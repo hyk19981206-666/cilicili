@@ -184,7 +184,7 @@ private struct SearchVideoContextMenuModifier: ViewModifier {
     }
     private func addToWatchLater() async {
         guard let aid = video.aid, aid > 0 else {
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
             onActionFeedback?(false, "当前视频暂不支持稍后再看")
             return
         }
@@ -194,7 +194,7 @@ private struct SearchVideoContextMenuModifier: ViewModifier {
             Haptics.success()
             onActionFeedback?(true, "已添加到稍后再看")
         } catch {
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
             onActionFeedback?(false, error.localizedDescription)
         }
     }

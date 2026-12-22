@@ -2703,21 +2703,97 @@ private struct PlayableMediaWarmupSource: Sendable {
     }
 }
 
+nonisolated enum HapticFeedbackStrength: String, CaseIterable, Sendable {
+    case off, soft, clear, strong
+
+    static let storageKey = "cc.bili.hapticFeedbackStrength.v1"
+    static let defaultValue: Self = .clear
+
+    static func read(from defaults: UserDefaults = .standard) -> Self {
+        defaults.string(forKey: storageKey).flatMap(Self.init(rawValue:)) ?? defaultValue
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.storageKey)
+    }
+
+    var title: String {
+        switch self {
+        case .off: "关闭"
+        case .soft: "柔和"
+        case .clear: "清晰"
+        case .strong: "强劲"
+        }
+    }
+
+    nonisolated enum Event: CaseIterable {
+        case light, medium, selection, success, warning, error
+    }
+
+    nonisolated enum Output: Equatable {
+        case silent
+        case impact(UIImpactFeedbackGenerator.FeedbackStyle, CGFloat)
+        case selection
+        case notification(UINotificationFeedbackGenerator.FeedbackType)
+    }
+
+    func output(for event: Event) -> Output {
+        switch (self, event) {
+        case (.off, _): .silent
+        case (.soft, .light): .impact(.light, 0.65)
+        case (.soft, .medium): .impact(.medium, 0.75)
+        case (.soft, .selection): .selection
+        case (.clear, .light): .impact(.medium, 0.72)
+        case (.clear, .medium): .impact(.heavy, 0.82)
+        case (.clear, .selection): .impact(.light, 0.85)
+        case (.strong, .light): .impact(.rigid, 0.95)
+        case (.strong, .medium): .impact(.heavy, 1.0)
+        case (.strong, .selection): .impact(.medium, 0.90)
+        case (_, .success): .notification(.success)
+        case (_, .warning): .notification(.warning)
+        case (_, .error): .notification(.error)
+        }
+    }
+}
+
 @MainActor enum Haptics {
-    private static let lightImpactGenerator = UIImpactFeedbackGenerator(style: .light)
-    private static let mediumImpactGenerator = UIImpactFeedbackGenerator(style: .medium)
+    private static var impacts: [UIImpactFeedbackGenerator.FeedbackStyle: UIImpactFeedbackGenerator] = [:]
+    private static let selectionGenerator = UISelectionFeedbackGenerator()
     private static let notificationGenerator = UINotificationFeedbackGenerator()
-    static func light() {
-        lightImpactGenerator.impactOccurred(intensity: 0.65)
-        lightImpactGenerator.prepare()
+
+    static func light() { play(.light) }
+    static func medium() { play(.medium) }
+    static func selection() { play(.selection) }
+    static func success() { play(.success) }
+    static func warning() { play(.warning) }
+    static func error() { play(.error) }
+
+    static func preview(for strength: HapticFeedbackStrength) {
+        play(.light, strength: strength)
     }
-    static func medium() {
-        mediumImpactGenerator.impactOccurred(intensity: 0.75)
-        mediumImpactGenerator.prepare()
+
+    private static func play(_ event: HapticFeedbackStrength.Event, strength: HapticFeedbackStrength = .read()) {
+        switch strength.output(for: event) {
+        case .silent:
+            return
+        case let .impact(style, intensity):
+            let generator = impacts[style] ?? UIImpactFeedbackGenerator(style: style)
+            impacts[style] = generator
+            generator.impactOccurred(intensity: intensity)
+            generator.prepare()
+        case .selection:
+            selectionGenerator.selectionChanged()
+            selectionGenerator.prepare()
+        case let .notification(type):
+            notificationGenerator.notificationOccurred(type)
+            notificationGenerator.prepare()
+        }
     }
-    static func success() {
-        notificationGenerator.notificationOccurred(.success)
-        notificationGenerator.prepare()
+}
+
+extension View {
+    @MainActor func hapticSelection<T: Equatable>(trigger: T) -> some View {
+        onChange(of: trigger, initial: false) { Haptics.selection() }
     }
 }
 

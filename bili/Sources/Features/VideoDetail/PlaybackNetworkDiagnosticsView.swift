@@ -785,7 +785,7 @@ struct PlaybackNetworkDiagnosticsSheet: View {
     }
     private func copyDiagnostics() {
         UIPasteboard.general.string = diagnosticsText
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        Haptics.success()
         AccessibilityNotification.Announcement("已复制诊断信息").post()
         let token = UUID()
         copiedMessageTask?.cancel()

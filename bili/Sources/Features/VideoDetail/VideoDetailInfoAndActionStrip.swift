@@ -376,7 +376,7 @@ struct VideoDetailMoreMenu: View {
             }
     }
     private func reportWatchLaterError(_ message: String) {
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        Haptics.warning()
         let fullMessage = "稍后再看：\(message)"
         AccessibilityNotification.Announcement(fullMessage).post()
         onErrorNotice?(fullMessage)

@@ -2,6 +2,13 @@
 
 更新于 2026-12-22（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-22 · Build 1043 工作区
+
+- 分支 `main`，基线 `35fbe29`。按要求未提交、未推送。三个 target 的 Debug / Release 均为 `2.2.3 (1043)`。
+- 我的 → 体验与浏览 → 外观与显示 → 震动强度。默认清晰，可选关闭、柔和、清晰、强劲。切换时按新档位预览一次轻触，关闭静默。设置搜索支持震动、振动和触觉反馈。
+- 39 处 UIKit 调用、14 处 SwiftUI 选择反馈已统一使用 Haptics。新增 HapticsSettingsTests 覆盖持久化、非法值回退、静默和参数映射。未改根页切 Tab 和竖屏返回手势。
+- Windows 静态核验通过。全仓 Swift 核心外无 FeedbackGenerator 或 .sensoryFeedback 残留，六处版本一致。待 Mac 用 Xcode 26.6 / iOS 26.5 SDK 编译、检查严格并发与告警并跑 XCTest。待 iPhone 验证试震次数、强度差别、关闭静默及重启持久化。
+
 ## 2026-12-22 · Build 1042 工作区
 
 - 分支 `main`，基线 `015bfd5`。本轮按要求未提交、未推送。三个 target 的 Debug / Release 均为 `2.2.3 (1042)`。

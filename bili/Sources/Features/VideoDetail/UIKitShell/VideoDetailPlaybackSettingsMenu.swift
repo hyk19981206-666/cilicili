@@ -257,7 +257,7 @@ struct PlaybackSettingsQuickActionsGrid: View {
                     title: danmakuEnabled ? "弹幕已开" : "弹幕已关",
                     systemImage: danmakuEnabled ? "text.bubble.fill" : "text.bubble", isActive: danmakuEnabled,
                     action: onToggleDanmaku
-                ).sensoryFeedback(.selection, trigger: danmakuEnabled)
+                ).hapticSelection(trigger: danmakuEnabled)
                     .accessibilityIdentifier("ui.player.danmakuToggle")
                 PlaybackSettingsWatchLaterTile(
                     detailViewModel: detailViewModel, libraryStore: libraryStore, style: style, onShowToast: onShowToast
@@ -269,16 +269,16 @@ struct PlaybackSettingsQuickActionsGrid: View {
                 quickTile(
                     title: "应用外画中画", systemImage: libraryStore.pictureInPictureEnabled ? "pip.fill" : "pip",
                     isActive: libraryStore.pictureInPictureEnabled
-                ) { libraryStore.setPictureInPictureEnabled(!libraryStore.pictureInPictureEnabled) }.sensoryFeedback(
-                    .selection, trigger: libraryStore.pictureInPictureEnabled
-                ).accessibilityIdentifier("ui.player.pictureInPicture")
+                ) { libraryStore.setPictureInPictureEnabled(!libraryStore.pictureInPictureEnabled) }
+                    .hapticSelection(trigger: libraryStore.pictureInPictureEnabled)
+                    .accessibilityIdentifier("ui.player.pictureInPicture")
                 quickTile(
                     title: "应用内小窗",
                     systemImage: libraryStore.autoPictureInPictureOnExitEnabled
                         ? "rectangle.inset.bottomright.filled" : "rectangle.on.rectangle",
                     isActive: libraryStore.autoPictureInPictureOnExitEnabled
                 ) { libraryStore.setAutoPictureInPictureOnExitEnabled(!libraryStore.autoPictureInPictureOnExitEnabled) }
-                .sensoryFeedback(.selection, trigger: libraryStore.autoPictureInPictureOnExitEnabled)
+                .hapticSelection(trigger: libraryStore.autoPictureInPictureOnExitEnabled)
                 .accessibilityIdentifier("ui.player.autoPictureInPictureOnExit")
                 quickTile(
                     title: "后台播放",
@@ -288,7 +288,7 @@ struct PlaybackSettingsQuickActionsGrid: View {
                     let next = !libraryStore.backgroundPlaybackEnabled
                     libraryStore.setBackgroundPlaybackEnabled(next)
                     viewModel.setBackgroundPlaybackEnabled(next)
-                }.sensoryFeedback(.selection, trigger: libraryStore.backgroundPlaybackEnabled).accessibilityIdentifier(
+                }.hapticSelection(trigger: libraryStore.backgroundPlaybackEnabled).accessibilityIdentifier(
                     "ui.player.backgroundPlayback")
                 sleepTimerTile
             }
@@ -516,7 +516,7 @@ struct PlaybackSettingsInlineSelectorsCard: View {
                         }
                     }
                 }
-            }.sensoryFeedback(.selection, trigger: viewModel.playbackRate)
+            }.hapticSelection(trigger: viewModel.playbackRate)
         }
     }
     private func speedPillButton(rate: BiliPlaybackRate, expandsHorizontally: Bool) -> some View {
@@ -568,7 +568,7 @@ struct PlaybackSettingsInlineSelectorsCard: View {
                     }.buttonStyle(.plain).accessibilityLabel(label).accessibilityAddTraits(
                         isSelected ? .isSelected : [])
                 }
-            }.sensoryFeedback(.selection, trigger: selected).accessibilityIdentifier("ui.player.playbackOrder")
+            }.hapticSelection(trigger: selected).accessibilityIdentifier("ui.player.playbackOrder")
         }
     }
 }

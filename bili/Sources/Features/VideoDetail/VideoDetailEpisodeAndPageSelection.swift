@@ -909,7 +909,7 @@ struct VideoDetailCompactSelectionSheet: View {
     }
     private var reverseOrderToolbarButton: some View {
         Button {
-            UISelectionFeedbackGenerator().selectionChanged()
+            Haptics.selection()
             if reduceMotion {
                 isReverseOrder.toggle()
             } else {

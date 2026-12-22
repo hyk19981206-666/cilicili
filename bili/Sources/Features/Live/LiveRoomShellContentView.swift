@@ -483,7 +483,7 @@ private struct LiveRoomAnchorAvatarMenu: View {
         }
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .sensoryFeedback(.selection, trigger: isFollowing)
+        .hapticSelection(trigger: isFollowing)
         .accessibilityLabel("\(viewModel.anchorName)，主播菜单")
         .accessibilityValue(canFollow ? (isFollowing ? "已关注" : "未关注") : "")
         .accessibilityHint("查看个人空间或更改关注状态")
@@ -941,7 +941,7 @@ private struct LiveRoomQuickActionsGrid: View {
             quickTile(title: viewModel.isDanmakuEnabled ? "弹幕已开" : "弹幕已关",
                 systemImage: viewModel.isDanmakuEnabled ? "text.bubble.fill" : "text.bubble",
                 isActive: viewModel.isDanmakuEnabled, isToggle: true, action: viewModel.toggleDanmaku
-            ).sensoryFeedback(.selection, trigger: viewModel.isDanmakuEnabled)
+            ).hapticSelection(trigger: viewModel.isDanmakuEnabled)
             quickTile(title: isCapturingScreenshot ? "保存中" : "截图", systemImage: "camera", isActive: false,
                 isLoading: isCapturingScreenshot, isDisabled: isCapturingScreenshot) {
                 guard !isCapturingScreenshot else { return }

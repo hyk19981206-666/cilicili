@@ -261,6 +261,7 @@ nonisolated enum MineSettingsVisibilityPolicy {
 }
 
 struct MineDisplaySettingsSection: View {
+    @AppStorage(HapticFeedbackStrength.storageKey) private var hapticStrength = HapticFeedbackStrength.defaultValue
     @Environment(\.isDuoUnfoldedInnerDisplay) private var isDuoUnfoldedInnerDisplay
     @Environment(\.isDuoFoldedCoverDisplay) private var isDuoFoldedCoverDisplay
     @AppStorage(PlaybackDeveloperMenuPolicy.showsPlayerDebugEntriesKey) private var showsDeveloperDebugEntries = false
@@ -271,6 +272,17 @@ struct MineDisplaySettingsSection: View {
                 "外观", get: { libraryStore.appearanceMode }, set: { libraryStore.setAppearanceMode($0) }
             ) { ForEach(AppAppearanceMode.allCases) { mode in Text(mode.title).tag(mode) } }.tint(
                 libraryStore.appTintColor)
+            MineSettingsMenuPicker(
+                "震动强度", info: "统一控制应用内触觉反馈。切换档位可立即试震，选择关闭时不震动。",
+                get: { hapticStrength },
+                set: { strength in
+                    guard strength != hapticStrength else { return }
+                    hapticStrength = strength
+                    Haptics.preview(for: strength)
+                }
+            ) {
+                ForEach(HapticFeedbackStrength.allCases, id: \.self) { Text($0.title).tag($0) }
+            }.tint(libraryStore.appTintColor)
             MineAppIconControl(libraryStore: libraryStore)
             MineThemeColorControl(libraryStore: libraryStore)
         }
@@ -301,7 +313,7 @@ struct MineDisplaySettingsSection: View {
                     } maximumValueLabel: {
                         Text("A").font(.title3)
                     }.tint(libraryStore.appTintColor).accessibilityValue(libraryStore.manualFontSize.title)
-                        .sensoryFeedback(.selection, trigger: libraryStore.manualFontSize)
+                        .hapticSelection(trigger: libraryStore.manualFontSize)
                     if MineSettingsPresentationPolicy.showsManualFontSizePreview {
                         VStack(alignment: .leading, spacing: 5) {
                             Text("示例视频标题 · iOS 27 与 Liquid Glass 流畅度实测")
@@ -612,7 +624,7 @@ private struct MineAppIconControl: View {
                     iconStyleOption(style)
                 }
             }
-            .sensoryFeedback(.selection, trigger: libraryStore.appIconStyle)
+            .hapticSelection(trigger: libraryStore.appIconStyle)
 
             Text("图标将自动跟随系统浅色、深色与着色模式切换。")
                 .font(.footnote)
@@ -705,7 +717,7 @@ private struct MineThemeColorControl: View {
                         }.buttonStyle(.plain).accessibilityLabel("主题色 \(preset.name)").accessibilityAddTraits(
                             isSelected ? .isSelected : [])
                     }
-                }.frame(maxWidth: .infinity).sensoryFeedback(.selection, trigger: libraryStore.appTintColorHex)
+                }.frame(maxWidth: .infinity).hapticSelection(trigger: libraryStore.appTintColorHex)
             case .palette:
                 VStack(alignment: .leading, spacing: 10) {
                     ColorPicker(
@@ -1409,7 +1421,7 @@ struct MineSettingsBackupView: View {
         } catch {
             statusIsError = true
             statusMessage = "生成备份失败：\(error.localizedDescription)"
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
         }
     }
     private func copyBackupToClipboard() {
@@ -1424,7 +1436,7 @@ struct MineSettingsBackupView: View {
         } catch {
             statusIsError = true
             statusMessage = "复制备份失败：\(error.localizedDescription)"
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
         }
     }
     private func openSystemFilePicker() {
@@ -1435,7 +1447,7 @@ struct MineSettingsBackupView: View {
             case .failed(let error):
                 statusIsError = true
                 statusMessage = "选择文件失败：\(error.localizedDescription)"
-                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                Haptics.warning()
             case .data(let data, _):
                 decodeAndConfirmImport(data)
             }
@@ -1450,7 +1462,7 @@ struct MineSettingsBackupView: View {
         } catch {
             statusIsError = true
             statusMessage = error.localizedDescription
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
         }
     }
     private func importLocalBackup(_ entry: LocalBackupFileEntry) {
@@ -1460,7 +1472,7 @@ struct MineSettingsBackupView: View {
         } catch {
             statusIsError = true
             statusMessage = "读取备份失败：\(error.localizedDescription)"
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
         }
     }
     private func decodeAndConfirmImport(_ data: Data) {
@@ -1471,7 +1483,7 @@ struct MineSettingsBackupView: View {
         } catch {
             statusIsError = true
             statusMessage = error.localizedDescription
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
         }
     }
     private func deleteLocalBackup(_ entry: LocalBackupFileEntry) {
@@ -1481,7 +1493,7 @@ struct MineSettingsBackupView: View {
         } catch {
             statusIsError = true
             statusMessage = "删除备份失败：\(error.localizedDescription)"
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
         }
     }
     private func applyImport(_ archive: SettingsBackupArchive) {
@@ -1496,7 +1508,7 @@ struct MineSettingsBackupView: View {
         } catch {
             statusIsError = true
             statusMessage = "恢复失败：\(error.localizedDescription)"
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
         }
     }
 }

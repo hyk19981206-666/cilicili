@@ -725,7 +725,7 @@ struct DetailBottomInteractionToolbar: ToolbarContent {
         if appliesHitArea { base.dynamicCommentHitArea(.control) } else { base }
     }
     private func reportLikeIssue(_ message: String) {
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        Haptics.warning()
         AccessibilityNotification.Announcement(message).post()
         if let onShowToast {
             onShowToast(message)

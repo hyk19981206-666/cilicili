@@ -373,7 +373,7 @@ struct CommentLikeButton: View {
         }
     }
     private func emitNonBlockingFeedback(_ message: String) {
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        Haptics.warning()
         UIAccessibility.post(notification: .announcement, argument: message)
         if let coordinator {
             coordinator.showToast(message)

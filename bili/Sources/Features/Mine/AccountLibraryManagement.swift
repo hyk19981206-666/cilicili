@@ -719,7 +719,7 @@ struct AccountLibraryManagedVideoRow: View {
     }
     private func addToWatchLater() async {
         guard let aid = item.aid, aid > 0 else {
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
             onActionFeedback?(false, "当前视频暂不支持稍后再看")
             return
         }
@@ -729,7 +729,7 @@ struct AccountLibraryManagedVideoRow: View {
             Haptics.success()
             onActionFeedback?(true, "已添加到稍后再看")
         } catch {
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
             onActionFeedback?(false, error.localizedDescription)
         }
     }
@@ -1558,7 +1558,7 @@ private struct FavoriteFolderEditor: View {
                                 context: accountContext)
                         }
                         if ok {
-                            UINotificationFeedbackGenerator().notificationOccurred(.success)
+                            Haptics.success()
                             await reload()
                             dismiss()
                         } else {
@@ -1656,7 +1656,7 @@ private struct FavoriteFolderSortSheet: View {
                                 try await controller.api.sortFavoriteFolders(ids: ordered.map(\.id), context: context)
                             }
                             if ok {
-                                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                                Haptics.success()
                                 await reload()
                                 dismiss()
                             } else {

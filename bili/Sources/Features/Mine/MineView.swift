@@ -473,7 +473,7 @@ private struct MineAccountSwitcherMenu: View {
                                     inlineErrorMessage = nil
                                     Haptics.success()
                                 } catch {
-                                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                                    Haptics.warning()
                                     inlineErrorMessage = error.localizedDescription
                                     AccessibilityNotification.Announcement("切换账号失败：\(error.localizedDescription)").post()
                                 }
@@ -949,7 +949,7 @@ private struct MineAboutSectionContent: View {
             case .updateAvailable(let release):
                 AccessibilityNotification.Announcement("发现新版本 v\(release.version)").post()
             case .failed:
-                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                Haptics.warning()
                 AccessibilityNotification.Announcement("检查更新失败").post()
             case .idle, .checking:
                 break
@@ -1006,7 +1006,7 @@ private struct MineAboutSectionContent: View {
     }
     private func copyProjectAddress() {
         UIPasteboard.general.string = Self.projectURL.absoluteString
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        Haptics.success()
         AccessibilityNotification.Announcement("已复制项目地址").post()
         copyFeedbackResetTask?.cancel()
         if reduceMotion {
@@ -1070,6 +1070,7 @@ enum MineSearchCatalog {
             id: "interface-settings", title: "外观与显示", subtitle: "外观、字号、主题色和导航显示", systemImage: "paintpalette",
             section: .settings, route: .interfaceSettings,
             keywords: [
+                "震动强度", "振动强度", "触觉反馈",
                 "外观", "深色模式", "浅色模式", "应用图标", "主色调", "主题色", "使用系统字号", "固定 App 字号", "固定字号", "图片质量", "图片清晰度",
                 "滚动时最小化 TabBar", "底部栏 Liquid Glass 材质", "液态玻璃", "强制 120Hz 滚动", "高刷新率",
                 "TabBar 与工具栏方向", "外屏 TabBar 与工具栏方向", "内屏 TabBar 与工具栏方向",

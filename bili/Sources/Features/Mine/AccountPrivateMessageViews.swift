@@ -986,7 +986,7 @@ struct AccountPrivateMessageConversationView: View {
     }
     private func copyToPasteboard(_ content: String, feedback: String) {
         UIPasteboard.general.string = content
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        Haptics.success()
         AccessibilityNotification.Announcement(feedback).post()
         copyToastTask?.cancel()
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
@@ -1244,7 +1244,7 @@ private struct AccountPrivateMessageReportSheet: View {
                         Button {
                             selectedReason = reason
                             errorMessage = nil
-                            UISelectionFeedbackGenerator().selectionChanged()
+                            Haptics.selection()
                         } label: {
                             HStack(spacing: 12) {
                                 Text(reason.title)
@@ -1306,7 +1306,7 @@ private struct AccountPrivateMessageReportSheet: View {
                 accusedUserID: message.senderID, messageKey: messageKey, reasonType: selectedReason.rawValue,
                 reasonDescription: description)
             guard !Task.isCancelled else { return }
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            Haptics.success()
             dismiss()
         } catch is CancellationError { return } catch { errorMessage = error.localizedDescription }
     }

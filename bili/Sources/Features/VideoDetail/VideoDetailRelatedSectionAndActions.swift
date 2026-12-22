@@ -398,7 +398,7 @@ private struct VideoDetailRelatedRowContextMenu: ViewModifier {
                                 Haptics.success()
                                 AccessibilityNotification.Announcement("已添加到稍后再看").post()
                             } catch {
-                                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                                Haptics.warning()
                                 AccessibilityNotification.Announcement("添加到稍后再看失败").post()
                             }
                         }

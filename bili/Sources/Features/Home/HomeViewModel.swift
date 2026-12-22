@@ -511,7 +511,7 @@ private enum RecommendationUndoRecord {
     func addVideoToWatchLater(_ video: VideoItem) async {
         guard let aid = video.aid, aid > 0 else {
             clearRecommendationUndo()
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
             recommendationFeedbackNotice = .failure("当前视频暂不支持稍后再看")
             return
         }
@@ -523,7 +523,7 @@ private enum RecommendationUndoRecord {
             recommendationFeedbackNotice = .success("已添加到稍后再看")
         } catch {
             clearRecommendationUndo()
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            Haptics.warning()
             recommendationFeedbackNotice = .failure("添加到稍后再看失败：\(error.localizedDescription)")
         }
     }

@@ -758,7 +758,7 @@ struct UploaderSpaceHeaderView: View {
     }
     private func copyUID() {
         UIPasteboard.general.string = String(owner.mid)
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        Haptics.success()
         AccessibilityNotification.Announcement("已复制 UID \(owner.mid)").post()
         uidCopyResetTask?.cancel()
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
