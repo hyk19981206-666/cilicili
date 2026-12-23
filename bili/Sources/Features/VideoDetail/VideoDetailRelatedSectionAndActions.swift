@@ -743,7 +743,7 @@ extension VideoDetailViewModel {
         }
     }
     nonisolated static func postFirstFrameRelatedDelayNanoseconds(shouldPreferConservativePlayback: Bool) -> UInt64 {
-        shouldPreferConservativePlayback ? 700_000_000 : 0
+        shouldPreferConservativePlayback ? 450_000_000 : 180_000_000
     }
     func scheduleRelatedLoadIfNeeded() { scheduleRelatedLoadAfterPlaybackStartIfNeeded() }
     func scheduleRelatedLoadAfterPlaybackStartIfNeeded() {
@@ -827,7 +827,74 @@ extension VideoDetailViewModel {
         if !related.isEmpty, relatedState.isLoading { relatedState = .loaded }
         relatedElapsedMilliseconds = elapsedMilliseconds(since: relatedLoadStartTime)
     }
-    func scheduleRelatedPlaybackPreloadIfAppropriate(for _: [VideoItem]) { cancelRelatedPreloadTask() }
+    nonisolated enum VideoNextPlaybackPreloadPolicy {
+        static func shouldPreloadAfterFirstFrame(
+            isInvalidated: Bool, usesStartupCaches: Bool, environment: PlaybackEnvironment = .current
+        ) -> Bool {
+            !isInvalidated && usesStartupCaches && !environment.shouldPreferConservativePlayback
+        }
+        static func shouldPreloadMetadataAfterFirstFrame(
+            isInvalidated: Bool, usesStartupCaches: Bool, environment: PlaybackEnvironment = .current
+        ) -> Bool {
+            !isInvalidated && usesStartupCaches
+                && (!environment.shouldPreferConservativePlayback
+                    || LocalHLSBridge.allowsCellularStartupTailRescue(environment: environment))
+        }
+        static func shouldWarmRelatedRoutePlan(
+            at index: Int, environment: PlaybackEnvironment = .current
+        ) -> Bool {
+            guard index >= 0 && index < 2 else { return false }
+            return !environment.shouldPreferConservativePlayback
+                || LocalHLSBridge.allowsCellularStartupTailRescue(environment: environment)
+        }
+        static func relatedPreloadCandidates(from videos: [VideoItem], currentBVID: String, limit: Int = 2) -> [VideoItem]
+        {
+            var seen = Set<String>()
+            let filtered = videos.filter { video in
+                !video.bvid.isEmpty && !video.bvid.hasPrefix("av") && video.bvid != currentBVID
+                    && seen.insert(video.bvid).inserted
+            }
+            let withCID = filtered.filter { $0.cid != nil }
+            let withoutCID = filtered.filter { $0.cid == nil }
+            return Array((withCID + withoutCID).prefix(limit))
+        }
+    }
+    func scheduleRelatedPlaybackPreloadIfAppropriate(for videos: [VideoItem]) {
+        cancelRelatedPreloadTask()
+        guard VideoNextPlaybackPreloadPolicy.shouldPreloadMetadataAfterFirstFrame(
+            isInvalidated: isPlaybackInvalidatedForNavigation, usesStartupCaches: playbackOptions.usesStartupCaches)
+        else { return }
+        let candidates = VideoNextPlaybackPreloadPolicy.relatedPreloadCandidates(
+            from: videos, currentBVID: detail.bvid, limit: 3)
+        guard !candidates.isEmpty else { return }
+        let generation = relatedPreloadGeneration
+        let currentBVID = detail.bvid
+        let preferredQuality = adaptiveStartupPreferredQuality
+        let targetQuality = targetPlaybackPreferredQuality
+        let cdnPreference = libraryStore.effectivePlaybackCDNPreference
+        let api = self.api
+        relatedPreloadTask = Task(priority: .utility) { [weak self] in
+            guard let self, await self.waitForHealthyBufferAfterFirstFrame() else { return }
+            await VideoPreloadCenter.shared.releasePlaybackPriority(for: currentBVID)
+            for (index, candidate) in candidates.enumerated() {
+                if index > 0 { try? await Task.sleep(nanoseconds: 180_000_000) }
+                let env = PlaybackEnvironment.current
+                guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation, self.detail.bvid == currentBVID,
+                    self.relatedPreloadGeneration == generation,
+                    VideoNextPlaybackPreloadPolicy.shouldPreloadMetadataAfterFirstFrame(
+                        isInvalidated: self.isPlaybackInvalidatedForNavigation,
+                        usesStartupCaches: self.playbackOptions.usesStartupCaches, environment: env)
+                else { return }
+                let warmsRoutePlan = VideoNextPlaybackPreloadPolicy.shouldWarmRelatedRoutePlan(
+                    at: index, environment: env)
+                await VideoPreloadCenter.shared.preloadPlayInfo(
+                    candidate, api: api, preferredQuality: preferredQuality, targetPreferredQuality: targetQuality,
+                    cdnPreference: cdnPreference, priority: .utility, warmsMedia: warmsRoutePlan,
+                    mediaWarmupMode: .routePlanOnly, mediaWarmupDelay: warmsRoutePlan ? 0.12 : 0,
+                    preloadSource: "relatedStartup")
+            }
+        }
+    }
     func cancelRelatedLoadingTask(advancesGeneration: Bool = true) {
         relatedLoadingTask?.cancel()
         relatedLoadingTask = nil

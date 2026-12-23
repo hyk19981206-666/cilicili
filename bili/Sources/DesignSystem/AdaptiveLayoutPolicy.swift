@@ -24,6 +24,50 @@ nonisolated enum DuoBarAxisPreference: String, CaseIterable, Identifiable, Codab
     var disablesVerticalBar: Bool { self == .horizontal }
 }
 
+nonisolated enum PadGridColumnDensity: String, CaseIterable, Hashable, Identifiable, Codable, Sendable {
+    case spacious
+    case standard
+    case compact
+
+    static let storageKey = "cc.bili.display.padGridColumnDensity.v1"
+    static let defaultValue: Self = .standard
+
+    var id: String { rawValue }
+
+    var portraitCap: Int {
+        switch self {
+        case .spacious: 2
+        case .standard: 3
+        case .compact: 4
+        }
+    }
+
+    var landscapeCap: Int {
+        switch self {
+        case .spacious: 3
+        case .standard: 4
+        case .compact: 5
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .spacious: "宽松（竖 2 横 3）"
+        case .standard: "标准（竖 3 横 4）"
+        case .compact: "紧凑（竖 4 横 5）"
+        }
+    }
+
+    static func normalized(_ rawValue: String?) -> Self {
+        guard let rawValue, let value = Self(rawValue: rawValue) else { return defaultValue }
+        return value
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var padGridColumnDensity: PadGridColumnDensity = .defaultValue
+}
+
 nonisolated enum SplitDetailRotationFullscreenAction: Equatable, Sendable {
     case keepCurrent
     case enterInPlaceFullscreen
@@ -90,12 +134,30 @@ nonisolated enum AdaptiveLayoutPolicy {
         }
         return columns - 1
     }
+    static func isPadGridCanvas(
+        containerSize: CGSize, userInterfaceIdiom: UIUserInterfaceIdiom = .unspecified
+    ) -> Bool {
+        let minSide = min(containerSize.width, containerSize.height)
+        return userInterfaceIdiom == .pad
+            || (userInterfaceIdiom == .unspecified && minSide >= 700)
+    }
+    static func padAdjustedGridColumns(
+        _ columns: Int, containerSize: CGSize, userInterfaceIdiom: UIUserInterfaceIdiom = .unspecified,
+        density: PadGridColumnDensity = .defaultValue
+    ) -> Int {
+        guard isPadGridCanvas(containerSize: containerSize, userInterfaceIdiom: userInterfaceIdiom) else {
+            return columns
+        }
+        let cap = containerSize.height > containerSize.width ? density.portraitCap : density.landscapeCap
+        return min(columns, cap)
+    }
     static func shouldHideRootBrowsingStatusBar(
         isDuoInnerDisplay: Bool,
         isDuoFoldedCoverDisplay: Bool = false,
+        isPadDisplay: Bool = false,
         hidesPlaybackStatusBar: Bool
     ) -> Bool {
-        isDuoInnerDisplay || isDuoFoldedCoverDisplay || hidesPlaybackStatusBar
+        isDuoInnerDisplay || isDuoFoldedCoverDisplay || isPadDisplay || hidesPlaybackStatusBar
     }
     static func shouldHideRootBrowsingHomeIndicator(hidesPlaybackStatusBar: Bool) -> Bool {
         hidesPlaybackStatusBar
@@ -103,25 +165,41 @@ nonisolated enum AdaptiveLayoutPolicy {
     static func feedGridColumnCount(
         containerWidth: CGFloat, containerHeight: CGFloat = 900, horizontalSizeClass: UserInterfaceSizeClass? = nil,
         horizontalInset: CGFloat, columnSpacing: CGFloat, preferredMinimumCardWidth: CGFloat = 205, maxColumns: Int = 5,
-        adaptiveEnabled: Bool = true
+        adaptiveEnabled: Bool = true, padGridColumnDensity: PadGridColumnDensity = .defaultValue
     ) -> Int {
         let size = CGSize(width: containerWidth, height: containerHeight)
         let tier = widthTier(
             containerSize: size, horizontalSizeClass: horizontalSizeClass, adaptiveEnabled: adaptiveEnabled)
         guard tier != .compact else { return 2 }
         let width = max(containerWidth, 0)
+        let isCompactPad = padGridColumnDensity == .compact && isPadGridCanvas(containerSize: size)
         let rawColumns: Int
-        switch width {
-        case ..<560: rawColumns = 2
-        case 560..<840: rawColumns = 3
-        case 840..<1180: rawColumns = 4
-        default:
-            let availableWidth = max(min(width, multiColumnFeedMaxWidth) - horizontalInset * 2, 0)
-            let minWideCardWidth = max(preferredMinimumCardWidth, 230)
-            rawColumns = max(4, Int(floor((availableWidth + columnSpacing) / (minWideCardWidth + columnSpacing))))
+        if isCompactPad {
+            switch width {
+            case ..<560: rawColumns = 2
+            case 560..<800: rawColumns = 3
+            case 800..<1120: rawColumns = 4
+            default:
+                let availableWidth = max(min(width, multiColumnFeedMaxWidth) - horizontalInset * 2, 0)
+                let minCompactWideCardWidth = min(preferredMinimumCardWidth, 200)
+                rawColumns = max(
+                    4, Int(floor((availableWidth + columnSpacing) / (minCompactWideCardWidth + columnSpacing))))
+            }
+        } else {
+            switch width {
+            case ..<560: rawColumns = 2
+            case 560..<840: rawColumns = 3
+            case 840..<1180: rawColumns = 4
+            default:
+                let availableWidth = max(min(width, multiColumnFeedMaxWidth) - horizontalInset * 2, 0)
+                let minWideCardWidth = max(preferredMinimumCardWidth, 230)
+                rawColumns = max(4, Int(floor((availableWidth + columnSpacing) / (minWideCardWidth + columnSpacing))))
+            }
         }
         let clamped = max(2, min(maxColumns, rawColumns))
-        return duoAdjustedGridColumns(clamped, containerSize: size)
+        let duoAdjusted = duoAdjustedGridColumns(
+            clamped, containerSize: size, userInterfaceIdiom: containerWidth >= 1024 ? .pad : .phone)
+        return padAdjustedGridColumns(duoAdjusted, containerSize: size, density: padGridColumnDensity)
     }
     static func listCardColumnCount(
         containerWidth: CGFloat, containerHeight: CGFloat = 900, horizontalSizeClass: UserInterfaceSizeClass? = nil,
@@ -142,18 +220,22 @@ nonisolated enum AdaptiveLayoutPolicy {
     }
     static func searchDiscoveryColumnCount(
         containerWidth: CGFloat, containerHeight: CGFloat = 900, horizontalSizeClass: UserInterfaceSizeClass? = nil,
-        adaptiveEnabled: Bool = true
+        adaptiveEnabled: Bool = true, padGridColumnDensity: PadGridColumnDensity = .defaultValue
     ) -> Int {
         let size = CGSize(width: containerWidth, height: containerHeight)
-        let base: Int
-        switch widthTier(
+        let tier = widthTier(
             containerSize: size, horizontalSizeClass: horizontalSizeClass, adaptiveEnabled: adaptiveEnabled)
-        {
+        let isCompactPad = padGridColumnDensity == .compact && isPadGridCanvas(containerSize: size)
+        let base: Int
+        switch tier {
         case .compact: base = 2
-        case .medium: base = 3
-        case .expanded, .wide: base = 4
+        case .medium: base = (isCompactPad && containerWidth >= 800) ? 4 : 3
+        case .expanded: base = 4
+        case .wide: base = isCompactPad ? 5 : 4
         }
-        return duoAdjustedGridColumns(base, containerSize: size)
+        let duoAdjusted = duoAdjustedGridColumns(
+            base, containerSize: size, userInterfaceIdiom: containerWidth >= 1024 ? .pad : .phone)
+        return padAdjustedGridColumns(duoAdjusted, containerSize: size, density: padGridColumnDensity)
     }
     static func centeredContentWidth(containerWidth: CGFloat, maxContentWidth: CGFloat, horizontalInset: CGFloat)
         -> CGFloat
@@ -184,12 +266,13 @@ nonisolated enum AdaptiveLayoutPolicy {
     }
     static func dynamicWaterfallColumnCount(
         containerWidth: CGFloat, containerHeight: CGFloat = 900, horizontalSizeClass: UserInterfaceSizeClass? = nil,
-        horizontalInset: CGFloat = 12, columnSpacing: CGFloat = 10, adaptiveEnabled: Bool = true
+        horizontalInset: CGFloat = 12, columnSpacing: CGFloat = 10, adaptiveEnabled: Bool = true,
+        padGridColumnDensity: PadGridColumnDensity = .defaultValue
     ) -> Int {
         feedGridColumnCount(
             containerWidth: containerWidth, containerHeight: containerHeight, horizontalSizeClass: horizontalSizeClass,
             horizontalInset: horizontalInset, columnSpacing: columnSpacing, preferredMinimumCardWidth: 230,
-            maxColumns: 5, adaptiveEnabled: adaptiveEnabled)
+            maxColumns: 5, adaptiveEnabled: adaptiveEnabled, padGridColumnDensity: padGridColumnDensity)
     }
     static func videoDetailMode(
         containerSize: CGSize, horizontalSizeClass: UserInterfaceSizeClass? = nil, isFullscreenActive: Bool,
@@ -382,10 +465,11 @@ nonisolated enum AdaptiveLayoutPolicy {
     }
     static func safeContentWidth(
         containerSize: CGSize, safeAreaInsets: EdgeInsets, windowBoundsSize: CGSize? = nil,
-        windowSafeAreaInsets: EdgeInsets? = nil
+        windowSafeAreaInsets: EdgeInsets? = nil,
+        userInterfaceIdiom: UIUserInterfaceIdiom = .phone
     ) -> CGFloat {
         let referenceSize = windowBoundsSize ?? containerSize
-        if isDuoDisplay(containerSize: referenceSize, userInterfaceIdiom: .phone) {
+        if isDuoDisplay(containerSize: referenceSize, userInterfaceIdiom: userInterfaceIdiom) {
             let effectiveWidth = max(containerSize.width, referenceSize.width)
             let leading = max(safeAreaInsets.leading, windowSafeAreaInsets?.leading ?? 0, 0)
             return max(effectiveWidth - leading, 0)
@@ -396,7 +480,7 @@ nonisolated enum AdaptiveLayoutPolicy {
         let context = foregroundWindowContext()
         return safeContentWidth(
             containerSize: geometry.size, safeAreaInsets: geometry.safeAreaInsets, windowBoundsSize: context.size,
-            windowSafeAreaInsets: context.insets)
+            windowSafeAreaInsets: context.insets, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
     }
     @MainActor static func safeContentSize(for geometry: GeometryProxy) -> CGSize {
         CGSize(width: safeContentWidth(for: geometry).rounded(.down), height: geometry.size.height)

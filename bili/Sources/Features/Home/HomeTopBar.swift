@@ -170,6 +170,32 @@ nonisolated enum RootTitleSwitcherPolicy {
     }
 }
 
+nonisolated enum HomeTopBarLayoutPolicy {
+    static func usesPadInlinePageToolbar(
+        userInterfaceIdiom: UIUserInterfaceIdiom,
+        isDuoUnfoldedInnerDisplay: Bool = false,
+        usesDuoVerticalBar: Bool
+    ) -> Bool {
+        (userInterfaceIdiom == .pad || isDuoUnfoldedInnerDisplay) && !usesDuoVerticalBar
+    }
+
+    /// Uses a top overlay switcher on unfolded Duo inner screens when the trailing vertical bar is active,
+    /// keeping the segmented picker centered above the feed instead of getting pulled into the vertical rail.
+    static func usesDuoVerticalInnerOverlayPageSwitcher(
+        isDuoUnfoldedInnerDisplay: Bool,
+        usesDuoVerticalBar: Bool
+    ) -> Bool {
+        isDuoUnfoldedInnerDisplay && usesDuoVerticalBar
+    }
+
+    static func showsPadHiddenTabsToolbarButton(
+        usesPadInlinePageToolbar: Bool,
+        hiddenTabs: [AppTab]
+    ) -> Bool {
+        usesPadInlinePageToolbar && !hiddenTabs.isEmpty
+    }
+}
+
 struct HomeTopBar: ToolbarContent {
     let selection: HomePageSelection
     @ObservedObject var titleState: FeedChromeTitleState
@@ -179,11 +205,38 @@ struct HomeTopBar: ToolbarContent {
     let liveViewModel: LiveViewModel?
     var dailyPicksViewModel: DailyPicksViewModel? = nil
     var usesDuoVerticalBar = false
+    var isDuoUnfoldedInnerDisplay = false
     let onRefreshLive: () -> Void
     let onSelect: (HomePageSelection) -> Void
     var onOpenPortraitStream: (() -> Void)? = nil
+    @ViewBuilder private var profileToolbarButton: some View {
+        HomeTopBarProfileToolbarButton(actions: actions, usesVerticalBar: usesDuoVerticalBar)
+    }
     var body: some ToolbarContent {
-        if !usesDuoVerticalBar {
+        let usesPadInlineToolbar = HomeTopBarLayoutPolicy.usesPadInlinePageToolbar(
+            userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
+            isDuoUnfoldedInnerDisplay: isDuoUnfoldedInnerDisplay,
+            usesDuoVerticalBar: usesDuoVerticalBar)
+        let usesDuoVerticalInnerOverlay = HomeTopBarLayoutPolicy.usesDuoVerticalInnerOverlayPageSwitcher(
+            isDuoUnfoldedInnerDisplay: isDuoUnfoldedInnerDisplay,
+            usesDuoVerticalBar: usesDuoVerticalBar)
+        let usesSwappedTopBar = usesPadInlineToolbar || usesDuoVerticalInnerOverlay
+        let showsTrailingHiddenTabsButton = usesSwappedTopBar && !hiddenTabs.isEmpty
+        if usesPadInlineToolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                profileToolbarButton
+            }
+            let menuOptions = HomePageOption.homeMenuOptions(
+                from: visibleOptions, allowsPortraitStream: onOpenPortraitStream != nil)
+            if menuOptions.count > 1 {
+                ToolbarItem(placement: .principal) {
+                    HomePadPageSwitcherToolbarControl(
+                        selection: selection, menuOptions: menuOptions,
+                        onSelect: onSelect, onOpenPortraitStream: onOpenPortraitStream)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
+        } else if !usesDuoVerticalBar {
             let usesSystemGlass = titleState.isCompactPillActive
             ToolbarItem(placement: .topBarLeading) {
                 HomeTitleSwitcherMenu(
@@ -198,20 +251,320 @@ struct HomeTopBar: ToolbarContent {
         }
         if let liveViewModel {
             LiveFeedToolbar(viewModel: liveViewModel, onRefresh: onRefreshLive)
-            ToolbarSpacer(.fixed, placement: .topBarTrailing)
+            if !usesSwappedTopBar || showsTrailingHiddenTabsButton {
+                ToolbarSpacer(.fixed, placement: .topBarTrailing)
+            }
         } else if let dailyPicksViewModel {
             DailyPicksToolbar(viewModel: dailyPicksViewModel)
-            ToolbarSpacer(.fixed, placement: .topBarTrailing)
+            if !usesSwappedTopBar || showsTrailingHiddenTabsButton {
+                ToolbarSpacer(.fixed, placement: .topBarTrailing)
+            }
         }
-        ToolbarItem(placement: .topBarTrailing) {
-            if let vm = actions.accountMessageViewModel {
-                HomeTopBarProfileButtonWithUnread(
-                    viewModel: vm, usesVerticalBar: usesDuoVerticalBar, action: actions.onOpenProfile,
-                    onOpenMessages: actions.onOpenMessages)
-            } else {
-                HomeTopBarProfileButtonContent(
-                    unreadBadgeText: nil, usesVerticalBar: usesDuoVerticalBar, action: actions.onOpenProfile,
-                    onOpenMessages: actions.onOpenMessages)
+        if usesSwappedTopBar {
+            if showsTrailingHiddenTabsButton {
+                ToolbarItem(placement: .topBarTrailing) {
+                    HomePadHiddenTabsMenuButton(
+                        hiddenTabs: hiddenTabs, onOpenRootPage: actions.onOpenRootPage)
+                }
+            }
+        } else {
+            ToolbarItem(placement: .topBarTrailing) {
+                profileToolbarButton
+            }
+        }
+    }
+}
+
+struct HomeTopBarProfileToolbarButton: View {
+    let actions: HomeTopBarActions
+    var usesVerticalBar = false
+    var body: some View {
+        if let vm = actions.accountMessageViewModel {
+            HomeTopBarProfileButtonWithUnread(
+                viewModel: vm, usesVerticalBar: usesVerticalBar, action: actions.onOpenProfile,
+                onOpenMessages: actions.onOpenMessages)
+        } else {
+            HomeTopBarProfileButtonContent(
+                unreadBadgeText: nil, usesVerticalBar: usesVerticalBar, action: actions.onOpenProfile,
+                onOpenMessages: actions.onOpenMessages)
+        }
+    }
+}
+
+struct HomePadHiddenTabsMenuButton: View {
+    let hiddenTabs: [AppTab]
+    let onOpenRootPage: (AppTab) -> Void
+    var body: some View {
+        Menu {
+            Section("已隐藏页面") {
+                ForEach(hiddenTabs, id: \.self) { tab in
+                    Button {
+                        Haptics.light()
+                        onOpenRootPage(tab)
+                    } label: {
+                        Label(tab.title, systemImage: tab == .mine ? "slider.horizontal.3" : tab.systemImage)
+                    }
+                }
+            }
+        } label: {
+            Label("更多页面", systemImage: "line.3.horizontal")
+                .labelStyle(.iconOnly)
+        }
+        .tint(.primary)
+        .accessibilityLabel("已隐藏页面")
+        .accessibilityIdentifier("home.pad.hiddenTabsMenu")
+    }
+}
+
+struct HomePadPageSwitcherToolbarControl: View {
+    let selection: HomePageSelection
+    let menuOptions: [HomePageOption]
+    var wrapsInGlassCapsule = false
+    let onSelect: (HomePageSelection) -> Void
+    let onOpenPortraitStream: (() -> Void)?
+    var body: some View {
+        PadSegmentedSwitcherControl(
+            selection: HomePageOption(pageSelection: selection),
+            options: menuOptions,
+            title: { $0.title },
+            selectedTitle: selection.title,
+            systemImage: { $0.systemImage },
+            optionAccessibilityIdentifier: {
+                $0 == .portraitStream ? "home.feed.portraitStream" : "home.feed.\($0.rawValue)"
+            },
+            accessibilityLabel: "切换首页页面",
+            accessibilityIdentifier: "home.pad.pageSwitcher",
+            wrapsInGlassCapsule: wrapsInGlassCapsule,
+            shouldKeepCurrentSelection: { $0 == .portraitStream },
+            onSelect: { option in
+                if option == .portraitStream {
+                    onOpenPortraitStream?()
+                } else if let item = option.asPageSelection, item != selection {
+                    onSelect(item)
+                }
+            })
+    }
+}
+
+nonisolated enum PadSegmentedSwitcherLayoutPolicy {
+    /// Matches Home's 5-option regular-width segmented switcher (390pt / 5 = 78pt per segment)
+    /// so short 2-character Dynamic tabs share the same spacious rhythm and touch targets.
+    static let minimumSegmentWidth: CGFloat = 78
+
+    static func minimumControlWidth(optionCount: Int) -> CGFloat {
+        CGFloat(max(optionCount, 0)) * minimumSegmentWidth
+    }
+}
+
+private struct MinimumSegmentWidthLayout: Layout {
+    let minimumWidth: CGFloat
+
+    func sizeThatFits(
+        proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()
+    ) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let natural = subview.sizeThatFits(.unspecified)
+        let targetWidth = max(natural.width, minimumWidth)
+        let clampedWidth = proposal.width.map { min(targetWidth, $0) } ?? targetWidth
+        return subview.sizeThatFits(ProposedViewSize(width: clampedWidth, height: proposal.height))
+    }
+
+    func placeSubviews(
+        in bounds: CGRect, proposal _: ProposedViewSize, subviews: Subviews, cache _: inout ()
+    ) {
+        guard let subview = subviews.first else { return }
+        subview.place(
+            at: CGPoint(x: bounds.midX, y: bounds.midY),
+            anchor: .center,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+    }
+}
+
+struct PadSegmentedSwitcherControl<Option: Hashable>: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    let selection: Option
+    let options: [Option]
+    let title: (Option) -> String
+    var selectedTitle: String? = nil
+    let systemImage: (Option) -> String
+    let optionAccessibilityIdentifier: (Option) -> String
+    let accessibilityLabel: String
+    let accessibilityIdentifier: String
+    var wrapsInGlassCapsule = false
+    var shouldKeepCurrentSelection: ((Option) -> Bool)? = nil
+    let onSelect: (Option) -> Void
+
+    private var resolvedSelectedTitle: String { selectedTitle ?? title(selection) }
+
+    var body: some View {
+        let optionBinding = Binding<Option>(
+            get: { selection },
+            set: { option in
+                let keepsSelection = shouldKeepCurrentSelection?(option) == true
+                guard keepsSelection || option != selection else { return }
+                Haptics.light()
+                onSelect(option)
+            })
+        if horizontalSizeClass == .compact {
+            Menu {
+                Picker(accessibilityLabel, selection: optionBinding) {
+                    ForEach(options, id: \.self) { option in
+                        Label(title(option), systemImage: systemImage(option))
+                            .tag(option)
+                            .accessibilityIdentifier(optionAccessibilityIdentifier(option))
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(resolvedSelectedTitle)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .biliGlassEffect(interactive: true, in: Capsule())
+            }
+            .menuIndicator(.hidden)
+            .tint(.primary)
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityValue(resolvedSelectedTitle)
+            .accessibilityIdentifier(accessibilityIdentifier)
+        } else if wrapsInGlassCapsule {
+            NativeGlassSegmentedControl(
+                selection: selection,
+                options: options,
+                title: title,
+                selectedTitle: resolvedSelectedTitle,
+                accessibilityLabel: accessibilityLabel,
+                accessibilityIdentifier: accessibilityIdentifier,
+                shouldKeepCurrentSelection: shouldKeepCurrentSelection,
+                onSelect: onSelect)
+            .padding(.horizontal, 4)
+            .frame(height: HomeTopBarAvatarLayoutPolicy.glassDiameter)
+            .fixedSize(horizontal: true, vertical: false)
+            .biliGlassEffect(interactive: true, in: Capsule())
+        } else {
+            let minimumWidth = PadSegmentedSwitcherLayoutPolicy.minimumControlWidth(optionCount: options.count)
+            MinimumSegmentWidthLayout(minimumWidth: minimumWidth) {
+                Picker(accessibilityLabel, selection: optionBinding) {
+                    ForEach(options, id: \.self) { option in
+                        Text(title(option))
+                            .tag(option)
+                            .accessibilityIdentifier(optionAccessibilityIdentifier(option))
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityValue(resolvedSelectedTitle)
+            .accessibilityIdentifier(accessibilityIdentifier)
+        }
+    }
+}
+
+private struct NativeGlassSegmentedControl<Option: Hashable>: UIViewRepresentable {
+    let selection: Option
+    let options: [Option]
+    let title: (Option) -> String
+    let selectedTitle: String
+    let accessibilityLabel: String
+    let accessibilityIdentifier: String
+    let shouldKeepCurrentSelection: ((Option) -> Bool)?
+    let onSelect: (Option) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UISegmentedControl {
+        let titles = options.map(title)
+        let control = TransparentTrackSegmentedControl(items: titles)
+        control.backgroundColor = .clear
+        control.apportionsSegmentWidthsByContent = false
+        control.setContentHuggingPriority(.required, for: .horizontal)
+        control.setContentCompressionResistancePriority(.required, for: .horizontal)
+        control.accessibilityLabel = accessibilityLabel
+        control.accessibilityIdentifier = accessibilityIdentifier
+        let font = UIFont.systemFont(ofSize: 14.5, weight: .medium)
+        let selectedFont = UIFont.systemFont(ofSize: 14.5, weight: .semibold)
+        control.setTitleTextAttributes(
+            [.font: font, .foregroundColor: UIColor.label.withAlphaComponent(0.78)], for: .normal)
+        control.setTitleTextAttributes(
+            [.font: selectedFont, .foregroundColor: UIColor.label], for: .selected)
+        control.addTarget(context.coordinator, action: #selector(Coordinator.valueChanged(_:)), for: .valueChanged)
+        context.coordinator.cachedTitles = titles
+        syncSelection(on: control)
+        return control
+    }
+
+    /// Hides only the flat outer segment track views so the native `_UILiquidLensView` sliding thumb
+    /// renders directly inside the surrounding single-layer `44pt` Liquid Glass capsule.
+    private final class TransparentTrackSegmentedControl: UISegmentedControl {
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            for child in subviews {
+                if child is UIImageView {
+                    child.alpha = 0
+                } else if type(of: child) == UIView.self && child.subviews.isEmpty {
+                    child.alpha = 0
+                }
+            }
+        }
+    }
+
+    func updateUIView(_ control: UISegmentedControl, context: Context) {
+        context.coordinator.parent = self
+        let titles = options.map(title)
+        if context.coordinator.cachedTitles != titles {
+            control.removeAllSegments()
+            for (index, itemTitle) in titles.enumerated() {
+                control.insertSegment(withTitle: itemTitle, at: index, animated: false)
+            }
+            context.coordinator.cachedTitles = titles
+        }
+        control.accessibilityLabel = accessibilityLabel
+        control.accessibilityIdentifier = accessibilityIdentifier
+        let targetColorScheme = control.traitCollection.userInterfaceStyle == .dark
+        control.selectedSegmentTintColor =
+            targetColorScheme ? UIColor.white.withAlphaComponent(0.22) : UIColor.black.withAlphaComponent(0.08)
+        syncSelection(on: control)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UISegmentedControl, context _: Context) -> CGSize? {
+        let intrinsic = uiView.intrinsicContentSize
+        let width = max(intrinsic.width, PadSegmentedSwitcherLayoutPolicy.minimumControlWidth(optionCount: options.count))
+        return CGSize(width: width, height: HomeTopBarAvatarLayoutPolicy.glassDiameter - 8)
+    }
+
+    private func syncSelection(on control: UISegmentedControl) {
+        let targetIndex = options.firstIndex(of: selection) ?? UISegmentedControl.noSegment
+        if control.selectedSegmentIndex != targetIndex {
+            control.selectedSegmentIndex = targetIndex
+        }
+        control.accessibilityValue = selectedTitle
+    }
+
+    final class Coordinator: NSObject {
+        var parent: NativeGlassSegmentedControl
+        var cachedTitles: [String] = []
+        init(parent: NativeGlassSegmentedControl) { self.parent = parent }
+
+        @objc func valueChanged(_ sender: UISegmentedControl) {
+            let idx = sender.selectedSegmentIndex
+            guard parent.options.indices.contains(idx) else { return }
+            let option = parent.options[idx]
+            let keepsSelection = parent.shouldKeepCurrentSelection?(option) == true
+            if keepsSelection {
+                Haptics.light()
+                parent.syncSelection(on: sender)
+                parent.onSelect(option)
+            } else if option != parent.selection {
+                Haptics.light()
+                parent.onSelect(option)
             }
         }
     }

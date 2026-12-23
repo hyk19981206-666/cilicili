@@ -93,6 +93,7 @@ private struct RootSystemAppearanceObserver: UIViewRepresentable {
 struct RootTabView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var environmentColorScheme
+    @Environment(\.horizontalSizeClass) private var rootHorizontalSizeClass
     @State private var isVideoStatusBarContrastRequested = false
     @State private var isPortraitFeedDarkChromeRequested = false
     @State private var hidesPlaybackStatusBar = false
@@ -210,9 +211,10 @@ struct RootTabView: View {
         let disablesDuoVerticalBar =
             (isDuoInnerFullscreenActive || isDuoFoldedCoverActive)
             ? rootSettings.duoBarAxis.disablesVerticalBar : false
+        let isPadDisplay = UIDevice.current.userInterfaceIdiom == .pad
         let hidesGlobalStatusBar = AdaptiveLayoutPolicy.shouldHideRootBrowsingStatusBar(
             isDuoInnerDisplay: isDuoInnerFullscreenActive, isDuoFoldedCoverDisplay: isDuoFoldedCoverActive,
-            hidesPlaybackStatusBar: hidesPlaybackStatusBar)
+            isPadDisplay: isPadDisplay, hidesPlaybackStatusBar: hidesPlaybackStatusBar)
         let hidesGlobalHomeIndicator = AdaptiveLayoutPolicy.shouldHideRootBrowsingHomeIndicator(
             hidesPlaybackStatusBar: hidesPlaybackStatusBar)
         return rootTabBar.overlay {
@@ -271,13 +273,15 @@ struct RootTabView: View {
             isHidden: disablesDuoVerticalBar, statusBarHidden: hidesGlobalStatusBar,
             persistentOverlaysHidden: hidesGlobalHomeIndicator
         ).background {
-            if isDuoInnerFullscreenActive || isDuoFoldedCoverActive || hidesPlaybackStatusBar {
+            if isDuoInnerFullscreenActive || isDuoFoldedCoverActive || isPadDisplay || hidesPlaybackStatusBar {
                 StatusBarStyleBridge(
                     style: .default, isHidden: hidesGlobalStatusBar, disablesVerticalBar: disablesDuoVerticalBar,
                     hidesHomeIndicator: hidesGlobalHomeIndicator
                 ).frame(width: 0, height: 0).allowsHitTesting(false)
             }
         }.environment(\.openVideoAction, openVideo).environment(\.openLiveRoomAction, openLiveRoom).environment(
+            \.prewarmLiveRoomAction, beginLiveRoomPreload
+        ).environment(
             \.prewarmVideoRouteAction, beginPlaybackPreload
         ).environment(\.openPgcSeasonRouteAction, openPgcSeasonRoute).environment(
             \.openVideoOwnerRouteAction, openVideoOwnerRoute
@@ -293,6 +297,8 @@ struct RootTabView: View {
                 \.showsVideoCoverDurationBadges, rootSettings.showsVideoCoverDurationBadges
             ).environment(\.showsVideoCoverStats, rootSettings.showsVideoCoverStats).environment(
                 \.videoCoverAspectRatio, rootSettings.videoCoverAspectRatio
+            ).environment(
+                \.padGridColumnDensity, rootSettings.padGridColumnDensity
             ).environment(
                 \.visibleRootTabs, visibleRootTabs
             ).environment(\.hiddenRootMenuPages, hiddenRootPages).environment(
@@ -408,8 +414,12 @@ struct RootTabView: View {
                 cancelMediaWarmupsIfEnvironmentConstrained()
             }
     }
+    private var usesBottomCompactTabBarOnPad: Bool {
+        RootTabBarPlacementPolicy.usesCompactBottomTabBar(userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
+    }
     private var rootTabBar: some View {
         let appTintColor = runtimeSettings.currentSnapshot(fallback: dependencies.libraryStore).appTintColor
+        let usesBottomFloatingTabBar = usesBottomCompactTabBarOnPad && displayedRootTabs != [.home]
         return Group {
             if displayedRootTabs == [.home] {
                 rootTabSlot(.home).tint(appTintColor)
@@ -420,6 +430,8 @@ struct RootTabView: View {
                         if tab == .messages {
                             Tab(value: tab) {
                                 rootTabSlot(tab).tint(appTintColor)
+                                    .environment(\.horizontalSizeClass, rootHorizontalSizeClass)
+                                    .environment(\.usesBottomFloatingTabBar, usesBottomFloatingTabBar)
                             } label: {
                                 Label {
                                     Text(tab.title)
@@ -431,6 +443,8 @@ struct RootTabView: View {
                         } else {
                             Tab(value: tab) {
                                 rootTabSlot(tab).tint(appTintColor)
+                                    .environment(\.horizontalSizeClass, rootHorizontalSizeClass)
+                                    .environment(\.usesBottomFloatingTabBar, usesBottomFloatingTabBar)
                             } label: {
                                 Label {
                                     Text(tab.title)
@@ -444,10 +458,15 @@ struct RootTabView: View {
                         Tab(value: AppTab.search, role: .search) {
                             searchRootTabNavigationStack(detailPath: rootNavigationPathBinding(for: .search))
                                 .tint(appTintColor)
+                                .environment(\.horizontalSizeClass, rootHorizontalSizeClass)
+                                .environment(\.usesBottomFloatingTabBar, usesBottomFloatingTabBar)
                         }
                     }
                 }.tabViewSearchActivation(.searchTabSelection).adaptiveRootTabViewStyle()
-                    .tint(Color(uiColor: .label))
+                    .environment(
+                        \.horizontalSizeClass, usesBottomCompactTabBarOnPad ? .compact : rootHorizontalSizeClass
+                    ).tint(Color(uiColor: .label))
+                    .id(RootTabBarPlacementPolicy.usesSearchTabRole(in: displayedRootTabs))
             }
         }.toolbarVisibility(visibleRootTabs.count == 1 ? .hidden : .automatic, for: .tabBar)
             .tabBarMinimizeBehavior(runtimeSettings.minimizesTabBarOnScroll ? .onScrollDown : .never)
@@ -537,9 +556,10 @@ struct RootTabView: View {
         let disablesDuoVerticalBar =
             (isDuoInnerFullscreenActive || isDuoFoldedCoverActive)
             ? rootSettings.duoBarAxis.disablesVerticalBar : false
+        let isPadDisplay = UIDevice.current.userInterfaceIdiom == .pad
         let hidesGlobalStatusBar = AdaptiveLayoutPolicy.shouldHideRootBrowsingStatusBar(
             isDuoInnerDisplay: isDuoInnerFullscreenActive, isDuoFoldedCoverDisplay: isDuoFoldedCoverActive,
-            hidesPlaybackStatusBar: hidesPlaybackStatusBar)
+            isPadDisplay: isPadDisplay, hidesPlaybackStatusBar: hidesPlaybackStatusBar)
         let usesTransparentPlaybackNavigationBar =
             [.home, .mine, .search, .live, .favorites, .messages, .watchLater, .history].contains(tab)
             || (tab == .dynamic
@@ -584,9 +604,10 @@ struct RootTabView: View {
         let disablesDuoVerticalBar =
             (isDuoInnerFullscreenActive || isDuoFoldedCoverActive)
             ? rootSettings.duoBarAxis.disablesVerticalBar : false
+        let isPadDisplay = UIDevice.current.userInterfaceIdiom == .pad
         let hidesGlobalStatusBar = AdaptiveLayoutPolicy.shouldHideRootBrowsingStatusBar(
             isDuoInnerDisplay: isDuoInnerFullscreenActive, isDuoFoldedCoverDisplay: isDuoFoldedCoverActive,
-            hidesPlaybackStatusBar: hidesPlaybackStatusBar)
+            isPadDisplay: isPadDisplay, hidesPlaybackStatusBar: hidesPlaybackStatusBar)
         let navigationBarColorScheme = RootAppearancePolicy.contentColorScheme(
             appearanceMode: rootSettings.appearanceMode, systemColorScheme: systemColorScheme)
         return NavigationStack(path: detailPath) {
@@ -910,16 +931,20 @@ struct RootTabView: View {
         AppOrientationLock.restorePortrait()
         withAnimation(.smooth(duration: 0.30)) { appendActiveRootRoute(route) }
     }
+    func beginLiveRoomPreload(_ room: LiveRoom) {
+        guard room.roomID > 0, !SystemMiniPlayerCoordinator.shared.hasRetainedLiveSession(for: room.roomID) else {
+            return
+        }
+        LiveRoomPreloadCenter.shared.beginPreload(
+            roomID: room.roomID,
+            quality: dependencies.libraryStore.effectivePreferredLiveQuality,
+            api: dependencies.api
+        )
+    }
     func openLiveRoomFromLink(_ room: LiveRoom) {
         AppOrientationLock.restorePortrait()
         SystemMiniPlayerCoordinator.shared.prepareForOpeningLiveRoom(room)
-        if room.roomID > 0, !SystemMiniPlayerCoordinator.shared.hasRetainedLiveSession(for: room.roomID) {
-            LiveRoomPreloadCenter.shared.beginPreload(
-                roomID: room.roomID,
-                quality: dependencies.libraryStore.effectivePreferredLiveQuality,
-                api: dependencies.api
-            )
-        }
+        beginLiveRoomPreload(room)
         if !activeRootNavigationPathIsEmpty { ActivePlaybackCoordinator.shared.stopActivePlayback() }
         withAnimation(.smooth(duration: 0.30)) {
             if homePageSelection != .live { homePageSelection = .live }
@@ -930,13 +955,7 @@ struct RootTabView: View {
     func openLiveRoom(_ room: LiveRoom) {
         AppOrientationLock.restorePortrait()
         SystemMiniPlayerCoordinator.shared.prepareForOpeningLiveRoom(room)
-        if room.roomID > 0, !SystemMiniPlayerCoordinator.shared.hasRetainedLiveSession(for: room.roomID) {
-            LiveRoomPreloadCenter.shared.beginPreload(
-                roomID: room.roomID,
-                quality: dependencies.libraryStore.effectivePreferredLiveQuality,
-                api: dependencies.api
-            )
-        }
+        beginLiveRoomPreload(room)
         if !activeRootNavigationPathIsEmpty { ActivePlaybackCoordinator.shared.stopActivePlayback() }
         withAnimation(.smooth(duration: 0.30)) { appendActiveRootRoute(room) }
     }
@@ -967,6 +986,9 @@ struct RootTabView: View {
         }
         let gate = homePortraitFeedOpenGate
         guard let token = gate.begin(video.bvid) else { return }
+        if !SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: video) {
+            beginPlaybackPreload(for: video)
+        }
         let preferredQuality = dependencies.libraryStore.effectivePreferredVideoQuality
         Task { @MainActor in
             let ratio = await HomePortraitPlaybackPolicy.resolvedAspectRatio(
@@ -1117,8 +1139,20 @@ struct RootTabView: View {
                 to: .video(video),
                 detail: "source=\(traceSource) \(VideoDetailFormalPerformancePolicy.navigationTraceDetail)")
         }
-        if !SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: video) { beginPlaybackPreload(for: video) }
+        let hasRetainedMiniPlayer = SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: video)
+        let portraitRouteSession = (route as? PortraitFeedRoute)?.session
+        let willPreheatDetailLaunch = (route is VideoItem || portraitRouteSession != nil) && !hasRetainedMiniPlayer
+        if !hasRetainedMiniPlayer {
+            beginPlaybackPreload(for: video, startsStandbyPrewarm: !willPreheatDetailLaunch)
+        }
         if !activeRootNavigationPathIsEmpty { ActivePlaybackCoordinator.shared.pauseActivePlaybackForNavigation() }
+        if willPreheatDetailLaunch {
+            let resolvedSeed = dependencies.libraryStore.enrichedVideoWithLocalPGCIdentity(video)
+            VideoDetailLaunchPreheater.shared.preheat(
+                seedVideo: resolvedSeed, api: dependencies.api, libraryStore: dependencies.libraryStore,
+                sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService,
+                portraitFeed: portraitRouteSession)
+        }
         let opensFromStartup = shouldStartDetail && !didConsumeStartupVideo
         let push = {
             if !didConsumeStartupVideo { didConsumeStartupVideo = true }
@@ -1132,26 +1166,73 @@ struct RootTabView: View {
             withAnimation(.smooth(duration: 0.30), push)
         }
     }
+    nonisolated static func preloadGateKey(for video: VideoItem) -> String? {
+        if video.isPGCEpisode {
+            guard video.pgcEpisodeID != nil || video.pgcSeasonID != nil || !video.bvid.isEmpty else { return nil }
+            return "pgc:\(video.pgcEpisodeID ?? 0):\(video.pgcSeasonID ?? 0):\(video.bvid)"
+        }
+        guard !video.bvid.isEmpty, !video.bvid.hasPrefix("av") else { return nil }
+        return video.bvid
+    }
     func beginPlaybackPreload(for video: VideoItem) {
-        guard !video.bvid.isEmpty, !video.bvid.hasPrefix("av"), !video.isPGCEpisode,
-            recentPlaybackPreloadGate.shouldBeginPreload(for: video.bvid)
+        beginPlaybackPreload(for: video, startsStandbyPrewarm: true)
+    }
+    func beginPlaybackPreload(for video: VideoItem, startsStandbyPrewarm: Bool) {
+        guard let gateKey = Self.preloadGateKey(for: video),
+            recentPlaybackPreloadGate.shouldBeginPreload(for: gateKey)
         else { return }
         let preferredQuality = dependencies.libraryStore.effectivePreferredVideoQuality
         let cdnPreference = dependencies.libraryStore.effectivePlaybackCDNPreference
+        let codecPreference = dependencies.libraryStore.videoCodecPreference
+        let requiresHardwareDecode = dependencies.libraryStore.forceHardwareDecodeEnabled
+        let prefersBackupAudioURL = dependencies.libraryStore.prefersBackupAudioURL
         let api = dependencies.api
+        if video.isPGCEpisode {
+            let cookieHeader = dependencies.sessionStore.cookieHeader()
+            let autoplayEnabled = dependencies.libraryStore.videoDetailAutoplayEnabled
+            let preloadTask = Task.detached(priority: .userInitiated) {
+                await VideoPreloadCenter.shared.updatePlaybackPreferences(
+                    preferredQuality: preferredQuality, cdnPreference: cdnPreference)
+                await VideoPreloadCenter.shared.preloadPGCEpisode(
+                    video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                    priority: .userInitiated)
+            }
+            if startsStandbyPrewarm {
+                VideoPlaybackStandbyPool.shared.prewarmOnPress(
+                    video: video, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                    codecPreference: codecPreference, requiresHardwareDecode: requiresHardwareDecode,
+                    prefersBackupAudioURL: prefersBackupAudioURL,
+                    cookieHeader: cookieHeader, autoplayEnabled: autoplayEnabled, afterPreload: preloadTask)
+            }
+            return
+        }
+        let cookieHeader = dependencies.sessionStore.cookieHeader()
+        let autoplayEnabled = dependencies.libraryStore.videoDetailAutoplayEnabled
+        let startedSyncStandby = startsStandbyPrewarm && VideoPlaybackStandbyPool.shared.prewarmSynchronouslyIfCached(
+            video: video, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+            codecPreference: codecPreference, requiresHardwareDecode: requiresHardwareDecode,
+            prefersBackupAudioURL: prefersBackupAudioURL,
+            cookieHeader: cookieHeader, autoplayEnabled: autoplayEnabled)
+        let warmsMediaOnPress = !startedSyncStandby
+        let pressMediaWarmupMode: VideoPreloadMediaWarmupMode =
+            PlaybackEnvironment.current.shouldPreferConservativePlayback ? .routePlanOnly : .full
         let allowsCloudHistoryPrefetch =
             video.aid.map { $0 > 0 } == true && !dependencies.libraryStore.incognitoModeEnabled
-        Task.detached(priority: .userInitiated) {
-            await VideoPreloadCenter.shared.updatePlaybackPreferences(
-                preferredQuality: preferredQuality, cdnPreference: cdnPreference)
-            await VideoPreloadCenter.shared.prioritizePlayback(for: video)
+        let preloadTask = Task.detached(priority: .userInitiated) {
+            await VideoPreloadCenter.shared.beginFocusedPlaybackPreload(
+                video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                warmsMedia: warmsMediaOnPress, mediaWarmupMode: pressMediaWarmupMode, mediaWarmupDelay: 0,
+                preloadSource: "manual")
             if allowsCloudHistoryPrefetch, let aid = video.aid {
                 await VideoPreloadCenter.shared.prefetchCloudHistoryProgress(aid: aid, api: api)
             }
-            await VideoPreloadCenter.shared.preloadPlayInfo(
-                video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                priority: .userInitiated, warmsMedia: true, mediaWarmupMode: .full, mediaWarmupDelay: 0,
-                preloadSource: "manual")
+        }
+        if startsStandbyPrewarm && !startedSyncStandby {
+            VideoPlaybackStandbyPool.shared.prewarmOnPress(
+                video: video, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                codecPreference: codecPreference, requiresHardwareDecode: requiresHardwareDecode,
+                prefersBackupAudioURL: prefersBackupAudioURL,
+                cookieHeader: cookieHeader, autoplayEnabled: autoplayEnabled, afterPreload: preloadTask)
         }
     }
     func restoreLiveRoomPlaybackUIForPictureInPicture(_ room: LiveRoom) async -> Bool {
@@ -1209,11 +1290,9 @@ struct RootTabView: View {
 }
 
 private extension View {
+    // Keep `.tabBarOnly` on iPad as well: `.sidebarAdaptable` leaves the system sidebar
+    // open/swipeable over pushed full-bleed player & detail pages and conflicts with back swipe.
     @ViewBuilder func adaptiveRootTabViewStyle() -> some View {
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            tabViewStyle(.sidebarAdaptable)
-        } else {
-            tabViewStyle(.tabBarOnly)
-        }
+        tabViewStyle(.tabBarOnly)
     }
 }

@@ -200,10 +200,14 @@ final class UploaderSpaceOverviewTests: XCTestCase {
     @MainActor
     func testBottomToolbarSegmentedPickerRendersWithoutOverflowAcrossIPhoneWidths() async throws {
         final class HorizontalContainerVC: UIViewController {
+            #if HAS_IOS27_SDK
             @available(iOS 27.1, *) override var preferredVerticalBarBehavior: UIVerticalBarBehavior { .disabled }
+            #endif
         }
         final class HorizontalHostingVC<Content: View>: UIHostingController<Content> {
+            #if HAS_IOS27_SDK
             @available(iOS 27.1, *) override var preferredVerticalBarBehavior: UIVerticalBarBehavior { .disabled }
+            #endif
         }
         struct HostView: View {
             let sections: [UploaderSpaceSection]

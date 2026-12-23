@@ -27,11 +27,20 @@ nonisolated enum DynamicWaterfallCardPresentationPolicy {
 
 private struct DynamicWaterfallCardPressStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let onPress: () -> Void
+    var onRelease: (() -> Void)? = nil
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .opacity(configuration.isPressed ? 0.94 : 1)
             .scaleEffect((!reduceMotion && configuration.isPressed) ? 0.985 : 1)
             .animation(reduceMotion ? nil : .smooth(duration: 0.14), value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { wasPressed, isPressed in
+                if isPressed {
+                    onPress()
+                } else if wasPressed {
+                    onRelease?()
+                }
+            }
     }
 }
 
@@ -293,6 +302,8 @@ struct DynamicWaterfallFeedView: View {
                             item: cell.item, display: cell.display, api: api, cardWidth: cardWidth,
                             videoCoverAspectRatio: videoCoverAspectRatio
                         )
+                            .onAppear { viewModel.recordVisibleVideoCard(cell.item) }
+                            .onDisappear { viewModel.recordVideoCardDisappearance(cell.item) }
                             .dynamicLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id) {
                                 await viewModel.loadMoreIfNeeded(current: cell.item)
                             }
@@ -325,9 +336,12 @@ struct DynamicUniformGridFeedView: View {
                 DynamicWaterfallCard(
                     item: cell.item, display: cell.display, api: api, cardWidth: cardWidth, uniformVideoCardHeight: true,
                     videoCoverAspectRatio: videoCoverAspectRatio
-                ).dynamicLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id) {
-                    await viewModel.loadMoreIfNeeded(current: cell.item)
-                }
+                )
+                    .onAppear { viewModel.recordVisibleVideoCard(cell.item) }
+                    .onDisappear { viewModel.recordVideoCardDisappearance(cell.item) }
+                    .dynamicLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id) {
+                        await viewModel.loadMoreIfNeeded(current: cell.item)
+                    }
             }
         }.padding(.top, 8).accessibilityIdentifier("dynamic.feed.uniformGrid")
     }
@@ -372,6 +386,7 @@ private struct DynamicWaterfallCard: View {
     @Environment(\.dynamicArticleFeedContext) private var articleFeedContext
     @Environment(\.dynamicDetailNavigationPath) private var detailNavigationPath
     @Environment(\.openVideoAction) private var openVideoAction
+    @Environment(\.prewarmVideoRouteAction) private var prewarmVideoRouteAction
     @Environment(\.openLiveRoomAction) private var openLiveRoomAction
     @Environment(\.openPgcSeasonRouteAction) private var openPgcSeasonRouteAction
     @Environment(\.openVideoOwnerRouteAction) private var openVideoOwnerRouteAction
@@ -459,7 +474,14 @@ private struct DynamicWaterfallCard: View {
                     mediaHeader
                     if coverRequest != nil, uniformVideoCardHeight || !headline.isEmpty { coveredHeadline }
                 }.contentShape(Rectangle())
-            }.buttonStyle(DynamicWaterfallCardPressStyle())
+            }.buttonStyle(
+                DynamicWaterfallCardPressStyle(
+                    onPress: prewarmCardDestinationIfNeeded,
+                    onRelease: {
+                        if let bvid = (display.video ?? display.paidVideo)?.bvid {
+                            VideoPlaybackStandbyPool.shared.scheduleAbandonedPressCleanup(forBVID: bvid)
+                        }
+                    }))
                 .accessibilityLabel(
                     DynamicWaterfallCardPresentationPolicy.cardAccessibilityLabel(
                         authorName: display.authorName, headline: headline, badgeText: topRightBadgeText,
@@ -702,6 +724,11 @@ private struct DynamicWaterfallCard: View {
                 .accessibilityLabel(likeState.isLiked ? "取消点赞" : "点赞")
                 .accessibilityValue(likeState.likeCount > 0 ? "\(likeState.likeCount) 赞" : "")
                 .accessibilityAddTraits(likeState.isLiked ? .isSelected : [])
+        }
+    }
+    private func prewarmCardDestinationIfNeeded() {
+        if let video = display.video ?? display.paidVideo {
+            prewarmVideoRouteAction?(video)
         }
     }
     private func openCardDestination() {

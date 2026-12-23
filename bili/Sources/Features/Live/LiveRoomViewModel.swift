@@ -218,7 +218,7 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
     private var roomQualities: [LiveStreamQuality] {
         let source: [LiveStreamQuality] = availableQualities.isEmpty
             ? LiveStreamQuality.merged(streamCandidates.compactMap { candidate in
-                guard let qn = candidate.currentQN, qn > 0 else { return nil }
+                guard candidate.isLikelyHLS, let qn = candidate.currentQN, qn > 0 else { return nil }
                 return LiveStreamQuality(qn: qn, description: candidate.qualityTitle)
             })
             : availableQualities

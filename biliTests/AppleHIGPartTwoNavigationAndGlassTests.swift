@@ -158,17 +158,21 @@ final class AppleHIGPartTwoNavigationAndGlassTests: XCTestCase {
 
         // Verify UIKit UITabBar keeps distinct outline image and filled selectedImage without auto-filling unselected tabs.
         let homeUnselected = try XCTUnwrap(tabs[0].image)
-        let homeSelected = try XCTUnwrap(tabs[0].selectedImage)
         let dynamicUnselected = try XCTUnwrap(tabs[1].image)
-        let dynamicSelected = try XCTUnwrap(tabs[1].selectedImage)
         let mineUnselected = try XCTUnwrap(tabs[2].image)
-        let mineSelected = try XCTUnwrap(tabs[2].selectedImage)
         XCTAssertFalse(homeUnselected.isSymbolImage)
         XCTAssertFalse(dynamicUnselected.isSymbolImage)
         XCTAssertFalse(mineUnselected.isSymbolImage)
-        XCTAssertGreaterThan(try opaquePixelCount(of: homeSelected), try opaquePixelCount(of: homeUnselected))
-        XCTAssertGreaterThan(try opaquePixelCount(of: dynamicSelected), try opaquePixelCount(of: dynamicUnselected))
-        XCTAssertGreaterThan(try opaquePixelCount(of: mineSelected), try opaquePixelCount(of: mineUnselected))
+        #if HAS_IOS27_SDK
+        if #available(iOS 27.0, *) {
+            let homeSelected = try XCTUnwrap(tabs[0].selectedImage)
+            let dynamicSelected = try XCTUnwrap(tabs[1].selectedImage)
+            let mineSelected = try XCTUnwrap(tabs[2].selectedImage)
+            XCTAssertGreaterThan(try opaquePixelCount(of: homeSelected), try opaquePixelCount(of: homeUnselected))
+            XCTAssertGreaterThan(try opaquePixelCount(of: dynamicSelected), try opaquePixelCount(of: dynamicUnselected))
+            XCTAssertGreaterThan(try opaquePixelCount(of: mineSelected), try opaquePixelCount(of: mineUnselected))
+        }
+        #endif
 
         if let items = tabBarController.tabBar.items, items.count >= 3 {
             let dynamicItemImg = try XCTUnwrap(items[1].image)

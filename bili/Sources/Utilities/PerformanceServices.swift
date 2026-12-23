@@ -16,13 +16,22 @@ enum VideoStartupPackageWarmupWaitResult: String, Sendable {
     case ready, timeout, missing, deferred
 }
 
+nonisolated enum VideoStartupPlayURLCacheKind: Sendable {
+    case pendingCache, playableCache, cache
+}
+
+nonisolated struct VideoStartupPlayURLCacheLookup: Sendable {
+    let primary: (data: PlayURLData, kind: VideoStartupPlayURLCacheKind)?
+    let playableFallback: PlayURLData?
+}
+
 actor VideoPreloadCenter {
     static let shared = VideoPreloadCenter()
-    private let maxConcurrentPreloads = 4
-    private let cachedPlayURLTTL: TimeInterval = 12 * 60
-    private let stalePlayablePlayURLTTL: TimeInterval = 20 * 60
+    private let maxConcurrentPreloads = 5
+    private nonisolated let cachedPlayURLTTL: TimeInterval = 12 * 60
+    private nonisolated let stalePlayablePlayURLTTL: TimeInterval = 20 * 60
     private let maxCachedPlayURLCount = 64
-    private let cachedDetailTTL: TimeInterval = 240
+    private nonisolated let cachedDetailTTL: TimeInterval = 240
     private let maxCachedDetailCount = 64
     private let cachedRelatedTTL: TimeInterval = 10 * 60
     private let maxCachedRelatedCount = 64
@@ -32,6 +41,12 @@ actor VideoPreloadCenter {
     private let maxMediaWarmupCount = 64
     private let cloudHistoryResultTTL: TimeInterval = 120
     private let maxCloudHistoryResultCount = 32
+    private let pgcSeasonCacheTTL: TimeInterval = 120
+    private let maxPgcSeasonCacheCount = 16
+    private struct CachedPgcSeason {
+        let season: PgcSeasonInfo
+        let expiresAt: CFTimeInterval
+    }
     private var defaultPreferredQuality, defaultTargetPreferredQuality: Int?
     private var tasks: [String: Task<PlayURLData?, Never>] = [:]
     private var taskUserInitiatedFlags: [String: Bool] = [:]
@@ -46,9 +61,26 @@ actor VideoPreloadCenter {
     private var mediaWarmupTasks: [String: Task<Void, Never>] = [:]
     private var cloudHistoryTasks: [Int: Task<VideoHistoryProgress?, Never>] = [:]
     private var cloudHistoryResults: [Int: CachedCloudHistoryProgress] = [:]
+    private var pgcSeasonCache: [String: CachedPgcSeason] = [:]
+    private var pgcSeasonTasks: [String: Task<PgcSeasonInfo, Error>] = [:]
+    private struct SyncCacheMirror: Sendable {
+        var playURLCache: [String: CachedPlayURL] = [:]
+        var detailCache: [String: CachedVideoDetail] = [:]
+    }
+    private nonisolated let syncCacheMirror = OSAllocatedUnfairLock<SyncCacheMirror>(initialState: SyncCacheMirror())
     private var activeOrder: [String] = []
-    private var playURLCache: [String: CachedPlayURL] = [:]
-    private var detailCache: [String: CachedVideoDetail] = [:]
+    private var playURLCache: [String: CachedPlayURL] = [:] {
+        didSet {
+            let snapshot = playURLCache
+            syncCacheMirror.withLock { $0.playURLCache = snapshot }
+        }
+    }
+    private var detailCache: [String: CachedVideoDetail] = [:] {
+        didSet {
+            let snapshot = detailCache
+            syncCacheMirror.withLock { $0.detailCache = snapshot }
+        }
+    }
     private var relatedCache: [String: CachedRelatedVideos] = [:]
     private var recentRelatedCandidates: [VideoItem] = []
     private var relatedEarlyPlayURLPrefetchTraces: [String: RelatedPlaybackEarlyPlayURLPrefetchTrace] = [:]
@@ -72,16 +104,32 @@ actor VideoPreloadCenter {
         guard let preferredQuality,
             let cached = cachedPlayURL(for: bvid, cid: cid, page: page, preferredQuality: preferredQuality)
         else { return false }
-        let playableVariants = cached.playVariants.filter(\.isPlayable)
-        return !playableVariants.isEmpty
-            && !playableVariants.contains { $0.satisfiesPreferredQuality(preferredQuality) }
+        return !Self.canAcceptImmediatePlayableCache(cached, preferredQuality: preferredQuality)
     }
-    func preloadPlayInfo(_ video: VideoItem, api: BiliAPIClient, preferredQuality: Int?,
+    private nonisolated static func canAcceptImmediatePlayableCache(_ data: PlayURLData, preferredQuality: Int?) -> Bool {
+        let playableVariants = data.playVariants.filter(\.isPlayable)
+        guard !playableVariants.isEmpty else { return false }
+        guard let preferredQuality else { return true }
+        if playableVariants.contains(where: { $0.satisfiesPreferredQuality(preferredQuality) }) {
+            return true
+        }
+        if data.shouldRefetchForPreferredQuality(preferredQuality) {
+            return false
+        }
+        let highestPlayable = playableVariants.map(\.quality).max() ?? 0
+        return !(preferredQuality > highestPlayable && playableVariants.allSatisfy(\.isProgressiveFastStart))
+    }
+    nonisolated static func allowsMetadataOnlyPreload(environment: PlaybackEnvironment = .current) -> Bool {
+        !environment.shouldPreferConservativePlayback
+            || LocalHLSBridge.allowsCellularStartupTailRescue(environment: environment)
+    }
+    @discardableResult func preloadPlayInfo(_ video: VideoItem, api: BiliAPIClient, preferredQuality: Int?,
         targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference = .automatic,
         priority: TaskPriority = .utility, warmsMedia: Bool = false,
         mediaWarmupMode: VideoPreloadMediaWarmupMode = .full, mediaWarmupDelay: TimeInterval = 0,
-        relatedPrefetchID: String? = nil, preloadSource: String = "other") {
-        guard warmsMedia || !PlaybackEnvironment.current.shouldPreferConservativePlayback || priority == .userInitiated
+        relatedPrefetchID: String? = nil, preloadSource: String = "other") -> Bool {
+        let environment = PlaybackEnvironment.current
+        guard warmsMedia || Self.allowsMetadataOnlyPreload(environment: environment) || priority == .userInitiated
         else {
             #if DEBUG
                 if let relatedPrefetchID {
@@ -98,7 +146,7 @@ actor VideoPreloadCenter {
             PlayerMetricsLog.logger.info(
                 "playInfoPreloadSkipped reason=conservative bvid=\(video.bvid, privacy: .public) preferred=\(preferredQuality ?? 0, privacy: .public)"
             )
-            return
+            return false
         }
         let effectivePreferredQuality = Self.effectiveStartupQuality(preferredQuality)
         let effectiveTargetPreferredQuality =
@@ -106,7 +154,8 @@ actor VideoPreloadCenter {
         defaultPreferredQuality = effectivePreferredQuality
         defaultTargetPreferredQuality = effectiveTargetPreferredQuality
         defaultCDNPreference = cdnPreference
-        guard let cid = video.cid else {
+        guard let cid = video.cid ?? video.pages?.first?.cid else {
+            guard shouldAllowPreload(bvid: video.bvid, priority: priority) else { return false }
             #if DEBUG
                 if let relatedPrefetchID {
                     recordRelatedRowPrefetchEvent(id: relatedPrefetchID, bvid: video.bvid, cid: nil,
@@ -122,9 +171,9 @@ actor VideoPreloadCenter {
                 targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
                 warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
                 priority: priority, preloadSource: preloadSource)
-            return
+            return true
         }
-        preloadPlayURL(bvid: video.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
+        return preloadPlayURL(bvid: video.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
             targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference, api: api,
             warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
             priority: priority, relatedPrefetchID: relatedPrefetchID, preloadSource: preloadSource)
@@ -264,10 +313,10 @@ actor VideoPreloadCenter {
                 event: isReady ? "ready" : "cancelled", targetBVID: bvid, result: disposition.rawValue,
                 packageState: (isReady ? VideoStartupPackageWarmupWaitResult.ready : .missing).rawValue))
     }
-    private func preloadPlayURL(bvid: String, cid: Int, page: Int?, preferredQuality: Int? = nil,
+    @discardableResult private func preloadPlayURL(bvid: String, cid: Int, page: Int?, preferredQuality: Int? = nil,
         targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference? = nil, api: BiliAPIClient,
         warmsMedia: Bool, mediaWarmupMode: VideoPreloadMediaWarmupMode, mediaWarmupDelay: TimeInterval,
-        priority: TaskPriority, relatedPrefetchID: String? = nil, preloadSource: String = "other") {
+        priority: TaskPriority, relatedPrefetchID: String? = nil, preloadSource: String = "other") -> Bool {
         let effectivePreferredQuality = Self.effectiveStartupQuality(preferredQuality ?? defaultPreferredQuality)
         let effectiveTargetPreferredQuality =
             targetPreferredQuality ?? defaultTargetPreferredQuality ?? preferredQuality ?? defaultPreferredQuality
@@ -289,7 +338,7 @@ actor VideoPreloadCenter {
             PlayerMetricsLog.logger.info(
                 "playInfoPreloadSkipped reason=focusedPlayback bvid=\(bvid, privacy: .public) preferred=\(effectivePreferredQuality ?? 0, privacy: .public)"
             )
-            return
+            return false
         }
         let cachedDataMissesPreferredQuality = cachedPlayURLMissingPreferredQuality(
             for: bvid, cid: cid, page: page, preferredQuality: effectivePreferredQuality)
@@ -301,12 +350,12 @@ actor VideoPreloadCenter {
                         id: relatedAttempt.id, state: "joinedPending", cacheExpiresAt: nil)
                 }
             #endif
-            guard priority == .userInitiated, taskUserInitiatedFlags[key] != true else { return }
+            guard priority == .userInitiated, taskUserInitiatedFlags[key] != true else { return true }
             taskUserInitiatedFlags[key] = true
             PlayerMetricsLog.logger.info(
                 "playInfoPreloadPromotePending bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) preferred=\(effectivePreferredQuality ?? 0, privacy: .public)"
             )
-            return
+            return true
         }
         if let cachedData = cachedPlayURL(for: bvid, cid: cid, page: page, preferredQuality: effectivePreferredQuality),
             !cachedDataMissesPreferredQuality {
@@ -325,7 +374,7 @@ actor VideoPreloadCenter {
                     targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: effectiveCDNPreference,
                     warmsMedia: true, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay)
             }
-            return
+            return true
         }
         trimIfNeeded()
         activeOrder.append(key)
@@ -394,6 +443,7 @@ actor VideoPreloadCenter {
                 return nil
             }
         }
+        return true
     }
     func preloadDetailAndPlayback(_ video: VideoItem, api: BiliAPIClient, preferredQuality: Int? = nil,
         targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference? = nil, warmsMedia: Bool = true,
@@ -433,25 +483,43 @@ actor VideoPreloadCenter {
             return
         }
         detailTaskUserInitiatedFlags[video.bvid] = priority == .userInitiated
+        let detailURLPriority = priority == .userInitiated ? URLSessionTask.highPriority : URLSessionTask.lowPriority
         detailTasks[video.bvid] = Task(priority: priority) { [bvid = video.bvid] in
             do {
-                let detail = try await api.fetchVideoDetail(bvid: bvid)
+                let detail = try await api.fetchVideoDetail(bvid: bvid, urlPriority: detailURLPriority)
                 guard !Task.isCancelled else {
                     self.finishDetail(bvid)
                     throw CancellationError()
                 }
                 self.storeDetail(detail)
                 if let cid = detail.cid ?? detail.pages?.first?.cid {
-                    let stored = await self.storeBVIDPlayInfoIfAvailable(
+                    let storedSynchronously = self.storeCachedBVIDPlayInfoSynchronouslyIfAvailable(
                         bvid: detail.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
                         targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
                         warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay)
-                    if !stored {
-                        self.preloadPlayURL(
-                            bvid: detail.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
-                            targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
-                            api: api, warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode,
-                            mediaWarmupDelay: mediaWarmupDelay, priority: priority, preloadSource: preloadSource)
+                    if !storedSynchronously {
+                        if priority == .userInitiated {
+                            self.preloadPlayURL(
+                                bvid: detail.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
+                                targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
+                                api: api, warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode,
+                                mediaWarmupDelay: mediaWarmupDelay, priority: priority, preloadSource: preloadSource)
+                        } else {
+                            Task(priority: priority) {
+                                let stored = await self.storeBVIDPlayInfoIfAvailable(
+                                    bvid: detail.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
+                                    targetPreferredQuality: effectiveTargetPreferredQuality,
+                                    cdnPreference: cdnPreference, warmsMedia: warmsMedia,
+                                    mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay)
+                                guard !Task.isCancelled, !stored else { return }
+                                self.preloadPlayURL(
+                                    bvid: detail.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
+                                    targetPreferredQuality: effectiveTargetPreferredQuality,
+                                    cdnPreference: cdnPreference, api: api, warmsMedia: warmsMedia,
+                                    mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
+                                    priority: priority, preloadSource: preloadSource)
+                            }
+                        }
                     }
                 }
                 self.finishDetail(bvid)
@@ -470,10 +538,16 @@ actor VideoPreloadCenter {
             do {
                 let detail = try await detailTask.value
                 guard !Task.isCancelled, let cid = detail.cid ?? detail.pages?.first?.cid else { return }
-                if await self.storeBVIDPlayInfoIfAvailable(
+                if self.storeCachedBVIDPlayInfoSynchronouslyIfAvailable(
                     bvid: detail.bvid, cid: cid, page: nil, preferredQuality: preferredQuality,
                     targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference,
                     warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay)
+                { return }
+                if priority != .userInitiated,
+                    await self.storeBVIDPlayInfoIfAvailable(
+                        bvid: detail.bvid, cid: cid, page: nil, preferredQuality: preferredQuality,
+                        targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference,
+                        warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay)
                 { return }
                 self.preloadPlayURL(bvid: detail.bvid, cid: cid, page: nil, preferredQuality: preferredQuality,
                     targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference, api: api,
@@ -526,6 +600,29 @@ actor VideoPreloadCenter {
                 return nil
             }
         }
+    }
+    private func storeCachedBVIDPlayInfoSynchronouslyIfAvailable(
+        bvid: String, cid: Int, page: Int?, preferredQuality: Int?,
+        targetPreferredQuality: Int?, cdnPreference: PlaybackCDNPreference?, warmsMedia: Bool,
+        mediaWarmupMode: VideoPreloadMediaWarmupMode, mediaWarmupDelay: TimeInterval
+    ) -> Bool {
+        let effectivePreferredQuality = preferredQuality ?? defaultPreferredQuality
+        let effectiveTargetPreferredQuality =
+            targetPreferredQuality ?? defaultTargetPreferredQuality ?? preferredQuality ?? defaultPreferredQuality
+        let effectiveCDNPreference = cdnPreference ?? defaultCDNPreference
+        if let cached = cachedPlayURL(for: bvid, cid: cid, page: page, preferredQuality: effectivePreferredQuality),
+            !cached.shouldRefetchForPreferredQuality(effectivePreferredQuality ?? 0)
+        { return true }
+        for key in bvidPlayInfoKeys(bvid: bvid, preferredQuality: effectivePreferredQuality) {
+            if let cached = bvidPlayInfoCache[key] {
+                return storeBVIDPlayInfoDataIfNeeded(
+                    cached.data, bvid: bvid, cid: cid, page: page, preferredQuality: effectivePreferredQuality,
+                    targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: effectiveCDNPreference,
+                    warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
+                    source: "cache")
+            }
+        }
+        return false
     }
     private func storeBVIDPlayInfoIfAvailable(bvid: String, cid: Int, page: Int?, preferredQuality: Int?,
         targetPreferredQuality: Int?, cdnPreference: PlaybackCDNPreference?, warmsMedia: Bool,
@@ -585,6 +682,33 @@ actor VideoPreloadCenter {
         )
         return true
     }
+    func cachedOrPendingWebPagePlayInfo(
+        for bvid: String, preferredQuality: Int? = nil, maximumPendingWait: UInt64? = nil
+    ) async -> PlayURLData? {
+        await cachedOrPendingBVIDPlayInfo(
+            for: bvid, preferredQuality: preferredQuality, maximumPendingWait: maximumPendingWait)
+    }
+    func webpagePlayInfo(
+        for bvid: String, api: BiliAPIClient, preferredQuality: Int? = nil, priority: TaskPriority = .userInitiated
+    ) async -> PlayURLData? {
+        guard !bvid.isEmpty else { return nil }
+        let effectivePreferredQuality = Self.effectiveStartupQuality(preferredQuality ?? defaultPreferredQuality)
+        preloadWebPagePlayInfo(
+            bvid: bvid, api: api, preferredQuality: effectivePreferredQuality,
+            targetPreferredQuality: defaultTargetPreferredQuality ?? effectivePreferredQuality, priority: priority)
+        return await cachedOrPendingBVIDPlayInfo(
+            for: bvid, preferredQuality: effectivePreferredQuality, maximumPendingWait: nil)
+    }
+    func cachedOrPendingDetail(for bvid: String, maximumPendingWait: UInt64? = nil) async -> VideoItem? {
+        if let cached = cachedDetail(for: bvid) { return cached }
+        guard let task = detailTasks[bvid] else { return nil }
+        if let maximumPendingWait {
+            guard maximumPendingWait > 0, await PendingTaskDeadline.finishes(task, within: maximumPendingWait) else {
+                return nil
+            }
+        }
+        return try? await PendingTaskDeadline.awaitCancellable(task)
+    }
     private func cachedOrPendingBVIDPlayInfo(for bvid: String, preferredQuality: Int?,
         maximumPendingWait: UInt64? = nil) async -> PlayURLData? {
         trimExpiredBVIDPlayInfo()
@@ -596,7 +720,7 @@ actor VideoPreloadCenter {
                     guard maximumPendingWait > 0, await PendingTaskDeadline.finishes(task, within: maximumPendingWait)
                     else { return nil }
                 }
-                return await task.value
+                return await PendingTaskDeadline.awaitCancellable(task) ?? nil
             }
         }
         return nil
@@ -612,6 +736,12 @@ actor VideoPreloadCenter {
             await self?.finishCloudHistoryPrefetch(aid: aid, progress: progress)
             return progress
         }
+    }
+    func cachedCloudHistoryProgress(for aid: Int) -> VideoHistoryProgress? {
+        guard aid > 0, let cached = cloudHistoryResults[aid],
+            CACurrentMediaTime() - cached.at < cloudHistoryResultTTL
+        else { return nil }
+        return cached.data
     }
     func cloudHistoryProgress(for aid: Int, api: BiliAPIClient) async -> VideoHistoryProgress? {
         await cloudHistoryProgress(for: aid) { try? await api.fetchVideoHistoryProgress(aid: aid) }
@@ -639,23 +769,153 @@ actor VideoPreloadCenter {
         trimExpiredDetails()
         return detailCache[bvid]?.detail
     }
+    func pgcSeasonInfo(
+        seasonID: Int?, epID: Int?, api: BiliAPIClient, priority: TaskPriority = .userInitiated
+    ) async throws -> PgcSeasonInfo {
+        trimExpiredPgcSeasons()
+        let key = pgcSeasonCacheKey(seasonID: seasonID, epID: epID)
+        if let cached = pgcSeasonCache[key], cached.expiresAt > CACurrentMediaTime() {
+            return cached.season
+        }
+        if let existing = pgcSeasonTasks[key] {
+            return try await existing.value
+        }
+        let urlPriority = priority == .userInitiated ? URLSessionTask.highPriority : URLSessionTask.defaultPriority
+        let task = Task<PgcSeasonInfo, Error>(priority: priority) {
+            var season = try await api.fetchPgcSeasonInfo(seasonID: seasonID, epID: epID, priority: urlPriority)
+            if let seasonID { season = season.withFallbackSeasonID(seasonID) }
+            return season
+        }
+        pgcSeasonTasks[key] = task
+        do {
+            let season = try await task.value
+            pgcSeasonTasks[key] = nil
+            storePgcSeason(season, key: key)
+            return season
+        } catch {
+            pgcSeasonTasks[key] = nil
+            throw error
+        }
+    }
+    func cachedPgcResolvedVideo(
+        episodeID: Int, seasonID: Int?, title: String, cover: String?
+    ) -> VideoItem? {
+        trimExpiredPgcSeasons()
+        let exactKey = pgcSeasonCacheKey(seasonID: seasonID, epID: episodeID)
+        let route = PgcSeasonRoute(episodeID: episodeID, seasonID: seasonID, title: title, cover: cover)
+        if let exact = pgcSeasonCache[exactKey],
+            let resolved = route.playbackEpisode(in: exact.season)?.videoItem(in: exact.season)
+        {
+            return resolved
+        }
+        for entry in pgcSeasonCache.values {
+            if let resolved = route.playbackEpisode(in: entry.season)?.videoItem(in: entry.season) {
+                return resolved
+            }
+        }
+        return nil
+    }
+    func preloadPGCEpisode(
+        _ video: VideoItem, api: BiliAPIClient, preferredQuality: Int?,
+        targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference = .automatic,
+        priority: TaskPriority = .userInitiated
+    ) async {
+        let effectivePreferredQuality = Self.effectiveStartupQuality(preferredQuality ?? defaultPreferredQuality)
+        let effectiveTargetPreferredQuality =
+            targetPreferredQuality ?? defaultTargetPreferredQuality ?? preferredQuality ?? defaultPreferredQuality
+        defaultPreferredQuality = effectivePreferredQuality
+        defaultTargetPreferredQuality = effectiveTargetPreferredQuality
+        defaultCDNPreference = cdnPreference
+
+        var resolvedVideo = video
+        if resolvedVideo.cid == nil, let epID = resolvedVideo.pgcEpisodeID, epID > 0 {
+            guard let season = try? await pgcSeasonInfo(
+                seasonID: resolvedVideo.pgcSeasonID, epID: epID, api: api, priority: priority),
+                !Task.isCancelled
+            else { return }
+            let route = PgcSeasonRoute(
+                episodeID: epID, seasonID: resolvedVideo.pgcSeasonID,
+                title: resolvedVideo.title, cover: resolvedVideo.pic)
+            if let episodeVideo = route.playbackEpisode(in: season)?.videoItem(in: season) {
+                resolvedVideo = resolvedVideo.mergingFilledValues(from: episodeVideo)
+            }
+        }
+        guard !Task.isCancelled, !resolvedVideo.bvid.isEmpty, let cid = resolvedVideo.cid else { return }
+        let bvid = resolvedVideo.bvid
+        guard shouldAllowPreload(bvid: bvid, priority: priority) else { return }
+        let key = cacheKey(bvid: bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality)
+        let missesPreferred = cachedPlayURLMissingPreferredQuality(
+            for: bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality)
+        if tasks[key] != nil { return }
+        if let cached = cachedPlayURL(for: bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality),
+            !missesPreferred
+        {
+            store(cached, bvid: bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
+                targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
+                warmsMedia: true, mediaWarmupMode: .full, mediaWarmupDelay: 0)
+            return
+        }
+        trimIfNeeded()
+        activeOrder.append(key)
+        taskUserInitiatedFlags[key] = priority == .userInitiated
+        taskPreferredQualities[key] = effectivePreferredQuality
+        let seasonID = resolvedVideo.pgcSeasonID
+        let epID = resolvedVideo.pgcEpisodeID
+        tasks[key] = Task(priority: priority) {
+            do {
+                let data = try await api.fetchPgcPlayURL(
+                    bvid: bvid, cid: cid, seasonID: seasonID, epID: epID,
+                    preferredQuality: effectivePreferredQuality)
+                guard !Task.isCancelled else {
+                    self.finish(key)
+                    return nil
+                }
+                self.store(data, bvid: bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
+                    targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
+                    warmsMedia: true, mediaWarmupMode: .full, mediaWarmupDelay: 0)
+                self.finish(key)
+                return data
+            } catch {
+                self.finish(key)
+                return nil
+            }
+        }
+    }
+    private func pgcSeasonCacheKey(seasonID: Int?, epID: Int?) -> String {
+        "s:\(seasonID ?? 0)|e:\(epID ?? 0)"
+    }
+    private func trimExpiredPgcSeasons() {
+        let now = CACurrentMediaTime()
+        pgcSeasonCache = pgcSeasonCache.filter { $0.value.expiresAt > now }
+    }
+    private func storePgcSeason(_ season: PgcSeasonInfo, key: String) {
+        let expiresAt = CACurrentMediaTime() + pgcSeasonCacheTTL
+        pgcSeasonCache[key] = CachedPgcSeason(season: season, expiresAt: expiresAt)
+        if pgcSeasonCache.count > maxPgcSeasonCacheCount,
+            let oldest = pgcSeasonCache.min(by: { $0.value.expiresAt < $1.value.expiresAt })
+        {
+            pgcSeasonCache[oldest.key] = nil
+        }
+    }
     func detail(for bvid: String, api: BiliAPIClient, priority: TaskPriority = .userInitiated) async throws -> VideoItem
     {
         if let cached = cachedDetail(for: bvid) { return cached }
         if let task = detailTasks[bvid] {
             if priority == .userInitiated { detailTaskUserInitiatedFlags[bvid] = true }
-            return try await task.value
+            return try await PendingTaskDeadline.awaitCancellable(task)
         }
         detailTaskUserInitiatedFlags[bvid] = priority == .userInitiated
         let task = Task(priority: priority) { [bvid] in
             defer { self.finishDetail(bvid) }
-            let detail = try await api.fetchVideoDetail(bvid: bvid)
+            let detail = try await api.fetchVideoDetail(
+                bvid: bvid,
+                urlPriority: priority == .userInitiated ? URLSessionTask.highPriority : URLSessionTask.lowPriority)
             try Task.checkCancellation()
             self.storeDetail(detail)
             return detail
         }
         detailTasks[bvid] = task
-        return try await task.value
+        return try await PendingTaskDeadline.awaitCancellable(task)
     }
     func storeDetail(_ detail: VideoItem) {
         guard !detail.bvid.isEmpty else { return }
@@ -723,6 +983,65 @@ actor VideoPreloadCenter {
         }
         return nil
     }
+    func beginFocusedPlaybackPreload(
+        _ video: VideoItem, api: BiliAPIClient, preferredQuality: Int?,
+        targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference = .automatic,
+        warmsMedia: Bool = true, mediaWarmupMode: VideoPreloadMediaWarmupMode = .full,
+        mediaWarmupDelay: TimeInterval = 0, preloadSource: String = "manual"
+    ) {
+        updatePlaybackPreferences(
+            preferredQuality: preferredQuality, targetPreferredQuality: targetPreferredQuality,
+            cdnPreference: cdnPreference)
+        prioritizePlayback(for: video)
+        preloadPlayInfo(
+            video, api: api, preferredQuality: preferredQuality,
+            targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference,
+            priority: .userInitiated, warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode,
+            mediaWarmupDelay: mediaWarmupDelay, preloadSource: preloadSource)
+    }
+    func resolveStartupPlayURL(
+        for video: VideoItem, cid: Int, page: Int?, preferredQuality: Int?,
+        targetPreferredQuality: Int?, cdnPreference: PlaybackCDNPreference,
+        waitsForPending: Bool, maximumPendingWait: UInt64?
+    ) async -> VideoStartupPlayURLCacheLookup {
+        updatePlaybackPreferences(
+            preferredQuality: preferredQuality, targetPreferredQuality: targetPreferredQuality,
+            cdnPreference: cdnPreference)
+        prioritizePlayback(for: video)
+        let bvid = video.bvid
+        if let cached = cachedPlayURL(for: bvid, cid: cid, page: page, preferredQuality: preferredQuality),
+            preferredQuality.map({ !cached.shouldRefetchForPreferredQuality($0) }) ?? true
+        {
+            return VideoStartupPlayURLCacheLookup(primary: (cached, .cache), playableFallback: nil)
+        }
+        let immediatePlayable = cachedPlayablePlayURL(
+            for: bvid, cid: cid, page: page, preferredQuality: preferredQuality)
+        if let immediatePlayable,
+            Self.canAcceptImmediatePlayableCache(immediatePlayable, preferredQuality: preferredQuality)
+        {
+            return VideoStartupPlayURLCacheLookup(primary: (immediatePlayable, .playableCache), playableFallback: nil)
+        }
+        let effectivePendingWait: UInt64? =
+            if immediatePlayable != nil {
+                maximumPendingWait
+            } else {
+                maximumPendingWait.map { max($0, 1_500_000_000) }
+            }
+        if waitsForPending,
+            let pending = await cachedOrPendingPlayURL(
+                for: bvid, cid: cid, page: page, waitsForPending: true,
+                preferredQuality: preferredQuality, maximumPendingWait: effectivePendingWait)
+        {
+            let playable = cachedPlayablePlayURL(for: bvid, cid: cid, page: page, preferredQuality: preferredQuality)
+            return VideoStartupPlayURLCacheLookup(primary: (pending, .pendingCache), playableFallback: playable)
+        }
+        if let playable = immediatePlayable
+            ?? cachedPlayablePlayURL(for: bvid, cid: cid, page: page, preferredQuality: preferredQuality)
+        {
+            return VideoStartupPlayURLCacheLookup(primary: (playable, .playableCache), playableFallback: nil)
+        }
+        return VideoStartupPlayURLCacheLookup(primary: nil, playableFallback: nil)
+    }
     func cachedOrPendingPlayURL(for bvid: String, cid: Int, page: Int?) async -> PlayURLData? {
         await cachedOrPendingPlayURL(for: bvid, cid: cid, page: page, waitsForPending: true)
     }
@@ -735,8 +1054,9 @@ actor VideoPreloadCenter {
         guard let task = matchingPendingPlayURLTask(bvid: bvid, cid: cid, page: page,
             preferredQuality: preferredQuality)
         else {
+            let webpagePendingWait = maximumPendingWait.map { min($0, 180_000_000) }
             guard let data = await cachedOrPendingBVIDPlayInfo(
-                for: bvid, preferredQuality: preferredQuality, maximumPendingWait: maximumPendingWait),
+                for: bvid, preferredQuality: preferredQuality, maximumPendingWait: webpagePendingWait),
                 storeBVIDPlayInfoDataIfNeeded(
                     data, bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality,
                     targetPreferredQuality: defaultTargetPreferredQuality, cdnPreference: defaultCDNPreference,
@@ -1036,8 +1356,17 @@ actor VideoPreloadCenter {
             task.cancel()
             finishDetail(key)
         }
+        for (key, task) in bvidPlayInfoTasks where !key.hasPrefix(keepPrefix) {
+            task.cancel()
+            finishBVIDPlayInfo(key)
+        }
         cancelMediaWarmups(except: video)
         promoteStartupWarmupIfPossible(for: video)
+    }
+    func releasePlaybackPriority(for bvid: String) {
+        guard !bvid.isEmpty, focusedPlaybackBVID == bvid else { return }
+        focusedPlaybackBVID = nil
+        focusedPlaybackUntil = nil
     }
     private func promoteStartupWarmupIfPossible(for video: VideoItem) {
         guard let cid = video.cid else { return }
@@ -1192,12 +1521,51 @@ actor VideoPreloadCenter {
         )
     }
     private func trimIfNeeded() {
-        while activeOrder.count >= maxConcurrentPreloads, let oldest = activeOrder.first { cancelPlayURLTask(oldest) }
+        while activeOrder.count >= maxConcurrentPreloads {
+            let candidate = activeOrder.first { taskUserInitiatedFlags[$0] != true } ?? activeOrder.first
+            guard let candidate else { break }
+            cancelPlayURLTask(candidate)
+        }
     }
-    private func cacheKey(bvid: String, cid: Int, page: Int?, preferredQuality: Int? = nil) -> String {
+    nonisolated func peekCachedDetail(for bvid: String, now: Date = Date()) -> VideoItem? {
+        guard !bvid.isEmpty else { return nil }
+        let expiry = now.addingTimeInterval(-cachedDetailTTL)
+        guard let entry = syncCacheMirror.withLock({ $0.detailCache[bvid] }), entry.date >= expiry else {
+            return nil
+        }
+        return entry.detail
+    }
+    nonisolated func peekStartupPlayURL(
+        for bvid: String, cid: Int, page: Int?, preferredQuality: Int?, now: Date = Date()
+    ) -> (data: PlayURLData, kind: VideoStartupPlayURLCacheKind)? {
+        guard !bvid.isEmpty, cid > 0 else { return nil }
+        let map = syncCacheMirror.withLock { $0.playURLCache }
+        guard !map.isEmpty else { return nil }
+        let keys = pendingCacheKeys(
+            bvid: bvid, cid: cid, page: normalizedPage(page), preferredQuality: preferredQuality)
+        let freshExpiry = now.addingTimeInterval(-cachedPlayURLTTL)
+        for key in keys {
+            guard let entry = map[key], entry.date >= freshExpiry,
+                PlayURLMediaExpiration.isReusable(expirationDate: entry.expiresAt, now: now)
+            else { continue }
+            if let preferredQuality, entry.data.shouldRefetchForPreferredQuality(preferredQuality) { continue }
+            return (entry.data, .cache)
+        }
+        let staleExpiry = now.addingTimeInterval(-stalePlayablePlayURLTTL)
+        for key in keys {
+            guard let entry = map[key], entry.date >= staleExpiry,
+                PlayURLMediaExpiration.isReusable(expirationDate: entry.expiresAt, now: now),
+                entry.data.hasPlayableStreamPayload,
+                Self.canAcceptImmediatePlayableCache(entry.data, preferredQuality: preferredQuality)
+            else { continue }
+            return (entry.data, .playableCache)
+        }
+        return nil
+    }
+    nonisolated private func cacheKey(bvid: String, cid: Int, page: Int?, preferredQuality: Int? = nil) -> String {
         "\(bvid)|\(cid)|\(normalizedPage(page) ?? 0)|q\(preferredQuality ?? 0)|\(Self.playURLCodecCachePolicyToken(preferredQuality: preferredQuality))"
     }
-    private func normalizedPage(_ page: Int?) -> Int? { (page ?? 0) > 1 ? page : nil }
+    nonisolated private func normalizedPage(_ page: Int?) -> Int? { (page ?? 0) > 1 ? page : nil }
     private func bvidPlayInfoKey(bvid: String, preferredQuality: Int?) -> String {
         "\(bvid)|webpage|q\(preferredQuality ?? 0)|\(Self.playURLCodecCachePolicyToken(preferredQuality: preferredQuality))"
     }
@@ -1215,7 +1583,7 @@ actor VideoPreloadCenter {
             bvidPlayInfoKey(bvid: bvid, preferredQuality: nil),
         ].filter { seen.insert($0).inserted }
     }
-    private func pendingCacheKeys(bvid: String, cid: Int, page: Int?, preferredQuality: Int?) -> [String] {
+    nonisolated private func pendingCacheKeys(bvid: String, cid: Int, page: Int?, preferredQuality: Int?) -> [String] {
         var keys = [cacheKey(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality),
             cacheKey(bvid: bvid, cid: cid, page: page)]
         if page != nil {
@@ -1595,7 +1963,7 @@ actor VideoPreloadCenter {
             keep: { $0.date >= expiry && PlayURLMediaExpiration.isReusable(expirationDate: $0.expiresAt, now: now) },
             date: \.date)
     }
-    private struct CachedPlayURL {
+    private struct CachedPlayURL: Sendable {
         let data: PlayURLData
         let date, expiresAt: Date
     }
@@ -1676,7 +2044,7 @@ actor VideoPreloadCenter {
         let countsAgainstFullBudget: Bool
         let startedAt: Date
     }
-    private struct CachedVideoDetail {
+    private struct CachedVideoDetail: Sendable {
         let detail: VideoItem
         let date: Date
     }
@@ -1697,8 +2065,8 @@ actor VideoPreloadCenter {
     private nonisolated static func prebuildPlayableManifest(
         _ data: PlayURLData, bvid: String, preferredQuality: Int?, targetPreferredQuality _: Int?,
         cdnPreference: PlaybackCDNPreference, buildsBridge: Bool, waitsForDemuxWarmup: Bool = true) async -> Bool {
-        let variants = data.playVariants(cdnPreference: cdnPreference)
-        guard let startupVariant = preferredPlayableVariant(in: variants, preferredQuality: preferredQuality),
+        guard let startupVariant = VideoPlaybackStandbyPool.selectDefaultVariant(
+                from: data, preferredQuality: preferredQuality, cdnPreference: cdnPreference),
             let source = PlayableMediaWarmupSource(variant: startupVariant)
         else { return false }
         return await prebuildPlayableManifest(
@@ -1740,10 +2108,9 @@ actor VideoPreloadCenter {
     private nonisolated static func warmStartupPackets(
         _ data: PlayURLData, bvid: String, preferredQuality: Int?, cdnPreference: PlaybackCDNPreference
     ) async -> HLSStartupPacketWarmupResult {
-        let source: PlayableMediaWarmupSource? = await MainActor.run {
-            preferredPlayableVariant(in: data.playVariants(cdnPreference: cdnPreference),
-                preferredQuality: preferredQuality).flatMap(PlayableMediaWarmupSource.init(variant:))
-        }
+        let source = VideoPlaybackStandbyPool.selectDefaultVariant(
+            from: data, preferredQuality: preferredQuality, cdnPreference: cdnPreference)
+            .flatMap(PlayableMediaWarmupSource.init(variant:))
         guard let source else { return HLSStartupPacketWarmupResult(videoReady: false, audioReady: false) }
         return await warmStartupPackets(source, bvid: bvid, cdnPreference: cdnPreference)
     }

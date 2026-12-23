@@ -54,6 +54,277 @@ nonisolated enum AccountLibraryPresentationPolicy {
     }
 }
 
+nonisolated enum AccountHistoryFilter: String, CaseIterable, Identifiable {
+    case all, video, pgc
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .all: "全部"
+        case .video: "视频"
+        case .pgc: "番剧"
+        }
+    }
+    var emptyTitle: String {
+        switch self {
+        case .all: "已加载的观看记录中没有匹配结果"
+        case .video: "已加载的观看记录中没有普通视频"
+        case .pgc: "已加载的观看记录中没有番剧记录"
+        }
+    }
+    func includes(_ entry: AccountVideoEntry) -> Bool {
+        switch self {
+        case .all: true
+        case .video: !entry.isPGCHistoryEntry
+        case .pgc: entry.isPGCHistoryEntry
+        }
+    }
+}
+
+nonisolated enum AccountHistoryDateBucket: String, CaseIterable, Identifiable, Hashable {
+    case today, yesterday, earlier
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .today: "今天"
+        case .yesterday: "昨天"
+        case .earlier: "更早"
+        }
+    }
+}
+
+nonisolated struct AccountHistorySectionGroup: Identifiable, Equatable {
+    let bucket: AccountHistoryDateBucket
+    let items: [AccountVideoEntry]
+    var id: AccountHistoryDateBucket { bucket }
+}
+
+nonisolated struct AccountHistoryDayAnchor: Equatable {
+    let startOfToday: Date
+    let startOfYesterday: Date
+    let startOfTomorrow: Date
+
+    static func make(now: Date = Date(), calendar: Calendar = .current) -> AccountHistoryDayAnchor {
+        let startOfToday = calendar.startOfDay(for: now)
+        let startOfYesterday = calendar.date(byAdding: .day, value: -1, to: startOfToday)
+            ?? startOfToday.addingTimeInterval(-86_400)
+        let startOfTomorrow = calendar.date(byAdding: .day, value: 1, to: startOfToday)
+            ?? startOfToday.addingTimeInterval(86_400)
+        return AccountHistoryDayAnchor(
+            startOfToday: startOfToday,
+            startOfYesterday: startOfYesterday,
+            startOfTomorrow: startOfTomorrow)
+    }
+
+    func bucket(for date: Date) -> AccountHistoryDateBucket {
+        if date >= startOfToday && date < startOfTomorrow { return .today }
+        if date >= startOfYesterday && date < startOfToday { return .yesterday }
+        return .earlier
+    }
+}
+
+nonisolated struct AccountHistoryPreparedRow: Identifiable, Equatable {
+    let entry: AccountVideoEntry
+    let bucket: AccountHistoryDateBucket
+    let formattedTimestamp: String
+    let canDeleteBase: Bool
+    var id: String { entry.id }
+}
+
+nonisolated struct AccountHistoryPreparedSection: Identifiable, Equatable {
+    let bucket: AccountHistoryDateBucket
+    let rows: [AccountHistoryPreparedRow]
+    var id: AccountHistoryDateBucket { bucket }
+}
+
+nonisolated struct AccountHistorySectionSnapshot: Equatable {
+    let visibleCount: Int
+    let sections: [AccountHistoryPreparedSection]
+    let prefetchTriggerIDs: Set<String>
+    let isFilteringOrSearching: Bool
+
+    static let empty = AccountHistorySectionSnapshot(
+        visibleCount: 0, sections: [], prefetchTriggerIDs: [], isFilteringOrSearching: false)
+}
+
+nonisolated enum AccountHistoryPaginationPolicy {
+    static let pageSize = 30
+    static let prefetchThreshold = 6
+
+    static func filterKey(filter: AccountHistoryFilter, query: String) -> String {
+        "\(filter.rawValue)|\(query.trimmingCharacters(in: .whitespacesAndNewlines))"
+    }
+
+    static func prefetchTriggerIDs(
+        for visibleIDs: [String],
+        threshold: Int = prefetchThreshold
+    ) -> Set<String> {
+        guard !visibleIDs.isEmpty, threshold > 0 else { return [] }
+        let startIndex = max(0, visibleIDs.count - threshold)
+        return Set(visibleIDs[startIndex...])
+    }
+
+    static func shouldTriggerPrefetch(
+        currentID: String,
+        prefetchTriggerIDs: Set<String>,
+        isFilteringOrSearching: Bool,
+        isAutoLoadPausedForFilter: Bool,
+        hasMore: Bool,
+        isLoading: Bool
+    ) -> Bool {
+        guard hasMore, !isLoading else { return false }
+        if isFilteringOrSearching && isAutoLoadPausedForFilter { return false }
+        return prefetchTriggerIDs.contains(currentID)
+    }
+
+    static func shouldPauseAutoLoadAfterAppend(
+        isFilteringOrSearching: Bool,
+        matchedNewItemCount: Int
+    ) -> Bool {
+        isFilteringOrSearching && matchedNewItemCount == 0
+    }
+}
+
+nonisolated enum AccountHistoryPresentationPolicy {
+    static func dateBucket(
+        for date: Date,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> AccountHistoryDateBucket {
+        AccountHistoryDayAnchor.make(now: now, calendar: calendar).bucket(for: date)
+    }
+
+    static func groupedSections(
+        from entries: [AccountVideoEntry],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [AccountHistorySectionGroup] {
+        let anchor = AccountHistoryDayAnchor.make(now: now, calendar: calendar)
+        var todayItems: [AccountVideoEntry] = []
+        var yesterdayItems: [AccountVideoEntry] = []
+        var earlierItems: [AccountVideoEntry] = []
+        for entry in entries {
+            switch anchor.bucket(for: entry.savedAt) {
+            case .today: todayItems.append(entry)
+            case .yesterday: yesterdayItems.append(entry)
+            case .earlier: earlierItems.append(entry)
+            }
+        }
+        var result: [AccountHistorySectionGroup] = []
+        if !todayItems.isEmpty { result.append(AccountHistorySectionGroup(bucket: .today, items: todayItems)) }
+        if !yesterdayItems.isEmpty {
+            result.append(AccountHistorySectionGroup(bucket: .yesterday, items: yesterdayItems))
+        }
+        if !earlierItems.isEmpty { result.append(AccountHistorySectionGroup(bucket: .earlier, items: earlierItems)) }
+        return result
+    }
+
+    static func makePreparedRow(
+        for entry: AccountVideoEntry,
+        anchor: AccountHistoryDayAnchor,
+        timestampTitle: String,
+        timeString: (Date) -> String,
+        fullDateTimeString: (Date) -> String
+    ) -> AccountHistoryPreparedRow {
+        let bucket = anchor.bucket(for: entry.savedAt)
+        let formatted = rowTimestampText(
+            title: timestampTitle,
+            savedAt: entry.savedAt,
+            bucket: bucket,
+            timeString: bucket == .earlier ? "" : timeString(entry.savedAt),
+            fullDateTimeString: bucket == .earlier ? fullDateTimeString(entry.savedAt) : "")
+        return AccountHistoryPreparedRow(
+            entry: entry,
+            bucket: bucket,
+            formattedTimestamp: formatted,
+            canDeleteBase: entry.historyDeleteKID != nil)
+    }
+
+    static func makeSnapshot(
+        preparedRows: [AccountHistoryPreparedRow],
+        filter: AccountHistoryFilter,
+        query: String
+    ) -> AccountHistorySectionSnapshot {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isFilteringOrSearching = filter != .all || !trimmed.isEmpty
+        var todayRows: [AccountHistoryPreparedRow] = []
+        var yesterdayRows: [AccountHistoryPreparedRow] = []
+        var earlierRows: [AccountHistoryPreparedRow] = []
+        var visibleIDs: [String] = []
+        visibleIDs.reserveCapacity(preparedRows.count)
+
+        for row in preparedRows {
+            if filter != .all && !filter.includes(row.entry) { continue }
+            if !trimmed.isEmpty {
+                let entry = row.entry
+                let matches = entry.title.localizedStandardContains(trimmed)
+                    || (entry.owner?.name.localizedStandardContains(trimmed) ?? false)
+                    || entry.bvid.localizedStandardContains(trimmed)
+                if !matches { continue }
+            }
+            visibleIDs.append(row.id)
+            switch row.bucket {
+            case .today: todayRows.append(row)
+            case .yesterday: yesterdayRows.append(row)
+            case .earlier: earlierRows.append(row)
+            }
+        }
+
+        var sections: [AccountHistoryPreparedSection] = []
+        if !todayRows.isEmpty { sections.append(AccountHistoryPreparedSection(bucket: .today, rows: todayRows)) }
+        if !yesterdayRows.isEmpty {
+            sections.append(AccountHistoryPreparedSection(bucket: .yesterday, rows: yesterdayRows))
+        }
+        if !earlierRows.isEmpty { sections.append(AccountHistoryPreparedSection(bucket: .earlier, rows: earlierRows)) }
+        return AccountHistorySectionSnapshot(
+            visibleCount: visibleIDs.count,
+            sections: sections,
+            prefetchTriggerIDs: AccountHistoryPaginationPolicy.prefetchTriggerIDs(for: visibleIDs),
+            isFilteringOrSearching: isFilteringOrSearching)
+    }
+
+    static func filterAndSearch(
+        entries: [AccountVideoEntry],
+        filter: AccountHistoryFilter,
+        query: String
+    ) -> [AccountVideoEntry] {
+        let filtered = filter == .all ? entries : entries.filter { filter.includes($0) }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return filtered }
+        return LibraryVideoOrder.original.arrange(filtered, query: trimmed)
+    }
+
+    static func deleteKID(
+        historyBusiness: String?,
+        historyOID: Int?,
+        rawKID: String?,
+        aid: Int?,
+        pgcSeasonID: Int?,
+        pgcEpisodeID: Int?
+    ) -> String? {
+        if let rawKID = rawKID?.trimmedNil { return rawKID }
+        if let business = historyBusiness?.trimmedNil?.lowercased(), let oid = historyOID, oid > 0 {
+            return "\(business)_\(oid)"
+        }
+        if let aid, aid > 0 { return "archive_\(aid)" }
+        if let seasonID = pgcSeasonID, seasonID > 0 { return "pgc_\(seasonID)" }
+        if let episodeID = pgcEpisodeID, episodeID > 0 { return "pgc_\(episodeID)" }
+        return nil
+    }
+
+    static func rowTimestampText(
+        title: String,
+        savedAt: Date,
+        bucket: AccountHistoryDateBucket,
+        timeString: String,
+        fullDateTimeString: String
+    ) -> String {
+        switch bucket {
+        case .today, .yesterday: "\(title) \(timeString)"
+        case .earlier: "\(title) \(fullDateTimeString)"
+        }
+    }
+}
+
 struct AccountLibraryButtonRow: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     let title: String
@@ -100,7 +371,62 @@ struct LibraryLoadingRow: View {
         HStack(spacing: 10) {
             ProgressView().controlSize(.small)
             Text(title).font(.subheadline).foregroundStyle(.secondary)
-        }.padding(.vertical, 6)
+        }.frame(maxWidth: .infinity, minHeight: AccountLibraryPresentationPolicy.minimumControlSide, alignment: .leading)
+    }
+}
+
+private struct HistoryLoadMoreFooterRow: View {
+    let loadMoreState: LoadingState
+    let refreshErrorMessage: String?
+    let hasMore: Bool
+    let isAutoLoadPausedForFilter: Bool
+    let isFilteringOrSearching: Bool
+    let loadMoreTitle: String
+    let loadMoreErrorTitle: String
+    let refreshErrorTitle: String
+    let onRetryRefresh: () -> Void
+    let onTriggerLoadMore: (Bool) -> Void
+
+    var body: some View {
+        Group {
+            if loadMoreState.isLoading {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text(loadMoreTitle).font(.subheadline).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: AccountLibraryPresentationPolicy.minimumControlSide)
+            } else if let refreshErrorMessage {
+                LibraryErrorRow(title: refreshErrorTitle, message: refreshErrorMessage, retry: onRetryRefresh)
+            } else if case .failed(let message) = loadMoreState {
+                LibraryErrorRow(title: loadMoreErrorTitle, message: message) { onTriggerLoadMore(true) }
+            } else if hasMore {
+                if isFilteringOrSearching && isAutoLoadPausedForFilter {
+                    Button {
+                        Haptics.light()
+                        onTriggerLoadMore(true)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.down.circle")
+                            Text("继续加载更早记录")
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, minHeight: AccountLibraryPresentationPolicy.minimumControlSide)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("library.history.loadMore.manual")
+                } else {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text(loadMoreTitle).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: AccountLibraryPresentationPolicy.minimumControlSide)
+                    .onAppear { onTriggerLoadMore(false) }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: AccountLibraryPresentationPolicy.minimumControlSide)
     }
 }
 
@@ -263,28 +589,40 @@ struct LibrarySearchField: View {
     }
 }
 
-private enum LibraryVideoDateFormatter {
+enum LibraryVideoDateFormatter {
     @MainActor private static let formatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .short
         formatter.timeStyle = .short
         return formatter
     }()
+    @MainActor private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
     @MainActor static func string(from date: Date) -> String { formatter.string(from: date) }
+    @MainActor static func timeString(from date: Date) -> String { timeFormatter.string(from: date) }
 }
 
 struct LibraryVideoRow: View {
     @Environment(\.appThemeTintColor) private var appTintColor
+    @Environment(\.appThemeSoftBadgeTextColor) private var softBadgeTextColor
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
     let item: AccountVideoEntry
     let timestampTitle: String
+    var badgeText: String? = nil
+    var formattedTimestampOverride: String? = nil
     var body: some View {
         let urlString = item.pic?.normalizedBiliURL()
         let totalDuration = item.duration ?? item.playbackDuration.map(Int.init)
         let coverDurationText = (totalDuration ?? 0) > 0 ? BiliFormatters.duration(totalDuration) : ""
         let coverSize = videoCoverAspectRatio.libraryRowCoverSize
         let thumbnailHeight = Int(videoCoverAspectRatio.height(forWidth: 288))
+        let displayTimestamp =
+            formattedTimestampOverride ?? "\(timestampTitle) \(LibraryVideoDateFormatter.string(from: item.savedAt))"
+        let displayBadge = badgeText?.trimmedNil
         HStack(spacing: 10) {
             CachedRemoteImage(
                 url: urlString.flatMap { URL(string: $0.biliCoverThumbnailURL(width: 288, height: thumbnailHeight)) },
@@ -301,21 +639,33 @@ struct LibraryVideoRow: View {
             }.videoCoverSurface(cornerRadius: 8, shadowLevel: .subtle)
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title).font(.subheadline.weight(.semibold)).lineLimit(2)
-                if let ownerName = item.owner?.name, !ownerName.isEmpty {
+                if let displayBadge {
+                    HStack(spacing: 6) {
+                        Text(displayBadge)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(softBadgeTextColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(appTintColor.opacity(0.12), in: Capsule())
+                        if let ownerName = item.owner?.name, !ownerName.isEmpty {
+                            Text(ownerName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                } else if let ownerName = item.owner?.name, !ownerName.isEmpty {
                     Text(ownerName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if dynamicTypeSize.isAccessibilitySize {
                     VStack(alignment: .leading, spacing: 2) {
                         Label(BiliFormatters.compactCount(item.stat?.view), systemImage: "play.rectangle")
                             .monospacedDigit()
-                        Text("\(timestampTitle) \(LibraryVideoDateFormatter.string(from: item.savedAt))")
+                        Text(displayTimestamp)
                             .monospacedDigit()
                     }.font(.caption2).foregroundStyle(.secondary)
                 } else {
                     HStack(spacing: 8) {
                         Label(BiliFormatters.compactCount(item.stat?.view), systemImage: "play.rectangle")
                             .monospacedDigit()
-                        Text("\(timestampTitle) \(LibraryVideoDateFormatter.string(from: item.savedAt))")
+                        Text(displayTimestamp)
                             .monospacedDigit()
                     }.font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -653,24 +1003,48 @@ struct AccountLibraryManagedVideoRow: View {
     let timestampTitle: String
     let isEditing, canManage: Bool
     var isWatchLaterList = false
+    var isHistoryList = false
+    var removalActionTitle = "移除"
+    var formattedTimestampOverride: String? = nil
     var onActionFeedback: ((Bool, String) -> Void)? = nil
     let remove: () -> Void
     var body: some View {
-        let shareURL = URL(string: "https://www.bilibili.com/video/\(item.bvid)")
+        let isSyntheticPGCID = item.bvid.hasPrefix("ep") || item.bvid.hasPrefix("ss")
+        let shareURL: URL? = {
+            if let episodeID = item.pgcEpisodeID, episodeID > 0 {
+                return URL(string: "https://www.bilibili.com/bangumi/play/ep\(episodeID)")
+            }
+            if !item.bvid.isEmpty, !isSyntheticPGCID {
+                return URL(string: "https://www.bilibili.com/video/\(item.bvid)")
+            }
+            if let seasonID = item.pgcSeasonID, seasonID > 0 {
+                return URL(string: "https://www.bilibili.com/bangumi/play/ss\(seasonID)")
+            }
+            return nil
+        }()
+        let showsPGCBadge = isHistoryList && item.isPGCHistoryEntry
+        let badgeText = showsPGCBadge ? (item.historyBadge?.trimmedNil ?? "番剧") : nil
         let showsAddWatchLater = AccountLibraryPresentationPolicy.showsAddToWatchLaterContextAction(
             isWatchLaterList: isWatchLaterList, aid: item.aid)
         let ownerRoute = item.owner.flatMap { $0.mid > 0 ? $0 : nil }
         Group {
             if isEditing {
-                LibraryVideoRow(item: item, timestampTitle: timestampTitle)
+                LibraryVideoRow(
+                    item: item, timestampTitle: timestampTitle, badgeText: badgeText,
+                    formattedTimestampOverride: formattedTimestampOverride)
             } else {
-                VideoRouteLink(item.videoItem) { LibraryVideoRow(item: item, timestampTitle: timestampTitle) }
+                VideoRouteLink(item.videoItem) {
+                    LibraryVideoRow(
+                        item: item, timestampTitle: timestampTitle, badgeText: badgeText,
+                        formattedTimestampOverride: formattedTimestampOverride)
+                }
             }
         }.tag(item.id).accessibilityIdentifier("library.video.\(item.id)").swipeActions(
             edge: .trailing, allowsFullSwipe: AccountLibrarySwipeRemovalPolicy.allowsFullSwipe
         ) {
             if canManage {
-                Button("移除", action: remove).tint(.red).accessibilityIdentifier("library.video.swipeRemove.\(item.id)")
+                Button(removalActionTitle, action: remove).tint(.red).accessibilityIdentifier(
+                    "library.video.swipeRemove.\(item.id)")
             }
         }.contextMenu {
             if (ownerRoute != nil && openVideoOwnerRoute != nil) || showsAddWatchLater {
@@ -689,24 +1063,24 @@ struct AccountLibraryManagedVideoRow: View {
             }
             Section {
                 if let shareURL {
-                    Button("复制视频链接", systemImage: "link") {
-                        copyText(shareURL.absoluteString, message: "已复制视频链接")
+                    Button(showsPGCBadge ? "复制链接" : "复制视频链接", systemImage: "link") {
+                        copyText(shareURL.absoluteString, message: showsPGCBadge ? "已复制链接" : "已复制视频链接")
                     }
                 }
-                if !item.bvid.isEmpty {
+                if !item.bvid.isEmpty && !isSyntheticPGCID {
                     Button("复制 BV 号", systemImage: "doc.on.doc") {
                         copyText(item.bvid, message: "已复制 \(item.bvid)")
                     }
                 }
                 if let shareURL {
                     ShareLink(item: shareURL) {
-                        Label("分享视频", systemImage: "square.and.arrow.up")
+                        Label(showsPGCBadge ? "分享" : "分享视频", systemImage: "square.and.arrow.up")
                     }
                 }
             }
             if canManage {
                 Section {
-                    Button("移除", systemImage: "trash", role: .destructive, action: remove)
+                    Button(removalActionTitle, systemImage: "trash", role: .destructive, action: remove)
                 }
             }
         }
@@ -970,22 +1344,27 @@ struct AccountLibraryListPage: View {
     @State private var searchText = ""
     @State private var sortOrder: LibraryVideoOrder = .original
     @State private var viewingFilter: WatchLaterViewingFilter = .all
+    @State private var historyFilter: AccountHistoryFilter = .all
     @State private var rowActionNotice: SearchActionFeedbackNotice?
     var body: some View {
         let supportsNativeSearch = (kind == .history || kind == .watchLater) && sessionStore.isLoggedIn
         List(selection: managementEnabled ? $selectedIDs : nil) {
-            Section {
-                content
-            } header: {
-                if isSearching {
-                    Text("仅搜索已加载的 \(items.count) 个内容").accessibilityIdentifier(
-                        kind == .history ? "library.history.search.scope" : "library.watchLater.search.scope")
-                }
-                if kind == .watchLater, viewingFilter != .all {
-                    Text("\(viewingFilter.title) · 已加载 \(items.count) 项，显示 \(visibleItems.count) 项")
-                        .accessibilityIdentifier("library.watchLater.filter.scope")
-                } else if kind == .watchLater, !isSearching, sortOrder != .original {
-                    Text("仅排序已加载的 \(items.count) 个内容").accessibilityIdentifier("library.watchLater.sort.scope")
+            if kind == .history && sessionStore.isLoggedIn && !items.isEmpty {
+                historySections
+            } else {
+                Section {
+                    content
+                } header: {
+                    if isSearching {
+                        Text("仅搜索已加载的 \(items.count) 个内容").accessibilityIdentifier(
+                            kind == .history ? "library.history.search.scope" : "library.watchLater.search.scope")
+                    }
+                    if kind == .watchLater, viewingFilter != .all {
+                        Text("\(viewingFilter.title) · 已加载 \(items.count) 项，显示 \(visibleItems.count) 项")
+                            .accessibilityIdentifier("library.watchLater.filter.scope")
+                    } else if kind == .watchLater, !isSearching, sortOrder != .original {
+                        Text("仅排序已加载的 \(items.count) 个内容").accessibilityIdentifier("library.watchLater.sort.scope")
+                    }
                 }
             }
         }.modifier(
@@ -1096,18 +1475,169 @@ struct AccountLibraryListPage: View {
                 if !searchText.isEmpty { searchText = "" }
                 if sortOrder != .original { sortOrder = .original }
                 if viewingFilter != .all { viewingFilter = .all }
+                if historyFilter != .all { historyFilter = .all }
                 if kind == .history {
                     viewModel.synchronizeHistoryAccount()
                     guard sessionStore.isLoggedIn else { return }
+                    await viewModel.restoreHistorySnapshotIfAvailable()
                     await viewModel.refreshHistory(silent: !viewModel.accountHistory.isEmpty)
                     return
                 }
                 guard !viewModel.libraryManagement.isBusy else { return }
+                if sessionStore.isLoggedIn && items.isEmpty {
+                    if kind == .watchLater {
+                        await viewModel.restoreWatchLaterSnapshotIfAvailable()
+                    } else {
+                        await viewModel.restoreFavoritesSnapshotIfAvailable()
+                    }
+                }
                 await viewModel.synchronizeManagedLibrary(kind: kind)
-                if state == .idle, sessionStore.isLoggedIn, items.isEmpty, !state.isLoading {
+                if state == .idle, sessionStore.isLoggedIn, items.isEmpty {
                     await reload()
                 }
             }.refreshable { await reload() }
+    }
+    @ViewBuilder private var historySections: some View {
+        let snapshot = viewModel.historySectionSnapshot(
+            filter: historyFilter, query: normalizedSearch, timestampTitle: kind.timestampTitle)
+        let filteredCount = snapshot.visibleCount
+        let isAutoLoadPaused = viewModel.isHistoryAutoLoadPaused(filter: historyFilter, query: normalizedSearch)
+        Section {
+            Picker(
+                "记录分类",
+                selection: Binding(
+                    get: { historyFilter },
+                    set: { next in
+                        Haptics.light()
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
+                            historyFilter = next
+                        }
+                    })
+            ) {
+                ForEach(AccountHistoryFilter.allCases) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("library.history.filter")
+            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+        } footer: {
+            if isSearching {
+                Text("仅搜索已加载的 \(items.count) 个内容 · 显示 \(filteredCount) 项")
+                    .accessibilityIdentifier("library.history.search.scope")
+            } else if historyFilter != .all {
+                Text("\(historyFilter.title) · 已加载 \(items.count) 项，显示 \(filteredCount) 项")
+                    .accessibilityIdentifier("library.history.filter.scope")
+            }
+        }
+        if snapshot.sections.isEmpty {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    LibraryEmptyRow(
+                        title: isSearching ? "已加载的观看记录中没有匹配结果" : historyFilter.emptyTitle,
+                        systemImage: "magnifyingglass")
+                    HStack(spacing: 10) {
+                        Button(isSearching ? "清除搜索" : "显示全部") {
+                            Haptics.light()
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
+                                if isSearching { searchText = "" }
+                                historyFilter = .all
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .tint(.primary)
+                        if !isSearching && viewModel.historyHasMore && !loadMoreState.isLoading {
+                            Button("加载更早记录") {
+                                Haptics.light()
+                                viewModel.requestHistoryLoadMore(
+                                    filter: historyFilter, query: normalizedSearch, manual: true)
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                            .tint(.primary)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        } else {
+            ForEach(snapshot.sections) { section in
+                Section(section.bucket.title) {
+                    ForEach(section.rows) { row in
+                        historyRow(row)
+                    }
+                }
+            }
+        }
+        let refreshErrorMessage: String? = {
+            if case .failed(let message) = state { return message }
+            return nil
+        }()
+        let hasLoadMoreFailure: Bool = {
+            if case .failed = loadMoreState { return true }
+            return false
+        }()
+        if loadMoreState.isLoading || refreshErrorMessage != nil || hasLoadMoreFailure
+            || (filteredCount > 0 && viewModel.historyHasMore)
+        {
+            Section {
+                HistoryLoadMoreFooterRow(
+                    loadMoreState: loadMoreState,
+                    refreshErrorMessage: refreshErrorMessage,
+                    hasMore: viewModel.historyHasMore,
+                    isAutoLoadPausedForFilter: isAutoLoadPaused,
+                    isFilteringOrSearching: snapshot.isFilteringOrSearching,
+                    loadMoreTitle: kind.loadMoreTitle,
+                    loadMoreErrorTitle: kind.loadMoreErrorTitle,
+                    refreshErrorTitle: kind.errorTitle,
+                    onRetryRefresh: { Task { await reload() } },
+                    onTriggerLoadMore: { manual in
+                        viewModel.requestHistoryLoadMore(
+                            filter: historyFilter, query: normalizedSearch, manual: manual)
+                    })
+            }
+        }
+    }
+    private func historyRow(_ row: AccountHistoryPreparedRow) -> some View {
+        let item = row.entry
+        let canDelete =
+            sessionStore.isLoggedIn && row.canDeleteBase && !viewModel.deletingHistoryIDs.contains(item.id)
+        return AccountLibraryManagedVideoRow(
+            item: item, timestampTitle: kind.timestampTitle, isEditing: false,
+            canManage: canDelete,
+            isHistoryList: true,
+            removalActionTitle: "删除",
+            formattedTimestampOverride: row.formattedTimestamp,
+            onActionFeedback: { isSuccess, message in
+                withAnimation(reduceMotion ? nil : .spring(duration: 0.24)) {
+                    rowActionNotice = SearchActionFeedbackNotice(isSuccess: isSuccess, message: message)
+                }
+            }
+        ) {
+            Task {
+                let result = await viewModel.deleteHistoryEntry(item)
+                switch result {
+                case .success:
+                    Haptics.success()
+                    AccessibilityNotification.Announcement("已从观看记录删除").post()
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.24)) {
+                        rowActionNotice = SearchActionFeedbackNotice(isSuccess: true, message: "已从观看记录删除")
+                    }
+                case .failure(let error):
+                    Haptics.warning()
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.24)) {
+                        rowActionNotice = SearchActionFeedbackNotice(isSuccess: false, message: error.localizedDescription)
+                    }
+                }
+            }
+        }.onAppear {
+            viewModel.requestHistoryPrefetchIfNeeded(
+                currentID: item.id, filter: historyFilter, query: normalizedSearch,
+                timestampTitle: kind.timestampTitle)
+        }
     }
     @ViewBuilder private var content: some View {
         if !sessionStore.isLoggedIn {
@@ -1146,9 +1676,15 @@ struct AccountLibraryListPage: View {
                         await viewModel.libraryManagement.perform(entries: [item], source: nil, action: .remove)
                         await reload()
                     }
-                }.task { if kind == .history { await viewModel.loadMoreHistoryIfNeeded(current: item) } }
+                }.onAppear {
+                    if kind == .history {
+                        viewModel.requestHistoryPrefetchIfNeeded(
+                            currentID: item.id, filter: historyFilter, query: normalizedSearch,
+                            timestampTitle: kind.timestampTitle)
+                    }
+                }
             }
-            if state.isLoading {
+            if items.isEmpty && state.isLoading {
                 LibraryLoadingRow(title: kind.loadingTitle)
             } else if loadMoreState.isLoading {
                 LibraryLoadingRow(title: kind.loadMoreTitle)
@@ -1184,7 +1720,8 @@ struct AccountLibraryListPage: View {
         switch kind {
         case .watchLater: sortOrder.arrange(items.filter { viewingFilter.includes($0) }, query: normalizedSearch)
         case .history:
-            normalizedSearch.isEmpty ? items : LibraryVideoOrder.original.arrange(items, query: normalizedSearch)
+            AccountHistoryPresentationPolicy.filterAndSearch(
+                entries: items, filter: historyFilter, query: normalizedSearch)
         case .favorites: items
         }
     }
@@ -1206,6 +1743,90 @@ struct AccountLibraryListPage: View {
     }
 }
 
+nonisolated enum FavoriteFolderPaginationPolicy {
+    static let prefetchThreshold = 6
+
+    static func prefetchTriggerIDs(
+        for visibleIDs: [String],
+        threshold: Int = prefetchThreshold
+    ) -> Set<String> {
+        AccountHistoryPaginationPolicy.prefetchTriggerIDs(for: visibleIDs, threshold: threshold)
+    }
+
+    static func shouldTriggerPrefetch(
+        currentID: String,
+        prefetchTriggerIDs: Set<String>,
+        usesLocalArrangement: Bool,
+        hasMore: Bool,
+        isLoading: Bool
+    ) -> Bool {
+        guard !usesLocalArrangement, hasMore, !isLoading else { return false }
+        return prefetchTriggerIDs.contains(currentID)
+    }
+}
+
+nonisolated struct FavoriteFolderContentSnapshot: Equatable {
+    let entries: [AccountVideoEntry]
+    let prefetchTriggerIDs: Set<String>
+    let usesLocalArrangement: Bool
+
+    static let empty = FavoriteFolderContentSnapshot(
+        entries: [], prefetchTriggerIDs: [], usesLocalArrangement: false)
+}
+
+private struct FavoriteFolderLoadMoreFooterRow: View {
+    let loadMoreState: LoadingState
+    let refreshErrorMessage: String?
+    let hasMore: Bool
+    let usesLocalArrangement: Bool
+    let isSearching: Bool
+    let onRetryRefresh: () -> Void
+    let onLoadMore: () -> Void
+
+    var body: some View {
+        Group {
+            if loadMoreState.isLoading {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("正在加载更多收藏").font(.subheadline).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: AccountLibraryPresentationPolicy.minimumControlSide)
+            } else if let refreshErrorMessage {
+                LibraryErrorRow(title: "收藏夹同步失败", message: refreshErrorMessage, retry: onRetryRefresh)
+            } else if case .failed(let message) = loadMoreState {
+                LibraryErrorRow(title: "更多收藏加载失败", message: message, retry: onLoadMore)
+            } else if hasMore {
+                if usesLocalArrangement {
+                    Button {
+                        Haptics.light()
+                        onLoadMore()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.down.circle")
+                            Text(isSearching ? "加载更多收藏后继续搜索" : "加载更多收藏后继续排序")
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, minHeight: AccountLibraryPresentationPolicy.minimumControlSide)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier(
+                        isSearching ? "library.favorite.search.loadMore" : "library.favorite.sort.loadMore")
+                } else {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("正在加载更多收藏").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: AccountLibraryPresentationPolicy.minimumControlSide)
+                    .onAppear(perform: onLoadMore)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: AccountLibraryPresentationPolicy.minimumControlSide)
+    }
+}
+
 struct FavoriteFolderContentPage: View {
     let folder: FavoriteFolder
     @ObservedObject var viewModel: MineViewModel
@@ -1218,10 +1839,12 @@ struct FavoriteFolderContentPage: View {
     @State private var sortOrder: LibraryVideoOrder = .original
     @State private var rowActionNotice: SearchActionFeedbackNotice?
     var body: some View {
-        let arrangedItems = visibleItems
+        let snapshot = viewModel.favoriteFolderSnapshot(
+            folderID: folder.id, sortOrder: sortOrder, query: normalizedSearch)
+        let arrangedItems = snapshot.entries
         List(selection: managementEnabled ? $selectedIDs : nil) {
             Section {
-                content(arrangedItems)
+                content(arrangedItems, snapshot: snapshot)
             } header: {
                 if isSearching {
                     Text("仅搜索已加载的 \(items.count) 个内容").accessibilityIdentifier("library.favorite.search.scope")
@@ -1283,11 +1906,16 @@ struct FavoriteFolderContentPage: View {
                 if !searchText.isEmpty { searchText = "" }
                 if sortOrder != .original { sortOrder = .original }
                 guard !viewModel.libraryManagement.isBusy else { return }
+                if sessionStore.isLoggedIn && items.isEmpty {
+                    await viewModel.restoreFavoriteFolderSnapshotIfAvailable(folder)
+                }
                 await viewModel.synchronizeManagedLibrary(kind: .favorites, folder: folder)
                 if state == .idle, sessionStore.isLoggedIn, items.isEmpty, !state.isLoading { await reload() }
             }.refreshable { await reload() }
     }
-    @ViewBuilder private func content(_ arrangedItems: [AccountVideoEntry]) -> some View {
+    @ViewBuilder private func content(
+        _ arrangedItems: [AccountVideoEntry], snapshot: FavoriteFolderContentSnapshot
+    ) -> some View {
         if !sessionStore.isLoggedIn {
             LibraryEmptyRow(title: "登录后同步账号收藏", systemImage: "star")
         } else if items.isEmpty && state.isLoading {
@@ -1318,32 +1946,33 @@ struct FavoriteFolderContentPage: View {
                         await viewModel.libraryManagement.perform(entries: [item], source: folder, action: .remove)
                         await reload()
                     }
-                }.task {
-                    if !usesLocalArrangement { await viewModel.loadMoreFavoriteFolderIfNeeded(folder, current: item) }
+                }.onAppear {
+                    if !snapshot.usesLocalArrangement {
+                        viewModel.requestFavoriteFolderPrefetchIfNeeded(
+                            folder: folder, currentID: item.id, sortOrder: sortOrder, query: normalizedSearch)
+                    }
                 }
             }
             let loadMoreState = viewModel.favoriteFolderLoadMoreStates[folder.id] ?? .idle
-            if state.isLoading {
-                LibraryLoadingRow(title: "正在同步收藏夹")
-            } else if loadMoreState.isLoading {
-                LibraryLoadingRow(title: "正在加载更多收藏")
-            } else if case .failed(let message) = state {
-                LibraryErrorRow(title: "收藏夹同步失败", message: message) { Task { await reload() } }
-            } else if case .failed(let message) = loadMoreState {
-                LibraryErrorRow(title: "更多收藏加载失败", message: message) {
-                    Task { await viewModel.loadMoreFavoriteFolder(folder) }
-                }
-            } else if viewModel.favoriteFolderHasMore[folder.id] == true {
-                if usesLocalArrangement {
-                    Button(isSearching ? "加载更多收藏后继续搜索" : "加载更多收藏后继续排序") {
-                        Task { await viewModel.loadMoreFavoriteFolder(folder) }
-                    }.accessibilityIdentifier(
-                        isSearching ? "library.favorite.search.loadMore" : "library.favorite.sort.loadMore")
-                } else {
-                    LibraryLoadMoreTriggerRow(title: "正在加载更多收藏") {
-                        Task { await viewModel.loadMoreFavoriteFolder(folder) }
-                    }
-                }
+            let refreshErrorMessage: String? = {
+                if case .failed(let message) = state { return message }
+                return nil
+            }()
+            let hasLoadMoreFailure: Bool = {
+                if case .failed = loadMoreState { return true }
+                return false
+            }()
+            if loadMoreState.isLoading || refreshErrorMessage != nil || hasLoadMoreFailure
+                || viewModel.favoriteFolderHasMore[folder.id] == true
+            {
+                FavoriteFolderLoadMoreFooterRow(
+                    loadMoreState: loadMoreState,
+                    refreshErrorMessage: refreshErrorMessage,
+                    hasMore: viewModel.favoriteFolderHasMore[folder.id] == true,
+                    usesLocalArrangement: snapshot.usesLocalArrangement,
+                    isSearching: isSearching,
+                    onRetryRefresh: { Task { await reload() } },
+                    onLoadMore: { viewModel.requestFavoriteFolderLoadMore(folder) })
             }
         }
     }

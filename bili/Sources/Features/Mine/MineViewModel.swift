@@ -20,6 +20,7 @@ import Foundation
         didSet { favoriteFolderRevision &+= 1 }
     }
     @Published private(set) var favoriteFolderHasMore: [Int: Bool] = [:] { didSet { favoriteFolderRevision &+= 1 } }
+    @Published private(set) var deletingHistoryIDs = Set<String>()
     @Published private(set) var accountLibraryRevision = 0
     @Published private(set) var favoriteFolderRevision = 0
     let libraryManagement: AccountLibraryManagementController
@@ -27,13 +28,49 @@ import Foundation
     private let sessionStore: SessionStore
     private var qrLoginTask: Task<Void, Never>?
     private let accountLibraryPageSize = 20
+    private let historyPageSize = AccountHistoryPaginationPolicy.pageSize
     private var historyIdentity: BiliAPIClient.RequestSnapshot?
-    private var historyGeneration = 0
     private var historyRefresh: Task<AccountVideoEntryPage, Error>?
     private var historyCursor: AccountHistoryCursor?
+    private var historyLoadAdmission = FeedLoadAdmission()
+    private var historyLoadMoreTask: Task<Void, Never>?
+    private var historyLoadMoreTaskToken: UUID?
+    private var historyCoverPrefetchTask: Task<Void, Never>?
+    private var historyPlaybackPreloadTask: Task<Void, Never>?
+    private var historyDataRevision = 0
+    private var historyDayAnchor: AccountHistoryDayAnchor?
+    private var historyPreparedRowsByID: [String: AccountHistoryPreparedRow] = [:]
+    private var cachedHistorySnapshot: (key: HistorySnapshotCacheKey, snapshot: AccountHistorySectionSnapshot)?
+    private var pausedHistoryFilterKeys = Set<String>()
     private var favoriteFolderPages: [Int: Int] = [:]
+    private var favoriteFolderLoadAdmissions: [Int: FeedLoadAdmission] = [:]
+    private var favoriteFolderLoadMoreTasks: [Int: Task<Void, Never>] = [:]
+    private var favoriteFolderLoadMoreTaskTokens: [Int: UUID] = [:]
+    private var favoriteFolderCoverPrefetchTasks: [Int: Task<Void, Never>] = [:]
+    private var favoriteFolderDataRevisions: [Int: Int] = [:]
+    private var cachedFavoriteFolderSnapshots: [Int: (key: FavoriteFolderSnapshotCacheKey, snapshot: FavoriteFolderContentSnapshot)] = [:]
     private var managedLibraryIdentity: [BiliAccountPurpose: String] = [:]
     private var managedLibraryRevision: [String: Int] = [:]
+    private struct HistorySnapshotCacheKey: Equatable {
+        let revision: Int
+        let filter: AccountHistoryFilter
+        let query: String
+        let timestampTitle: String
+        let dayStart: Date
+    }
+    private struct FavoriteFolderSnapshotCacheKey: Equatable {
+        let revision: Int
+        let sortOrder: LibraryVideoOrder
+        let query: String
+    }
+    deinit {
+        historyRefresh?.cancel()
+        historyLoadMoreTask?.cancel()
+        historyCoverPrefetchTask?.cancel()
+        historyPlaybackPreloadTask?.cancel()
+        favoriteFolderLoadMoreTasks.values.forEach { $0.cancel() }
+        favoriteFolderCoverPrefetchTasks.values.forEach { $0.cancel() }
+    }
     init(api: BiliAPIClient, sessionStore: SessionStore) {
         self.libraryManagement = AccountLibraryManagementController(api: api)
         self.api = api
@@ -65,43 +102,86 @@ import Foundation
         }
         historyIdentity = current
     }
-    private func historyRequestIsCurrent(_ generation: Int) -> Bool {
-        synchronizeHistoryAccount()
-        return generation == historyGeneration && historyIdentity != nil
-    }
     func refreshHistory(silent: Bool = false) async {
         synchronizeHistoryAccount()
-        guard !Task.isCancelled, historyIdentity != nil else { return }
+        guard !Task.isCancelled, let identity = historyIdentity else { return }
         if let historyRefresh, !historyRefresh.isCancelled { return }
-        historyGeneration &+= 1
-        let generation = historyGeneration
+        historyLoadMoreTask?.cancel()
+        historyLoadMoreTask = nil
+        historyLoadMoreTaskToken = nil
+        let token = historyLoadAdmission.supersedeAndAdmit(.refresh)
         let keepsList = silent && !accountHistory.isEmpty
-        historyState = keepsList ? .loaded : .loading
-        if historyLoadMoreState.isLoading { historyLoadMoreState = .idle }
-        let request = Task { [api, accountLibraryPageSize] in
-            try await api.fetchAccountHistoryPage(pageSize: accountLibraryPageSize)
+        let nextState: LoadingState = keepsList ? .loaded : .loading
+        if historyState != nextState { historyState = nextState }
+        if historyLoadMoreState.isLoading { setHistoryLoadMoreStateIfChanged(.idle) }
+        let request = Task { [api, historyPageSize] in
+            try await api.fetchAccountHistoryPage(pageSize: historyPageSize)
         }
         historyRefresh = request
-        let result = await withTaskCancellationHandler {
-            await request.result
-        } onCancel: {
-            request.cancel()
+        defer {
+            if historyLoadAdmission.isCurrent(token) { historyRefresh = nil }
         }
-        guard historyRequestIsCurrent(generation) else { return }
-        historyRefresh = nil
-        guard !Task.isCancelled, !request.isCancelled else {
-            historyState = accountHistory.isEmpty ? .idle : .loaded
-            return
-        }
-        switch result {
-        case .success(let page):
+        do {
+            let page = try await withTaskCancellationHandler {
+                try await request.value
+            } onCancel: {
+                request.cancel()
+            }
+            try Task.checkCancellation()
+            synchronizeHistoryAccount()
+            guard historyLoadAdmission.isCurrent(token), historyRequestIdentityMatches(identity) else { return }
+            historyLoadAdmission.finish(token, succeeded: true)
+            libraryManagement.setDisplayedContext(identity, purpose: .historyRead)
+            let uniqueEntries = Self.uniqued(page.entries)
+            pausedHistoryFilterKeys.removeAll()
+            resetHistoryPreparedCache(for: uniqueEntries)
+            accountHistory = uniqueEntries
             historyCursor = page.nextHistoryCursor
-            historyHasMore = page.hasMore
-            historyLoadMoreState = .idle
-            accountHistory = Self.uniqued(page.entries)
+            setHistoryHasMoreIfChanged(page.hasMore)
+            setHistoryLoadMoreStateIfChanged(.idle)
             historyState = .loaded
-        case .failure(let error):
-            if !keepsList { historyState = .failed(error.localizedDescription) }
+            scheduleHistoryCoverPrefetch(for: uniqueEntries)
+            scheduleTopHistoryPlaybackPreload(for: uniqueEntries)
+            persistHistorySnapshot(entries: uniqueEntries, cursor: page.nextHistoryCursor, hasMore: page.hasMore, userMID: identity.currentUserMID)
+        } catch {
+            synchronizeHistoryAccount()
+            guard historyLoadAdmission.isCurrent(token), historyRequestIdentityMatches(identity) else { return }
+            historyLoadAdmission.finish(token, succeeded: false)
+            if error is CancellationError || Task.isCancelled {
+                historyState = accountHistory.isEmpty ? .idle : .loaded
+            } else if !keepsList {
+                historyState = .failed(error.localizedDescription)
+            }
+        }
+    }
+    func deleteHistoryEntry(_ entry: AccountVideoEntry) async -> Result<Void, Error> {
+        guard sessionStore.isLoggedIn else { return .failure(BiliAPIError.missingSESSDATA) }
+        guard let kid = entry.historyDeleteKID else { return .failure(BiliAPIError.missingPayload) }
+        guard !deletingHistoryIDs.contains(entry.id) else { return .success(()) }
+        deletingHistoryIDs.insert(entry.id)
+        defer { deletingHistoryIDs.remove(entry.id) }
+        do {
+            let context: LibraryManagementContext
+            if let displayed = libraryManagement.displayedContexts[.historyRead],
+                await api.isCurrentLibraryContext(displayed),
+                displayed.snapshot.csrfToken?.isEmpty == false
+            {
+                context = displayed
+            } else {
+                context = try await api.libraryManagementContext(purpose: .historyRead)
+            }
+            try await api.deleteHistoryItem(kid: kid, context: context)
+            guard await api.isCurrentLibraryContext(context) else { return .failure(CancellationError()) }
+            historyPreparedRowsByID.removeValue(forKey: entry.id)
+            historyDataRevision &+= 1
+            cachedHistorySnapshot = nil
+            accountHistory.removeAll { $0.id == entry.id }
+            persistHistorySnapshot(
+                entries: accountHistory, cursor: historyCursor, hasMore: historyHasMore,
+                userMID: context.snapshot.currentUserMID)
+            return .success(())
+        } catch {
+            return .failure(error)
         }
     }
     func refreshFavorites() async {
@@ -122,6 +202,7 @@ import Foundation
             favoriteFolders = folders
             accountFavorites = favorites
             favoriteState = .loaded
+            persistFavoritesSnapshot(folders: folders, entries: favorites, userMID: identity.currentUserMID)
         } catch {
             if await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) {
                 favoriteState = .failed(error.localizedDescription)
@@ -139,8 +220,10 @@ import Foundation
                 return
             }
             libraryManagement.setDisplayedContext(identity, purpose: .historyRead)
-            accountWatchLater = Self.uniqued(entries)
+            let uniqueWatchLater = Self.uniqued(entries)
+            accountWatchLater = uniqueWatchLater
             watchLaterState = .loaded
+            persistWatchLaterSnapshot(entries: uniqueWatchLater, userMID: identity.currentUserMID)
         } catch {
             if await libraryReadMayApply(identity: identity, revision: revision, purpose: .historyRead) {
                 watchLaterState = .failed(error.localizedDescription)
@@ -151,11 +234,15 @@ import Foundation
         let revision = api.libraryStore.accountFavoriteChangeRevision
         let identity = api.requestSnapshot(purpose: .interaction)
         guard sessionStore.isLoggedIn else { return }
-        favoriteFolderEntryStates[folder.id] = .loading
-        favoriteFolderLoadMoreStates[folder.id] = .idle
+        favoriteFolderLoadMoreTasks.removeValue(forKey: folder.id)?.cancel()
+        favoriteFolderLoadMoreTaskTokens.removeValue(forKey: folder.id)
+        var admission = favoriteFolderLoadAdmissions[folder.id] ?? FeedLoadAdmission()
+        let token = admission.supersedeAndAdmit(.refresh)
+        favoriteFolderLoadAdmissions[folder.id] = admission
+        if favoriteFolderEntryStates[folder.id] != .loading {
+            favoriteFolderEntryStates[folder.id] = .loading
+        }
         let loadedPages = max(favoriteFolderPages[folder.id] ?? 1, 1)
-        favoriteFolderPages[folder.id] = 1
-        favoriteFolderHasMore[folder.id] = false
         do {
             var entries: [AccountVideoEntry] = []
             var more = false
@@ -163,64 +250,285 @@ import Foundation
             for number in 1...loadedPages {
                 let page = try await api.fetchFavoriteFolderVideoPage(
                     folderID: folder.id, page: number, pageSize: accountLibraryPageSize)
-                guard await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) else {
-                    return
-                }
+                guard favoriteFolderLoadAdmissions[folder.id]?.isCurrent(token) == true,
+                    await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction)
+                else { return }
                 entries = Self.appendingUnique(page.entries, to: entries)
                 more = page.hasMore
                 finalPage = number
                 if !more { break }
             }
-            guard await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) else {
-                return
-            }
+            guard favoriteFolderLoadAdmissions[folder.id]?.isCurrent(token) == true,
+                await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction)
+            else { return }
             let folders = try await api.fetchFavoriteFolders()
-            guard await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) else {
-                return
-            }
+            guard favoriteFolderLoadAdmissions[folder.id]?.isCurrent(token) == true,
+                await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction)
+            else { return }
+            favoriteFolderLoadAdmissions[folder.id]?.finish(token, succeeded: true)
             favoriteFolders = folders
             libraryManagement.setDisplayedContext(identity, purpose: .interaction)
+            favoriteFolderDataRevisions[folder.id, default: 0] &+= 1
+            cachedFavoriteFolderSnapshots.removeValue(forKey: folder.id)
             favoriteFolderEntries[folder.id] = entries
-            favoriteFolderHasMore[folder.id] = more
+            if favoriteFolderHasMore[folder.id] != more { favoriteFolderHasMore[folder.id] = more }
+            if favoriteFolderLoadMoreStates[folder.id] != .idle { favoriteFolderLoadMoreStates[folder.id] = .idle }
             favoriteFolderPages[folder.id] = finalPage
             favoriteFolderEntryStates[folder.id] = .loaded
+            scheduleFavoriteFolderCoverPrefetch(folderID: folder.id, entries: entries)
+            persistFavoriteFolderSnapshot(folderID: folder.id, entries: entries, hasMore: more, userMID: identity.currentUserMID)
         } catch {
-            if await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) {
-                favoriteFolderEntryStates[folder.id] = .failed(error.localizedDescription)
-            }
+            guard favoriteFolderLoadAdmissions[folder.id]?.isCurrent(token) == true,
+                await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction)
+            else { return }
+            favoriteFolderLoadAdmissions[folder.id]?.finish(token, succeeded: false)
+            if error is CancellationError || Task.isCancelled { return }
+            favoriteFolderEntryStates[folder.id] = .failed(error.localizedDescription)
         }
     }
-    func loadMoreHistoryIfNeeded(current item: AccountVideoEntry?) async {
-        guard let item, accountHistory.last?.id == item.id else { return }
-        await loadMoreHistory()
+    func isHistoryAutoLoadPaused(filter: AccountHistoryFilter, query: String) -> Bool {
+        pausedHistoryFilterKeys.contains(AccountHistoryPaginationPolicy.filterKey(filter: filter, query: query))
     }
-    func loadMoreHistory() async {
-        synchronizeHistoryAccount()
-        guard !Task.isCancelled, historyIdentity != nil, historyRefresh == nil, historyHasMore,
-            !historyState.isLoading, !historyLoadMoreState.isLoading else {
+    func historySectionSnapshot(
+        filter: AccountHistoryFilter,
+        query: String,
+        timestampTitle: String,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> AccountHistorySectionSnapshot {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let anchor = ensureHistoryDayAnchor(now: now, calendar: calendar)
+        let key = HistorySnapshotCacheKey(
+            revision: historyDataRevision,
+            filter: filter,
+            query: trimmed,
+            timestampTitle: timestampTitle,
+            dayStart: anchor.startOfToday)
+        if let cached = cachedHistorySnapshot, cached.key == key {
+            return cached.snapshot
+        }
+        if let previous = cachedHistorySnapshot,
+            previous.key.timestampTitle != timestampTitle || previous.key.dayStart != anchor.startOfToday
+        {
+            historyPreparedRowsByID.removeAll(keepingCapacity: true)
+        }
+        var preparedRows: [AccountHistoryPreparedRow] = []
+        preparedRows.reserveCapacity(accountHistory.count)
+        for entry in accountHistory {
+            if let existing = historyPreparedRowsByID[entry.id], existing.entry == entry {
+                preparedRows.append(existing)
+            } else {
+                let prepared = AccountHistoryPresentationPolicy.makePreparedRow(
+                    for: entry,
+                    anchor: anchor,
+                    timestampTitle: timestampTitle,
+                    timeString: LibraryVideoDateFormatter.timeString(from:),
+                    fullDateTimeString: LibraryVideoDateFormatter.string(from:))
+                historyPreparedRowsByID[entry.id] = prepared
+                preparedRows.append(prepared)
+            }
+        }
+        let snapshot = AccountHistoryPresentationPolicy.makeSnapshot(
+            preparedRows: preparedRows, filter: filter, query: trimmed)
+        cachedHistorySnapshot = (key, snapshot)
+        return snapshot
+    }
+    func requestHistoryPrefetchIfNeeded(
+        currentID: String,
+        filter: AccountHistoryFilter,
+        query: String,
+        timestampTitle: String
+    ) {
+        let snapshot = historySectionSnapshot(filter: filter, query: query, timestampTitle: timestampTitle)
+        guard AccountHistoryPaginationPolicy.shouldTriggerPrefetch(
+            currentID: currentID,
+            prefetchTriggerIDs: snapshot.prefetchTriggerIDs,
+            isFilteringOrSearching: snapshot.isFilteringOrSearching,
+            isAutoLoadPausedForFilter: isHistoryAutoLoadPaused(filter: filter, query: query),
+            hasMore: historyHasMore,
+            isLoading: historyState.isLoading || historyLoadMoreState.isLoading)
+        else { return }
+        requestHistoryLoadMore(filter: filter, query: query, manual: false)
+    }
+    func requestHistoryLoadMore(
+        filter: AccountHistoryFilter = .all,
+        query: String = "",
+        manual: Bool = false
+    ) {
+        let filterKey = AccountHistoryPaginationPolicy.filterKey(filter: filter, query: query)
+        if manual {
+            pausedHistoryFilterKeys.remove(filterKey)
+        } else if pausedHistoryFilterKeys.contains(filterKey) {
             return
         }
-        let generation = historyGeneration
-        historyLoadMoreState = .loading
+        guard historyRefresh == nil, historyLoadMoreTask == nil,
+            sessionStore.isLoggedIn,
+            historyHasMore,
+            !historyState.isLoading,
+            !historyLoadMoreState.isLoading
+        else { return }
+        let token = UUID()
+        historyLoadMoreTaskToken = token
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.historyLoadMoreTaskToken == token {
+                    self.historyLoadMoreTask = nil
+                    self.historyLoadMoreTaskToken = nil
+                }
+            }
+            await self.loadMoreHistory(triggerFilter: filter, triggerQuery: query, manual: manual)
+        }
+        historyLoadMoreTask = task
+    }
+    func loadMoreHistoryIfNeeded(current item: AccountVideoEntry?) async {
+        guard let item else { return }
+        let snapshot = historySectionSnapshot(filter: .all, query: "", timestampTitle: AccountLibraryKind.history.timestampTitle)
+        guard AccountHistoryPaginationPolicy.shouldTriggerPrefetch(
+            currentID: item.id,
+            prefetchTriggerIDs: snapshot.prefetchTriggerIDs,
+            isFilteringOrSearching: false,
+            isAutoLoadPausedForFilter: false,
+            hasMore: historyHasMore,
+            isLoading: historyState.isLoading || historyLoadMoreState.isLoading)
+        else { return }
+        await loadMoreHistory()
+    }
+    func loadMoreHistory(
+        triggerFilter: AccountHistoryFilter = .all,
+        triggerQuery: String = "",
+        manual: Bool = false
+    ) async {
+        synchronizeHistoryAccount()
+        guard !Task.isCancelled, historyRefresh == nil, let identity = historyIdentity,
+            historyHasMore, !historyState.isLoading, !historyLoadMoreState.isLoading
+        else { return }
+        let trimmedQuery = triggerQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filterKey = AccountHistoryPaginationPolicy.filterKey(filter: triggerFilter, query: trimmedQuery)
+        if manual {
+            pausedHistoryFilterKeys.remove(filterKey)
+        } else if pausedHistoryFilterKeys.contains(filterKey) {
+            return
+        }
+        let requestCursor = historyCursor
+        let cursorKey = requestCursor.map { "\($0.max):\($0.viewAt)" } ?? "initial"
+        guard let token = historyLoadAdmission.admit(.loadMore(cursor: cursorKey)) else { return }
+        setHistoryLoadMoreStateIfChanged(.loading)
         do {
-            let page = try await api.fetchAccountHistoryPage(cursor: historyCursor, pageSize: accountLibraryPageSize)
-            guard historyRequestIsCurrent(generation) else { return }
-            guard !Task.isCancelled else {
-                historyLoadMoreState = .idle
+            let page = try await api.fetchAccountHistoryPage(cursor: requestCursor, pageSize: historyPageSize)
+            try Task.checkCancellation()
+            synchronizeHistoryAccount()
+            guard historyLoadAdmission.isCurrent(token), historyRequestIdentityMatches(identity) else { return }
+            historyLoadAdmission.finish(token, succeeded: true)
+            let existingIDs = Set(accountHistory.map(\.id))
+            var newUniqueEntries: [AccountVideoEntry] = []
+            newUniqueEntries.reserveCapacity(page.entries.count)
+            var seen = existingIDs
+            for entry in page.entries where seen.insert(entry.id).inserted {
+                newUniqueEntries.append(entry)
+            }
+            let isFilteringOrSearching = triggerFilter != .all || !trimmedQuery.isEmpty
+            if isFilteringOrSearching {
+                let matchedNewCount = AccountHistoryPresentationPolicy.filterAndSearch(
+                    entries: newUniqueEntries, filter: triggerFilter, query: trimmedQuery
+                ).count
+                if AccountHistoryPaginationPolicy.shouldPauseAutoLoadAfterAppend(
+                    isFilteringOrSearching: true, matchedNewItemCount: matchedNewCount)
+                {
+                    pausedHistoryFilterKeys.insert(filterKey)
+                } else {
+                    pausedHistoryFilterKeys.remove(filterKey)
+                }
+            }
+            if !newUniqueEntries.isEmpty {
+                var merged = accountHistory
+                merged.append(contentsOf: newUniqueEntries)
+                historyDataRevision &+= 1
+                cachedHistorySnapshot = nil
+                accountHistory = merged
+                scheduleHistoryCoverPrefetch(for: newUniqueEntries)
+            }
+            historyCursor = page.nextHistoryCursor
+            setHistoryHasMoreIfChanged(page.hasMore && !newUniqueEntries.isEmpty)
+            setHistoryLoadMoreStateIfChanged(.idle)
+        } catch {
+            synchronizeHistoryAccount()
+            guard historyLoadAdmission.isCurrent(token), historyRequestIdentityMatches(identity) else { return }
+            historyLoadAdmission.finish(token, succeeded: false)
+            if error is CancellationError || Task.isCancelled {
+                setHistoryLoadMoreStateIfChanged(.idle)
                 return
             }
-            let previousCount = accountHistory.count
-            accountHistory = Self.appendingUnique(page.entries, to: accountHistory)
-            historyCursor = page.nextHistoryCursor
-            historyHasMore = page.hasMore && accountHistory.count > previousCount
-            historyLoadMoreState = .idle
-        } catch {
-            guard historyRequestIsCurrent(generation) else { return }
-            historyLoadMoreState = Task.isCancelled ? .idle : .failed(error.localizedDescription)
+            setHistoryLoadMoreStateIfChanged(.failed(error.localizedDescription))
+        }
+    }
+    func favoriteFolderSnapshot(
+        folderID: Int, sortOrder: LibraryVideoOrder, query: String
+    ) -> FavoriteFolderContentSnapshot {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = FavoriteFolderSnapshotCacheKey(
+            revision: favoriteFolderDataRevisions[folderID] ?? 0, sortOrder: sortOrder, query: trimmed)
+        if let cached = cachedFavoriteFolderSnapshots[folderID], cached.key == key {
+            return cached.snapshot
+        }
+        let entries = favoriteFolderEntries[folderID] ?? []
+        let arranged = sortOrder.arrange(entries, query: trimmed)
+        let snapshot = FavoriteFolderContentSnapshot(
+            entries: arranged,
+            prefetchTriggerIDs: FavoriteFolderPaginationPolicy.prefetchTriggerIDs(for: arranged.map(\.id)),
+            usesLocalArrangement: !trimmed.isEmpty || sortOrder != .original)
+        cachedFavoriteFolderSnapshots[folderID] = (key, snapshot)
+        return snapshot
+    }
+    func requestFavoriteFolderPrefetchIfNeeded(
+        folder: FavoriteFolder, currentID: String, sortOrder: LibraryVideoOrder, query: String
+    ) {
+        let snapshot = favoriteFolderSnapshot(folderID: folder.id, sortOrder: sortOrder, query: query)
+        let isLoading =
+            (favoriteFolderEntryStates[folder.id]?.isLoading ?? false)
+            || (favoriteFolderLoadMoreStates[folder.id]?.isLoading ?? false)
+        guard FavoriteFolderPaginationPolicy.shouldTriggerPrefetch(
+            currentID: currentID,
+            prefetchTriggerIDs: snapshot.prefetchTriggerIDs,
+            usesLocalArrangement: snapshot.usesLocalArrangement,
+            hasMore: favoriteFolderHasMore[folder.id] == true,
+            isLoading: isLoading)
+        else { return }
+        requestFavoriteFolderLoadMore(folder)
+    }
+    func requestFavoriteFolderLoadMore(_ folder: FavoriteFolder) {
+        guard favoriteFolderLoadMoreTasks[folder.id] == nil,
+            sessionStore.isLoggedIn,
+            favoriteFolderHasMore[folder.id] == true,
+            !(favoriteFolderEntryStates[folder.id]?.isLoading ?? false),
+            !(favoriteFolderLoadMoreStates[folder.id]?.isLoading ?? false)
+        else { return }
+        let token = UUID()
+        favoriteFolderLoadMoreTaskTokens[folder.id] = token
+        favoriteFolderLoadMoreTasks[folder.id] = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.favoriteFolderLoadMoreTaskTokens[folder.id] == token {
+                    self.favoriteFolderLoadMoreTasks.removeValue(forKey: folder.id)
+                    self.favoriteFolderLoadMoreTaskTokens.removeValue(forKey: folder.id)
+                }
+            }
+            await self.loadMoreFavoriteFolder(folder)
         }
     }
     func loadMoreFavoriteFolderIfNeeded(_ folder: FavoriteFolder, current item: AccountVideoEntry?) async {
-        guard let item, favoriteFolderEntries[folder.id]?.last?.id == item.id else { return }
+        guard let item else { return }
+        let snapshot = favoriteFolderSnapshot(folderID: folder.id, sortOrder: .original, query: "")
+        let isLoading =
+            (favoriteFolderEntryStates[folder.id]?.isLoading ?? false)
+            || (favoriteFolderLoadMoreStates[folder.id]?.isLoading ?? false)
+        guard FavoriteFolderPaginationPolicy.shouldTriggerPrefetch(
+            currentID: item.id,
+            prefetchTriggerIDs: snapshot.prefetchTriggerIDs,
+            usesLocalArrangement: false,
+            hasMore: favoriteFolderHasMore[folder.id] == true,
+            isLoading: isLoading)
+        else { return }
         await loadMoreFavoriteFolder(folder)
     }
     func loadMoreFavoriteFolder(_ folder: FavoriteFolder) async {
@@ -231,24 +539,45 @@ import Foundation
             !(favoriteFolderLoadMoreStates[folder.id]?.isLoading ?? false)
         else { return }
         let nextPage = (favoriteFolderPages[folder.id] ?? 1) + 1
-        favoriteFolderLoadMoreStates[folder.id] = .loading
+        var admission = favoriteFolderLoadAdmissions[folder.id] ?? FeedLoadAdmission()
+        guard let token = admission.admit(.loadMore(cursor: "page:\(nextPage)")) else { return }
+        favoriteFolderLoadAdmissions[folder.id] = admission
+        if favoriteFolderLoadMoreStates[folder.id] != .loading {
+            favoriteFolderLoadMoreStates[folder.id] = .loading
+        }
         do {
             let page = try await api.fetchFavoriteFolderVideoPage(
                 folderID: folder.id, page: nextPage, pageSize: accountLibraryPageSize)
-            guard await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) else {
+            guard favoriteFolderLoadAdmissions[folder.id]?.isCurrent(token) == true,
+                await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction)
+            else { return }
+            favoriteFolderLoadAdmissions[folder.id]?.finish(token, succeeded: true)
+            let existing = favoriteFolderEntries[folder.id] ?? []
+            var seen = Set(existing.map(\.id))
+            var newUnique: [AccountVideoEntry] = []
+            for entry in page.entries where seen.insert(entry.id).inserted { newUnique.append(entry) }
+            if !newUnique.isEmpty {
+                var merged = existing
+                merged.append(contentsOf: newUnique)
+                favoriteFolderDataRevisions[folder.id, default: 0] &+= 1
+                cachedFavoriteFolderSnapshots.removeValue(forKey: folder.id)
+                favoriteFolderEntries[folder.id] = merged
+                scheduleFavoriteFolderCoverPrefetch(folderID: folder.id, entries: newUnique)
+            }
+            favoriteFolderPages[folder.id] = nextPage
+            let hasMore = page.hasMore && !newUnique.isEmpty
+            if favoriteFolderHasMore[folder.id] != hasMore { favoriteFolderHasMore[folder.id] = hasMore }
+            if favoriteFolderLoadMoreStates[folder.id] != .idle { favoriteFolderLoadMoreStates[folder.id] = .idle }
+        } catch {
+            guard favoriteFolderLoadAdmissions[folder.id]?.isCurrent(token) == true,
+                await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction)
+            else { return }
+            favoriteFolderLoadAdmissions[folder.id]?.finish(token, succeeded: false)
+            if error is CancellationError || Task.isCancelled {
+                if favoriteFolderLoadMoreStates[folder.id] != .idle { favoriteFolderLoadMoreStates[folder.id] = .idle }
                 return
             }
-            let previousCount = favoriteFolderEntries[folder.id]?.count ?? 0
-            favoriteFolderEntries[folder.id] = Self.appendingUnique(
-                page.entries, to: favoriteFolderEntries[folder.id] ?? [])
-            favoriteFolderPages[folder.id] = nextPage
-            favoriteFolderHasMore[folder.id] =
-                page.hasMore && (favoriteFolderEntries[folder.id]?.count ?? 0) > previousCount
-            favoriteFolderLoadMoreStates[folder.id] = .idle
-        } catch {
-            if await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) {
-                favoriteFolderLoadMoreStates[folder.id] = .failed(error.localizedDescription)
-            }
+            favoriteFolderLoadMoreStates[folder.id] = .failed(error.localizedDescription)
         }
     }
     func completeWebLogin(with cookies: [HTTPCookie]) async {
@@ -412,6 +741,14 @@ import Foundation
             && current.cookieHeader == identity.cookieHeader
     }
     private func resetFavoriteLibraryState() {
+        favoriteFolderLoadMoreTasks.values.forEach { $0.cancel() }
+        favoriteFolderLoadMoreTasks.removeAll()
+        favoriteFolderLoadMoreTaskTokens.removeAll()
+        favoriteFolderCoverPrefetchTasks.values.forEach { $0.cancel() }
+        favoriteFolderCoverPrefetchTasks.removeAll()
+        favoriteFolderLoadAdmissions.removeAll()
+        favoriteFolderDataRevisions.removeAll()
+        cachedFavoriteFolderSnapshots.removeAll()
         favoriteFolders = []
         accountFavorites = []
         favoriteFolderEntries = [:]
@@ -421,22 +758,238 @@ import Foundation
         favoriteFolderHasMore = [:]
         favoriteState = .idle
     }
+    private func scheduleFavoriteFolderCoverPrefetch(folderID: Int, entries: [AccountVideoEntry]) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        let isConservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
+        let thumbnailHeight = Int(api.libraryStore.videoCoverAspectRatio.height(forWidth: 288))
+        let sources = entries.prefix(isConservative ? 6 : 20).compactMap { entry -> RemoteImageSource? in
+            guard let pic = entry.pic?.normalizedBiliURL(),
+                let url = URL(string: pic.biliCoverThumbnailURL(width: 288, height: thumbnailHeight))
+            else { return nil }
+            return RemoteImageSource(url: url, fallbackURL: URL(string: pic))
+        }
+        guard !sources.isEmpty else { return }
+        favoriteFolderCoverPrefetchTasks.removeValue(forKey: folderID)?.cancel()
+        favoriteFolderCoverPrefetchTasks[folderID] = Task(priority: .utility) {
+            await RemoteImageCache.shared.prefetch(
+                sources, targetPixelSize: 288, maximumConcurrentLoads: isConservative ? 2 : 4)
+        }
+    }
     private func resetHistory() {
-        historyGeneration &+= 1
         historyRefresh?.cancel()
         historyRefresh = nil
         historyIdentity = nil
+        historyLoadMoreTask?.cancel()
+        historyLoadMoreTask = nil
+        historyLoadMoreTaskToken = nil
+        historyCoverPrefetchTask?.cancel()
+        historyCoverPrefetchTask = nil
+        historyPlaybackPreloadTask?.cancel()
+        historyPlaybackPreloadTask = nil
+        historyLoadAdmission.supersede()
+        historyPreparedRowsByID.removeAll()
+        historyDayAnchor = nil
+        cachedHistorySnapshot = nil
+        pausedHistoryFilterKeys.removeAll()
+        historyDataRevision &+= 1
         accountHistory = []
-        historyLoadMoreState = .idle
-        historyHasMore = false
+        setHistoryLoadMoreStateIfChanged(.idle)
+        setHistoryHasMoreIfChanged(false)
         historyCursor = nil
         historyState = .idle
     }
     private func resetAccountLibraryState() {
         resetHistory()
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            Task(priority: .utility) { await AccountLibrarySnapshotStore.shared.clearAll() }
+        }
         accountWatchLater = []
         watchLaterState = .idle
         resetFavoriteLibraryState()
+    }
+    private func historyRequestIdentityMatches(_ identity: BiliAPIClient.RequestSnapshot) -> Bool {
+        let current = api.requestSnapshot(purpose: .historyRead)
+        return current.isLoggedIn
+            && current.currentUserMID == identity.currentUserMID
+            && current.playbackCredentialVersion == identity.playbackCredentialVersion
+            && current.cookieHeader == identity.cookieHeader
+    }
+    private func setHistoryLoadMoreStateIfChanged(_ next: LoadingState) {
+        if historyLoadMoreState != next { historyLoadMoreState = next }
+    }
+    private func setHistoryHasMoreIfChanged(_ next: Bool) {
+        if historyHasMore != next { historyHasMore = next }
+    }
+    @discardableResult
+    private func ensureHistoryDayAnchor(now: Date = Date(), calendar: Calendar = .current) -> AccountHistoryDayAnchor {
+        let startOfToday = calendar.startOfDay(for: now)
+        if let existing = historyDayAnchor, existing.startOfToday == startOfToday {
+            return existing
+        }
+        let anchor = AccountHistoryDayAnchor.make(now: now, calendar: calendar)
+        historyDayAnchor = anchor
+        historyPreparedRowsByID.removeAll(keepingCapacity: true)
+        cachedHistorySnapshot = nil
+        return anchor
+    }
+    private func resetHistoryPreparedCache(for entries: [AccountVideoEntry]) {
+        historyDayAnchor = AccountHistoryDayAnchor.make()
+        historyPreparedRowsByID.removeAll(keepingCapacity: true)
+        historyPreparedRowsByID.reserveCapacity(entries.count)
+        cachedHistorySnapshot = nil
+        historyDataRevision &+= 1
+    }
+    private func scheduleHistoryCoverPrefetch(for incomingEntries: [AccountVideoEntry]) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        let isConservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
+        let thumbnailHeight = Int(api.libraryStore.videoCoverAspectRatio.height(forWidth: 288))
+        let sources = incomingEntries.prefix(isConservative ? 6 : 20).compactMap { entry -> RemoteImageSource? in
+            guard let pic = entry.pic?.normalizedBiliURL(),
+                let url = URL(string: pic.biliCoverThumbnailURL(width: 288, height: thumbnailHeight))
+            else { return nil }
+            return RemoteImageSource(url: url, fallbackURL: URL(string: pic))
+        }
+        guard !sources.isEmpty else { return }
+        historyCoverPrefetchTask?.cancel()
+        historyCoverPrefetchTask = Task(priority: .utility) {
+            await RemoteImageCache.shared.prefetch(
+                sources, targetPixelSize: 288, maximumConcurrentLoads: isConservative ? 2 : 4)
+        }
+    }
+    func restoreHistorySnapshotIfAvailable() async {
+        synchronizeHistoryAccount()
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+            accountHistory.isEmpty, historyRefresh == nil, let identity = historyIdentity,
+            let userMID = identity.currentUserMID, userMID > 0
+        else { return }
+        let generation = historyLoadAdmission.generation
+        guard let snapshot = await AccountLibrarySnapshotStore.shared.loadHistory(userMID: userMID),
+            !Task.isCancelled, generation == historyLoadAdmission.generation,
+            accountHistory.isEmpty, historyRequestIdentityMatches(identity)
+        else { return }
+        let entries = snapshot.entries.map { $0.toEntry() }
+        resetHistoryPreparedCache(for: entries)
+        accountHistory = entries
+        historyCursor = snapshot.cursor.map { AccountHistoryCursor(max: $0.max, viewAt: $0.viewAt) }
+        setHistoryHasMoreIfChanged(snapshot.hasMore)
+        if historyState == .idle { historyState = .loaded }
+        scheduleHistoryCoverPrefetch(for: entries)
+        scheduleTopHistoryPlaybackPreload(for: entries)
+    }
+    func restoreWatchLaterSnapshotIfAvailable() async {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+            sessionStore.isLoggedIn, accountWatchLater.isEmpty,
+            let userMID = api.requestSnapshot(purpose: .historyRead).currentUserMID, userMID > 0
+        else { return }
+        let identity = api.requestSnapshot(purpose: .historyRead)
+        guard let snapshot = await AccountLibrarySnapshotStore.shared.loadWatchLater(userMID: userMID),
+            accountWatchLater.isEmpty, historyRequestIdentityMatches(identity)
+        else { return }
+        accountWatchLater = snapshot.entries.map { $0.toEntry() }
+        if watchLaterState == .idle { watchLaterState = .loaded }
+    }
+    func restoreFavoritesSnapshotIfAvailable() async {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+            sessionStore.isLoggedIn, favoriteFolders.isEmpty, accountFavorites.isEmpty
+        else { return }
+        let identity = api.requestSnapshot(purpose: .interaction)
+        guard let userMID = identity.currentUserMID, userMID > 0,
+            let snapshot = await AccountLibrarySnapshotStore.shared.loadFavorites(userMID: userMID),
+            favoriteFolders.isEmpty, accountFavorites.isEmpty
+        else { return }
+        let current = api.requestSnapshot(purpose: .interaction)
+        guard current.isLoggedIn, current.currentUserMID == identity.currentUserMID,
+            current.playbackCredentialVersion == identity.playbackCredentialVersion,
+            current.cookieHeader == identity.cookieHeader
+        else { return }
+        favoriteFolders = snapshot.folders.map { $0.toFolder() }
+        accountFavorites = snapshot.entries.map { $0.toEntry() }
+        if favoriteState == .idle { favoriteState = .loaded }
+    }
+    func restoreFavoriteFolderSnapshotIfAvailable(_ folder: FavoriteFolder) async {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+            sessionStore.isLoggedIn, (favoriteFolderEntries[folder.id] ?? []).isEmpty
+        else { return }
+        let identity = api.requestSnapshot(purpose: .interaction)
+        guard let userMID = identity.currentUserMID, userMID > 0,
+            let snapshot = await AccountLibrarySnapshotStore.shared.loadFavoriteFolder(
+                folderID: folder.id, userMID: userMID),
+            (favoriteFolderEntries[folder.id] ?? []).isEmpty
+        else { return }
+        let current = api.requestSnapshot(purpose: .interaction)
+        guard current.isLoggedIn, current.currentUserMID == identity.currentUserMID,
+            current.playbackCredentialVersion == identity.playbackCredentialVersion,
+            current.cookieHeader == identity.cookieHeader
+        else { return }
+        let entries = snapshot.entries.map { $0.toEntry() }
+        favoriteFolderDataRevisions[folder.id, default: 0] &+= 1
+        cachedFavoriteFolderSnapshots.removeValue(forKey: folder.id)
+        favoriteFolderEntries[folder.id] = entries
+        if favoriteFolderHasMore[folder.id] != snapshot.hasMore { favoriteFolderHasMore[folder.id] = snapshot.hasMore }
+        if (favoriteFolderEntryStates[folder.id] ?? .idle) == .idle { favoriteFolderEntryStates[folder.id] = .loaded }
+        scheduleFavoriteFolderCoverPrefetch(folderID: folder.id, entries: entries)
+    }
+    private func persistHistorySnapshot(
+        entries: [AccountVideoEntry], cursor: AccountHistoryCursor?, hasMore: Bool, userMID: Int?
+    ) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, let userMID, userMID > 0 else {
+            return
+        }
+        Task(priority: .utility) {
+            await AccountLibrarySnapshotStore.shared.saveHistory(
+                entries: entries, cursor: cursor, hasMore: hasMore, userMID: userMID)
+        }
+    }
+    private func persistWatchLaterSnapshot(entries: [AccountVideoEntry], userMID: Int?) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, let userMID, userMID > 0 else {
+            return
+        }
+        Task(priority: .utility) {
+            await AccountLibrarySnapshotStore.shared.saveWatchLater(entries: entries, userMID: userMID)
+        }
+    }
+    private func persistFavoritesSnapshot(folders: [FavoriteFolder], entries: [AccountVideoEntry], userMID: Int?) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, let userMID, userMID > 0 else {
+            return
+        }
+        Task(priority: .utility) {
+            await AccountLibrarySnapshotStore.shared.saveFavorites(folders: folders, entries: entries, userMID: userMID)
+        }
+    }
+    private func persistFavoriteFolderSnapshot(
+        folderID: Int, entries: [AccountVideoEntry], hasMore: Bool, userMID: Int?
+    ) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, let userMID, userMID > 0 else {
+            return
+        }
+        Task(priority: .utility) {
+            await AccountLibrarySnapshotStore.shared.saveFavoriteFolder(
+                folderID: folderID, entries: entries, hasMore: hasMore, userMID: userMID)
+        }
+    }
+    private func scheduleTopHistoryPlaybackPreload(for entries: [AccountVideoEntry]) {
+        historyPlaybackPreloadTask?.cancel()
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+            !PlaybackEnvironment.current.shouldPreferConservativePlayback,
+            let first = entries.first(where: { !$0.bvid.isEmpty && !$0.bvid.hasPrefix("av") && !$0.isPGCHistoryEntry && $0.cid != nil })
+        else {
+            historyPlaybackPreloadTask = nil
+            return
+        }
+        let video = first.videoItem
+        let api = self.api
+        let preferredQuality = api.libraryStore.effectivePreferredVideoQuality
+        let cdnPreference = api.libraryStore.effectivePlaybackCDNPreference
+        historyPlaybackPreloadTask = Task(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, !PlaybackEnvironment.current.shouldPreferConservativePlayback else { return }
+            await VideoPreloadCenter.shared.updatePlaybackPreferences(
+                preferredQuality: preferredQuality, cdnPreference: cdnPreference)
+            await VideoPreloadCenter.shared.preloadPlayInfo(
+                video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                priority: .utility, warmsMedia: true, mediaWarmupMode: .routePlanOnly, mediaWarmupDelay: 0.1,
+                preloadSource: "history")
+        }
     }
     private nonisolated static func uniqued(_ entries: [AccountVideoEntry]) -> [AccountVideoEntry] {
         appendingUnique(entries, to: [])

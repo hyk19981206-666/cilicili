@@ -1,6 +1,58 @@
 import SwiftUI
 import UIKit
 
+enum RootTabBarPlacementPolicy {
+    static func usesCompactBottomTabBar(userInterfaceIdiom: UIUserInterfaceIdiom) -> Bool {
+        userInterfaceIdiom == .pad
+    }
+
+    /// Forces SwiftUI to rebuild `UITabBarController` when `Tab(role: .search)` is added or removed,
+    /// preventing UIKit's floating tab bar from keeping a stale trailing detached-capsule slot and
+    /// splitting the new last plain tab (e.g. `历史`) on scroll-down minimization.
+    static func usesSearchTabRole(in displayedTabs: [AppTab]) -> Bool {
+        displayedTabs.contains(.search)
+    }
+
+    static func syncPadBottomTabBarPlacement(
+        on tabBarController: UITabBarController, window: UIWindow?
+    ) {
+        guard let window,
+            usesCompactBottomTabBar(userInterfaceIdiom: window.traitCollection.userInterfaceIdiom)
+        else { return }
+        let hasCompactOverride =
+            tabBarController.traitOverrides.contains(UITraitHorizontalSizeClass.self)
+            && tabBarController.traitOverrides.horizontalSizeClass == .compact
+        if !hasCompactOverride {
+            UIView.performWithoutAnimation {
+                tabBarController.traitOverrides.horizontalSizeClass = .compact
+                tabBarController.updateTraitsIfNeeded()
+            }
+        }
+        let windowSizeClass = window.traitCollection.horizontalSizeClass
+        var seen = Set<ObjectIdentifier>()
+        var childControllers: [UIViewController] = []
+        for candidate in (tabBarController.viewControllers ?? [])
+            + tabBarController.tabs.compactMap(\.viewController)
+        {
+            if seen.insert(ObjectIdentifier(candidate)).inserted {
+                childControllers.append(candidate)
+            }
+        }
+        for child in childControllers {
+            if windowSizeClass == .regular {
+                let hasRegularOverride =
+                    child.traitOverrides.contains(UITraitHorizontalSizeClass.self)
+                    && child.traitOverrides.horizontalSizeClass == .regular
+                if !hasRegularOverride {
+                    child.traitOverrides.horizontalSizeClass = .regular
+                }
+            } else if child.traitOverrides.contains(UITraitHorizontalSizeClass.self) {
+                child.traitOverrides.remove(UITraitHorizontalSizeClass.self)
+            }
+        }
+    }
+}
+
 extension View {
     /// Coordinates root `UITabBar` push/pop visibility via `UITabBarController.setTabBarHidden`.
     ///
@@ -133,11 +185,15 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         }
         override func didMove(toParent parent: UIViewController?) {
             super.didMove(toParent: parent)
-            if parent != nil { reconcileAfterEnvironmentTransition() }
+            if parent != nil {
+                syncPadBottomTabBarPlacementIfNeeded()
+                reconcileAfterEnvironmentTransition()
+            }
         }
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
             if let tabBarController = enclosingTabBarController() {
+                syncPadBottomTabBarPlacementIfNeeded(on: tabBarController)
                 syncTabBarInterfaceStyle(on: tabBarController)
             }
             // Reveal the root TabBar inside `transitionCoordinator.animate(alongsideTransition:)`
@@ -168,12 +224,14 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         }
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
+            syncPadBottomTabBarPlacementIfNeeded()
             reconcile(animated: false)
             installRootTabTap()
             syncRootSwipe()
         }
         override func viewDidLayoutSubviews() {
             super.viewDidLayoutSubviews()
+            syncPadBottomTabBarPlacementIfNeeded()
             enforceHiddenTabBarIfNeeded()
             syncRootSwipe()
         }
@@ -185,7 +243,7 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         }
         func installRootTabTap() {
             guard onRootTabTap != nil, let controller = enclosingTabBarController(),
-                traitCollection.horizontalSizeClass != .regular
+                controller.traitCollection.horizontalSizeClass != .regular
             else {
                 removeRootTabTap()
                 return
@@ -197,6 +255,7 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
             let colorSchemeChanged = self.tabBarColorScheme != tabBarColorScheme
             self.tabBarColorScheme = tabBarColorScheme
             if let tabBarController = enclosingTabBarController() {
+                syncPadBottomTabBarPlacementIfNeeded(on: tabBarController)
                 syncTabBarInterfaceStyle(on: tabBarController)
             }
             guard self.isDetailPresented != isDetailPresented || self.hidesRootTabBar != hidesRootTabBar else {
@@ -221,6 +280,19 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
                     self?.reconcile(animated: false)
                     self?.syncRootSwipe()
                 }
+                return
+            }
+            if shouldHide, viewIfLoaded?.window != nil,
+                let tabBarController = enclosingTabBarController(),
+                isInSelectedTab(of: tabBarController),
+                let navigationController = selectedNavigationController(),
+                navigationController.transitionCoordinator == nil,
+                hidesRootTabBar || navigationController.viewControllers.count > 1
+            {
+                reconcileTask?.cancel()
+                settleCheckTask?.cancel()
+                setRootTabBarHidden(true, animated: false)
+                if !hidesRootTabBar { schedulePostPushSettleCheck() }
                 return
             }
             reconcileSoon()
@@ -310,10 +382,17 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
             }
         }
         private func reconcileAfterEnvironmentTransition() {
-            guard viewIfLoaded?.window != nil, let tabBarController = enclosingTabBarController(),
-                isInSelectedTab(of: tabBarController)
+            guard viewIfLoaded?.window != nil, let tabBarController = enclosingTabBarController()
             else { return }
+            syncPadBottomTabBarPlacementIfNeeded(on: tabBarController)
+            guard isInSelectedTab(of: tabBarController) else { return }
             reconcileSettledState()
+        }
+        private func syncPadBottomTabBarPlacementIfNeeded(on tabBarController: UITabBarController? = nil) {
+            guard let resolvedController = tabBarController ?? enclosingTabBarController() else { return }
+            let resolvedWindow = viewIfLoaded?.window ?? resolvedController.viewIfLoaded?.window
+            RootTabBarPlacementPolicy.syncPadBottomTabBarPlacement(
+                on: resolvedController, window: resolvedWindow)
         }
         private func reconcileSettledState() {
             guard !isRevealingForPopTransition, viewIfLoaded?.window != nil,
@@ -384,9 +463,11 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
                     uiTab.image = unselected
                 }
                 #if HAS_IOS27_SDK
-                let selected = appTab.tabBarIconImage(isSelected: true)
-                if uiTab.selectedImage !== selected {
-                    uiTab.selectedImage = selected
+                if #available(iOS 27.0, *) {
+                    let selected = appTab.tabBarIconImage(isSelected: true)
+                    if uiTab.selectedImage !== selected {
+                        uiTab.selectedImage = selected
+                    }
                 }
                 #endif
             }

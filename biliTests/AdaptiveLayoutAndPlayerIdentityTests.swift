@@ -68,9 +68,12 @@ import XCTest
         let ipad11Landscape = HomeFeedLayoutMetrics(
             mode: .doubleColumn, containerWidth: 1194, viewportHeight: 834, horizontalSizeClass: .regular)
         XCTAssertEqual(ipad11Landscape.doubleColumns.count, 4)
+        let ipadPortrait = HomeFeedLayoutMetrics(
+            mode: .doubleColumn, containerWidth: 1024, viewportHeight: 1366, horizontalSizeClass: .regular)
+        XCTAssertEqual(ipadPortrait.doubleColumns.count, 3)
         let ipadLandscape = HomeFeedLayoutMetrics(
             mode: .doubleColumn, containerWidth: 1366, viewportHeight: 1024, horizontalSizeClass: .regular)
-        XCTAssertEqual(ipadLandscape.doubleColumns.count, 5)
+        XCTAssertEqual(ipadLandscape.doubleColumns.count, 4)
         XCTAssertEqual(ipadLandscape.feedHorizontalPadding, 32)
         XCTAssertEqual(ipadLandscape.maxContentWidth, AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
     }
@@ -383,9 +386,16 @@ import XCTest
         XCTAssertEqual(
             AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(
                 containerWidth: 951, containerHeight: 669, horizontalSizeClass: .regular), 4)
+        // iPad full-screen caps grid columns to 3 in portrait and 4 in landscape.
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(
+                containerWidth: 1032, containerHeight: 1376, horizontalSizeClass: .regular), 3)
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(
+                containerWidth: 1376, containerHeight: 1032, horizontalSizeClass: .regular), 4)
         XCTAssertEqual(AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(containerWidth: 1024), 4)
         XCTAssertEqual(AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(containerWidth: 1194), 4)
-        XCTAssertEqual(AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(containerWidth: 1366), 5)
+        XCTAssertEqual(AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(containerWidth: 1366), 4)
     }
     func testDynamicWaterfallLayoutPlannerPreservesColumnAssignmentsAcrossLoadMore() throws {
         func makeItem(id: String, width: Int? = nil, height: Int? = nil, text: String = "测试动态") throws
@@ -1479,20 +1489,54 @@ import XCTest
             DynamicGridCardMetrics.metadataRowHeight(for: .accessibility2),
             DynamicGridCardMetrics.metadataRowHeight(for: .large))
     }
-    func testTopScrollEdgePolicySeparatesSheetSoftBlurFromRootAutomaticChrome() {
+    func testTopScrollEdgePolicyUsesAutomaticOnRootAndSoftOnSheetWhileKeepingRootBarHidden() {
         XCTAssertFalse(
             TopScrollEdgePolicy.usesSoftTopScrollEdge(inSheetContainer: false),
-            "Root and pushed full-screen pages must stay on `.automatic` top scroll edge")
+            "Root and pushed full-screen pages should use `.automatic` top scroll edge")
         XCTAssertTrue(
             TopScrollEdgePolicy.hidesNavigationBarBackground(inSheetContainer: false),
             "Root and pushed full-screen pages must keep `.toolbarBackground(.hidden, for: .navigationBar)`")
         XCTAssertTrue(
             TopScrollEdgePolicy.usesSoftTopScrollEdge(inSheetContainer: true),
-            "Modal sheets and embedded sheet containers must restore system `.soft` top progressive blur")
+            "Modal sheets and embedded sheet containers must keep system `.soft` top progressive blur")
         XCTAssertFalse(
             TopScrollEdgePolicy.hidesNavigationBarBackground(inSheetContainer: true),
-            "Modal sheets use automatic navigation bar background so iOS 26/27 `.soft` top scroll-edge blur renders properly"
+            "Modal sheets keep automatic navigation bar background (Scheme C)"
         )
+    }
+    func testVideoDetailSplitCommentsChromePolicyClearsHomeIndicatorAndCompactsNarrowPlaceholder() {
+        XCTAssertEqual(VideoDetailSplitCommentsChromePolicy.toolbarBottomPadding(bottomSafeArea: 0), 16)
+        XCTAssertEqual(VideoDetailSplitCommentsChromePolicy.toolbarBottomPadding(bottomSafeArea: 20), 20)
+        XCTAssertEqual(VideoDetailSplitCommentsChromePolicy.toolbarBottomPadding(bottomSafeArea: 34), 34)
+        XCTAssertEqual(VideoDetailSplitCommentsChromePolicy.toolbarOccupiedHeight(bottomSafeArea: 20), 72)
+        XCTAssertEqual(VideoDetailSplitCommentsChromePolicy.bottomScrimHeight(bottomSafeArea: 20), 100)
+        XCTAssertEqual(
+            VideoDetailSplitCommentsChromePolicy.commentsBottomInset(bottomSafeArea: 20, usesVerticalRail: false),
+            88)
+        XCTAssertEqual(
+            VideoDetailSplitCommentsChromePolicy.commentsBottomInset(bottomSafeArea: 0, usesVerticalRail: false),
+            84)
+        XCTAssertEqual(
+            VideoDetailSplitCommentsChromePolicy.commentsBottomInset(bottomSafeArea: 20, usesVerticalRail: true),
+            20)
+        XCTAssertEqual(VideoDetailSplitCommentsChromePolicy.resolvedHorizontalPadding(for: 14), 16)
+        XCTAssertEqual(VideoDetailSplitCommentsChromePolicy.resolvedHorizontalPadding(for: 24), 24)
+        XCTAssertEqual(
+            VideoDetailSplitCommentsChromePolicy.composerPlaceholder(
+                replyCountText: "571", columnWidth: 348),
+            "写评论…")
+        XCTAssertEqual(
+            VideoDetailSplitCommentsChromePolicy.composerPlaceholder(
+                replyCountText: "0", columnWidth: 348),
+            "写评论…")
+        XCTAssertEqual(
+            VideoDetailSplitCommentsChromePolicy.composerPlaceholder(
+                replyCountText: "571", columnWidth: 420),
+            "写评论…")
+        XCTAssertEqual(
+            VideoDetailSplitCommentsChromePolicy.composerPlaceholder(
+                replyCountText: "571", isInputDisabled: true, disabledPlaceholder: "已关闭评论", columnWidth: 348),
+            "已关闭评论")
     }
     private func makeLocalTestVideo() async throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(
@@ -1966,5 +2010,144 @@ import XCTest
         try SettingsBackupService.importArchive(archive, into: restoreDefaults)
         let restoredStore = LibraryStore(userDefaults: restoreDefaults)
         XCTAssertFalse(restoredStore.videoDetailPortraitDefaultStandardAspectEnabled)
+    }
+
+    @MainActor func testPadGridColumnDensityAdaptsIPadGridsWithoutAffectingPhoneOrDuo() throws {
+        // Default & normalized fallback
+        XCTAssertEqual(PadGridColumnDensity.defaultValue, .standard)
+        XCTAssertEqual(PadGridColumnDensity.normalized(nil), .standard)
+        XCTAssertEqual(PadGridColumnDensity.normalized("invalid"), .standard)
+        XCTAssertEqual(PadGridColumnDensity.normalized("spacious"), .spacious)
+        XCTAssertEqual(PadGridColumnDensity.normalized("compact"), .compact)
+
+        // Settings picker visibility is strictly iPad-only.
+        XCTAssertTrue(MineSettingsVisibilityPolicy.showsPadGridColumnDensityPicker(isPadIdiom: true))
+        XCTAssertFalse(MineSettingsVisibilityPolicy.showsPadGridColumnDensityPicker(isPadIdiom: false))
+
+        // iPad Pro 13" portrait (1032x1376) & landscape (1376x1032) across Home / Dynamic / Search Discovery.
+        for (density, expectedPortrait, expectedLandscape) in [
+            (PadGridColumnDensity.spacious, 2, 3),
+            (PadGridColumnDensity.standard, 3, 4),
+            (PadGridColumnDensity.compact, 4, 5),
+        ] {
+            let portraitHome = HomeFeedLayoutMetrics(
+                mode: .doubleColumn, containerWidth: 1032, viewportHeight: 1376,
+                horizontalSizeClass: .regular, padGridColumnDensity: density)
+            let landscapeHome = HomeFeedLayoutMetrics(
+                mode: .doubleColumn, containerWidth: 1376, viewportHeight: 1032,
+                horizontalSizeClass: .regular, padGridColumnDensity: density)
+            XCTAssertEqual(portraitHome.doubleColumns.count, expectedPortrait, "13\" portrait home for \(density)")
+            XCTAssertEqual(landscapeHome.doubleColumns.count, expectedLandscape, "13\" landscape home for \(density)")
+
+            let portraitDynamic = DynamicFeedLayoutGeometry.resolve(
+                containerSize: CGSize(width: 1032, height: 1376), horizontalSizeClass: .regular,
+                layoutMode: .waterfall, padGridColumnDensity: density)
+            let landscapeDynamic = DynamicFeedLayoutGeometry.resolve(
+                containerSize: CGSize(width: 1376, height: 1032), horizontalSizeClass: .regular,
+                layoutMode: .uniformGrid, padGridColumnDensity: density)
+            XCTAssertEqual(portraitDynamic.columnCount, expectedPortrait, "13\" portrait dynamic for \(density)")
+            XCTAssertEqual(landscapeDynamic.columnCount, expectedLandscape, "13\" landscape dynamic for \(density)")
+
+            XCTAssertEqual(
+                AdaptiveLayoutPolicy.searchDiscoveryColumnCount(
+                    containerWidth: 1032, containerHeight: 1376, horizontalSizeClass: .regular,
+                    padGridColumnDensity: density),
+                expectedPortrait, "13\" portrait search discovery for \(density)")
+            XCTAssertEqual(
+                AdaptiveLayoutPolicy.searchDiscoveryColumnCount(
+                    containerWidth: 1376, containerHeight: 1032, horizontalSizeClass: .regular,
+                    padGridColumnDensity: density),
+                expectedLandscape, "13\" landscape search discovery for \(density)")
+
+            // iPad Pro 11" portrait (834x1194) & landscape (1194x834).
+            let ipad11Portrait = HomeFeedLayoutMetrics(
+                mode: .doubleColumn, containerWidth: 834, viewportHeight: 1194,
+                horizontalSizeClass: .regular, padGridColumnDensity: density)
+            let ipad11Landscape = HomeFeedLayoutMetrics(
+                mode: .doubleColumn, containerWidth: 1194, viewportHeight: 834,
+                horizontalSizeClass: .regular, padGridColumnDensity: density)
+            XCTAssertEqual(ipad11Portrait.doubleColumns.count, expectedPortrait, "11\" portrait home for \(density)")
+            XCTAssertEqual(ipad11Landscape.doubleColumns.count, expectedLandscape, "11\" landscape home for \(density)")
+            XCTAssertEqual(
+                AdaptiveLayoutPolicy.searchDiscoveryColumnCount(
+                    containerWidth: 834, containerHeight: 1194, horizontalSizeClass: .regular,
+                    padGridColumnDensity: density),
+                expectedPortrait, "11\" portrait search discovery for \(density)")
+            XCTAssertEqual(
+                AdaptiveLayoutPolicy.searchDiscoveryColumnCount(
+                    containerWidth: 1194, containerHeight: 834, horizontalSizeClass: .regular,
+                    padGridColumnDensity: density),
+                expectedLandscape, "11\" landscape search discovery for \(density)")
+        }
+
+        // iPad mini portrait (744x1133) keeps 3 cols in compact so cards stay readable, while landscape (1133x744) reaches 5.
+        XCTAssertEqual(
+            HomeFeedLayoutMetrics(
+                mode: .doubleColumn, containerWidth: 744, viewportHeight: 1133,
+                horizontalSizeClass: .regular, padGridColumnDensity: .spacious).doubleColumns.count, 2)
+        XCTAssertEqual(
+            HomeFeedLayoutMetrics(
+                mode: .doubleColumn, containerWidth: 744, viewportHeight: 1133,
+                horizontalSizeClass: .regular, padGridColumnDensity: .compact).doubleColumns.count, 3)
+        XCTAssertEqual(
+            HomeFeedLayoutMetrics(
+                mode: .doubleColumn, containerWidth: 1133, viewportHeight: 744,
+                horizontalSizeClass: .regular, padGridColumnDensity: .compact).doubleColumns.count, 5)
+
+        // Narrow iPad Split View / Slide Over degrades naturally by width regardless of density.
+        for density in PadGridColumnDensity.allCases {
+            XCTAssertEqual(
+                HomeFeedLayoutMetrics(
+                    mode: .doubleColumn, containerWidth: 400, viewportHeight: 1024,
+                    horizontalSizeClass: .compact, padGridColumnDensity: density).doubleColumns.count, 2)
+            XCTAssertEqual(
+                HomeFeedLayoutMetrics(
+                    mode: .doubleColumn, containerWidth: 600, viewportHeight: 1024,
+                    horizontalSizeClass: .regular, padGridColumnDensity: density).doubleColumns.count, 3)
+
+            // iPhone & iPhone Duo remain completely untouched across all densities.
+            XCTAssertEqual(
+                HomeFeedLayoutMetrics(
+                    mode: .doubleColumn, containerWidth: 390, viewportHeight: 844,
+                    horizontalSizeClass: .compact, padGridColumnDensity: density).doubleColumns.count, 2)
+            XCTAssertEqual(
+                HomeFeedLayoutMetrics(
+                    mode: .doubleColumn, containerWidth: 440, viewportHeight: 956,
+                    horizontalSizeClass: .compact, padGridColumnDensity: density).doubleColumns.count, 2)
+            XCTAssertEqual(
+                HomeFeedLayoutMetrics(
+                    mode: .doubleColumn, containerWidth: 466, viewportHeight: 678,
+                    horizontalSizeClass: .compact, padGridColumnDensity: density).doubleColumns.count, 2)
+            XCTAssertEqual(
+                HomeFeedLayoutMetrics(
+                    mode: .doubleColumn, containerWidth: 669, viewportHeight: 951,
+                    horizontalSizeClass: .regular, padGridColumnDensity: density).doubleColumns.count, 3)
+            XCTAssertEqual(
+                HomeFeedLayoutMetrics(
+                    mode: .doubleColumn, containerWidth: 951, viewportHeight: 669,
+                    horizontalSizeClass: .regular, padGridColumnDensity: density).doubleColumns.count, 4)
+        }
+
+        // Persistence, RootRuntimeSettingsSnapshot propagation, and SettingsBackupService round-trip.
+        let suiteName = "cc.bili.tests.padGridDensity.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = LibraryStore(userDefaults: defaults)
+        XCTAssertEqual(store.padGridColumnDensity, .standard)
+        XCTAssertEqual(RootRuntimeSettingsSnapshot(libraryStore: store).padGridColumnDensity, .standard)
+
+        store.setPadGridColumnDensity(.compact)
+        XCTAssertEqual(store.padGridColumnDensity, .compact)
+        XCTAssertEqual(LibraryStore(userDefaults: defaults).padGridColumnDensity, .compact)
+        XCTAssertEqual(RootRuntimeSettingsSnapshot(libraryStore: store).padGridColumnDensity, .compact)
+
+        let archive = SettingsBackupService.exportArchive(from: defaults)
+        XCTAssertNotNil(archive.entries[PadGridColumnDensity.storageKey])
+        let restoreSuite = "cc.bili.tests.padGridDensityRestore.\(UUID().uuidString)"
+        let restoreDefaults = try XCTUnwrap(UserDefaults(suiteName: restoreSuite))
+        defer { restoreDefaults.removePersistentDomain(forName: restoreSuite) }
+        try SettingsBackupService.importArchive(archive, into: restoreDefaults)
+        XCTAssertEqual(LibraryStore(userDefaults: restoreDefaults).padGridColumnDensity, .compact)
     }
 }

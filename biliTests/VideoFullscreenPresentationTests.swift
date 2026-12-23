@@ -1147,6 +1147,13 @@ import XCTest
                 isDuoFoldedCover: true
             )
         )
+        XCTAssertTrue(
+            PlaybackDetailSystemChromePolicy.propagatesStatusBarHiddenToRoot(
+                isDuoInnerDisplay: false,
+                isDuoFoldedCover: false,
+                isPadDisplay: true
+            )
+        )
     }
 
     func testStatusBarBridgeCoordinatesEnterExitAndInteractiveCancelContrast() {

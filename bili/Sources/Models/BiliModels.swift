@@ -1128,24 +1128,39 @@ nonisolated struct PlayURLData: Decodable, Sendable {
     let supportFormats: [PlaySupportFormat]?
     let lastPlayTime: TimeInterval?
     let lastPlayCID: Int?
+    var verifiedUnavailableAboveQuality: Int? = nil
     enum CodingKeys: String, CodingKey {
         case code, message, durl, dash, quality, acceptQuality = "accept_quality"
         case acceptDescription = "accept_description", supportFormats = "support_formats"
         case lastPlayTime = "last_play_time", lastPlayCID = "last_play_cid"
     }
+    nonisolated func withVerifiedUnavailableAboveQuality(_ maxQuality: Int) -> PlayURLData {
+        var copy = self
+        copy.verifiedUnavailableAboveQuality =
+            verifiedUnavailableAboveQuality.map { min($0, maxQuality) } ?? maxQuality
+        return copy
+    }
     nonisolated func mergingPlayableStreams(from other: PlayURLData) -> PlayURLData {
-        PlayURLData(code: code ?? other.code, message: message ?? other.message, durl: durl ?? other.durl,
+        var merged = PlayURLData(code: code ?? other.code, message: message ?? other.message, durl: durl ?? other.durl,
             dash: dash?.mergingStreams(from: other.dash) ?? other.dash,
             quality: durl == nil && other.durl != nil ? (other.quality ?? quality) : (quality ?? other.quality),
             acceptQuality: mergedQualities(primary: acceptQuality, secondary: other.acceptQuality),
             acceptDescription: mergedDescriptions(metadata: other),
             supportFormats: mergedSupportFormats(primary: supportFormats, secondary: other.supportFormats),
             lastPlayTime: lastPlayTime ?? other.lastPlayTime, lastPlayCID: lastPlayCID ?? other.lastPlayCID)
+        let mergedHighest = merged.highestPlayableQuality ?? 0
+        if let ceiling = verifiedUnavailableAboveQuality ?? other.verifiedUnavailableAboveQuality,
+            mergedHighest <= ceiling
+        {
+            merged.verifiedUnavailableAboveQuality = ceiling
+        }
+        return merged
     }
     nonisolated func removingHistoryMetadata() -> PlayURLData {
         PlayURLData(
             code: code, message: message, durl: durl, dash: dash, quality: quality, acceptQuality: acceptQuality,
-            acceptDescription: acceptDescription, supportFormats: supportFormats, lastPlayTime: nil, lastPlayCID: nil)
+            acceptDescription: acceptDescription, supportFormats: supportFormats, lastPlayTime: nil, lastPlayCID: nil,
+            verifiedUnavailableAboveQuality: verifiedUnavailableAboveQuality)
     }
     nonisolated func resumeTime(duration: TimeInterval?,
         minimumProgress: TimeInterval = TimeInterval(LibraryStore.defaultPlaybackHistorySyncThresholdSeconds)
@@ -1161,6 +1176,53 @@ nonisolated struct PlayURLData: Decodable, Sendable {
         durl?.contains { $0.playURL != nil } == true
             || dash?.video?.contains { $0.playURL != nil } == true
             || dash?.audio?.contains { $0.playURL != nil } == true
+    }
+    nonisolated var inferredCIDFromStreamURLs: Int? {
+        var candidateStrings = [String]()
+        for stream in (dash?.video ?? []) + (dash?.audio ?? []) {
+            if !stream.baseURL.isEmpty { candidateStrings.append(stream.baseURL) }
+            if let backups = stream.backupURL { candidateStrings.append(contentsOf: backups) }
+        }
+        for item in durl ?? [] {
+            if !item.url.isEmpty { candidateStrings.append(item.url) }
+            if let backups = item.backupURL { candidateStrings.append(contentsOf: backups) }
+        }
+        var resolvedCIDs = Set<Int>()
+        for raw in candidateStrings {
+            guard let url = URL(string: raw), let cid = Self.inferredCID(fromStreamURL: url) else { continue }
+            resolvedCIDs.insert(cid)
+            if resolvedCIDs.count > 1 { return nil }
+        }
+        return resolvedCIDs.first
+    }
+    nonisolated static func inferredCID(fromStreamURL url: URL) -> Int? {
+        let components = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        guard let fileName = components.last, !fileName.isEmpty else { return nil }
+        if components.count >= 2 {
+            let parent = components[components.count - 2]
+            if parent.count >= 4, parent.allSatisfy({ $0.isASCII && $0.isNumber }),
+                let cid = Int(parent), cid >= 1_000,
+                fileName.hasPrefix("\(parent)-") || fileName.hasPrefix("\(parent)_")
+            {
+                return cid
+            }
+        }
+        if components.count >= 3,
+            components[components.count - 3] == "v1",
+            components[components.count - 2] == "resource"
+        {
+            let digits = fileName.prefix { $0.isASCII && $0.isNumber }
+            if digits.count >= 5, let cid = Int(digits), cid >= 10_000 {
+                let rest = fileName.dropFirst(digits.count)
+                if rest.hasPrefix("-1-") || rest.hasPrefix("_") {
+                    let lower = fileName.lowercased()
+                    if lower.hasSuffix(".m4s") || lower.hasSuffix(".mp4") || lower.hasSuffix(".flv") {
+                        return cid
+                    }
+                }
+            }
+        }
+        return nil
     }
     nonisolated var rawPlayURLSummary: String {
         let v = dash?.video ?? []
@@ -1228,6 +1290,9 @@ nonisolated struct PlayURLData: Decodable, Sendable {
     }
     nonisolated func shouldRefetchForPreferredQuality(_ quality: Int) -> Bool {
         guard playVariants.contains(where: \.isPlayable), !hasPlayableMediaQuality(quality) else { return false }
+        if let verifiedCeiling = verifiedUnavailableAboveQuality, quality > verifiedCeiling {
+            return false
+        }
         return advertisedQualities.isEmpty || advertisedQualities.contains(quality)
     }
     nonisolated var playVariants: [PlayVariant] { playVariants(cdnPreference: .automatic) }
@@ -2348,10 +2413,16 @@ nonisolated struct AccountVideoEntry: Identifiable, Hashable {
     let playbackTime, playbackDuration: TimeInterval?
     let pgcSeasonID, pgcEpisodeID: Int?
     let prefersPGCPlaceholder: Bool
+    let historyBusiness: String?
+    let historyOID: Int?
+    let historyBadge: String?
+    let historyRawKID: String?
     init(
         bvid: String, aid: Int?, title: String, pic: String?, duration: Int?, owner: VideoOwner?, stat: VideoStat?,
         cid: Int?, savedAt: Date, playbackTime: TimeInterval?, playbackDuration: TimeInterval?,
-        pgcSeasonID: Int?, pgcEpisodeID: Int?, prefersPGCPlaceholder: Bool = false
+        pgcSeasonID: Int?, pgcEpisodeID: Int?, prefersPGCPlaceholder: Bool = false,
+        historyBusiness: String? = nil, historyOID: Int? = nil, historyBadge: String? = nil,
+        historyRawKID: String? = nil
     ) {
         self.bvid = bvid
         self.aid = aid
@@ -2367,6 +2438,23 @@ nonisolated struct AccountVideoEntry: Identifiable, Hashable {
         self.pgcSeasonID = pgcSeasonID
         self.pgcEpisodeID = pgcEpisodeID
         self.prefersPGCPlaceholder = prefersPGCPlaceholder
+        self.historyBusiness = historyBusiness
+        self.historyOID = historyOID
+        self.historyBadge = historyBadge
+        self.historyRawKID = historyRawKID
+    }
+    var isPGCHistoryEntry: Bool {
+        (pgcEpisodeID ?? 0) > 0 || (pgcSeasonID ?? 0) > 0 || prefersPGCPlaceholder
+            || (historyBusiness?.lowercased().contains("pgc") == true)
+    }
+    var historyDeleteKID: String? {
+        AccountHistoryPresentationPolicy.deleteKID(
+            historyBusiness: historyBusiness,
+            historyOID: historyOID,
+            rawKID: historyRawKID,
+            aid: aid,
+            pgcSeasonID: pgcSeasonID,
+            pgcEpisodeID: pgcEpisodeID)
     }
     var videoItem: VideoItem {
         VideoItem(bvid: bvid, aid: aid, title: title, pic: pic, desc: nil, duration: duration, pubdate: nil,
@@ -3785,13 +3873,17 @@ nonisolated enum DynamicJSONValue: Codable, Hashable, Sendable {
             coin: statObject?["coin"]?.intValue, favorite: statObject?.firstInt("collect", "favorite"))
         let timestamp = ["view_at", "fav_time", "add_at", "mtime", "ctime"].lazy.compactMap { object[$0]?.doubleValue }.first
         let playbackTime = object["progress"]?.doubleValue.map { $0 < 0 ? TimeInterval(duration ?? 0) : TimeInterval($0) }
-        let historyBadge = object.firstText("badge", "tag_name")
+        let historyBusiness = history?["business"]?.textValue?.trimmedNil
+        let historyOID = Self.positiveID(history?["oid"]?.intValue)
+        let historyBadge = object.firstText("badge", "tag_name")?.trimmedNil
+        let historyRawKID = object.firstText("kid") ?? history?["kid"]?.textValue
         let prefersPGCPlaceholder = isPGC || VideoItem.matchesPGCHistoryHint(badge: historyBadge, ownerName: ownerName)
         return AccountVideoEntry(
             bvid: bvid, aid: aid, title: title, pic: pic, duration: duration, owner: owner, stat: stat, cid: cid,
             savedAt: timestamp.map { Date(timeIntervalSince1970: $0) } ?? Date(), playbackTime: playbackTime,
             playbackDuration: duration.map(TimeInterval.init), pgcSeasonID: pgcSeasonID, pgcEpisodeID: pgcEpisodeID,
-            prefersPGCPlaceholder: prefersPGCPlaceholder)
+            prefersPGCPlaceholder: prefersPGCPlaceholder, historyBusiness: historyBusiness, historyOID: historyOID,
+            historyBadge: historyBadge, historyRawKID: historyRawKID)
     }
     private func imageItem(from object: [String: DynamicJSONValue]) -> DynamicImageItem? {
         guard let url = object.firstText("src", "url", "img_src", "raw_url", "image_url", "cover", "cover_url", "pic",
@@ -4977,6 +5069,24 @@ nonisolated private enum BiliModelCompiledRegex {
     static let htmlTagRegex = try? NSRegularExpression(pattern: #"<[^>]+>"#)
 }
 
+nonisolated enum RemoteImageSizeQuantizer {
+    static let pointQuantum: CGFloat = 16
+    static func quantizedPoints(_ points: CGFloat, quantum: CGFloat = pointQuantum) -> CGFloat {
+        let safeQuantum = Swift.max(quantum, 1)
+        return ceil(Swift.max(points, 1) / safeQuantum) * safeQuantum
+    }
+    static func quantizedSize(_ size: CGSize, quantum: CGFloat = pointQuantum) -> CGSize {
+        CGSize(width: quantizedPoints(size.width, quantum: quantum), height: quantizedPoints(size.height, quantum: quantum))
+    }
+    static func quantizedPixelLength(
+        points: CGFloat, scale: CGFloat, minimum: Int = 96, maximum: Int, quantum: CGFloat = pointQuantum
+    ) -> Int {
+        let quantizedPt = quantizedPoints(points, quantum: quantum)
+        let scaledPixels = Int(ceil(quantizedPt * Swift.max(scale, 1)))
+        return Swift.min(Swift.max(((scaledPixels + 15) / 16) * 16, minimum), maximum)
+    }
+}
+
 nonisolated extension String {
     var emptyToNil: String? { isEmpty ? nil : self }
     @inline(__always) internal static func isWhitespaceOrNewlineScalar(_ scalar: Unicode.Scalar) -> Bool {
@@ -5256,8 +5366,8 @@ nonisolated extension String {
     }
     private static func biliThumbnailPixelLength(_ points: CGFloat, scale: CGFloat, minimum: Int = 96, maximum: Int)
         -> Int {
-        let scaled = Int(ceil(Swift.max(points, 1) * Swift.max(scale, 1)))
-        return Swift.min(Swift.max(((scaled + 15) / 16) * 16, minimum), maximum)
+        RemoteImageSizeQuantizer.quantizedPixelLength(
+            points: points, scale: scale, minimum: minimum, maximum: maximum)
     }
     private func biliImageBaseURL() -> String {
         let queryBound = firstIndex(of: "?") ?? endIndex

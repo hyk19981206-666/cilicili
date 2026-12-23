@@ -24,18 +24,18 @@ class CIEnvironmentTests(unittest.TestCase):
         self.assertTrue(run.call_args.kwargs["capture_output"])
         self.assertEqual(ci.parse_xcode_version(output), (26, 5))
 
-    def test_only_supported_xcode_26_versions_are_accepted(self):
+    def test_accepts_xcode_26_5_and_newer(self):
         self.assertFalse(ci.supported_xcode((26, 4, 1)))
         self.assertTrue(ci.supported_xcode((26, 5)))
         self.assertTrue(ci.supported_xcode((26, 6)))
-        self.assertFalse(ci.supported_xcode((27, 0)))
+        self.assertTrue(ci.supported_xcode((27, 0)))
 
     def test_version_parser_requires_an_xcode_version_line(self):
         with self.assertRaises(ValueError):
             ci.parse_xcode_version("Build version 17F2")
         self.assertEqual(ci.parse_xcode_version("Xcode 26.5.1\nBuild version 17F2"), (26, 5, 1))
 
-    def test_selects_existing_ios_26_iphone_and_ignores_ios_27(self):
+    def test_prefers_latest_compatible_runtime_and_falls_back_to_ios_26(self):
         payload = {"devices": {
             "com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
                 self.device("iPhone 18 Pro Max", "A")
@@ -50,11 +50,15 @@ class CIEnvironmentTests(unittest.TestCase):
             ],
         }}
         destination, label = ci.select_simulator(payload)
+        self.assertEqual(destination, "platform=iOS Simulator,id=" + "A" * 36)
+        self.assertEqual(label, "iPhone 18 Pro Max, iOS 27.0")
+        del payload["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-27-0"]
+        destination, label = ci.select_simulator(payload)
         self.assertEqual(destination, "platform=iOS Simulator,id=" + "C" * 36)
         self.assertEqual(label, "iPhone 17, iOS 26.5")
 
     def test_rejects_inventory_without_a_compatible_existing_device(self):
-        for runtime in ["iOS-26-0", "iOS-27-0", "tvOS-26-5"]:
+        for runtime in ["iOS-26-0", "iOS-18-5", "tvOS-26-5"]:
             with self.subTest(runtime=runtime), self.assertRaises(RuntimeError):
                 ci.select_simulator({"devices": {
                     "com.apple.CoreSimulator.SimRuntime." + runtime: [

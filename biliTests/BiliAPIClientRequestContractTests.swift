@@ -1684,6 +1684,37 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         XCTAssertTrue(model.accountHistory.isEmpty)
         XCTAssertFalse(model.historyHasMore)
     }
+    @MainActor func testSilentRefreshKeepsFilteredHistoryUntilAccountChanges() async throws {
+        let recorder = RequestContractRecorder()
+        RequestContractURLProtocol.install { request in
+            recorder.record(request)
+            if recorder.requests.count == 1 {
+                return Self.response(for: request, body: """
+                    {"code":0,"data":{"cursor":{"max":42,"view_at":1234},
+                    "list":[{"bvid":"BV42","title":"History A"}]}}
+                    """)
+            }
+            throw URLError(.notConnectedToInternet)
+        }
+        defer { RequestContractURLProtocol.reset() }
+        let api = try makeAPI(cookieHeader: "SESSDATA=test; DedeUserID=1001; bili_jct=csrf")
+        let model = MineViewModel(api: api, sessionStore: api.sessionStore)
+        await model.refreshHistory()
+        let first = try XCTUnwrap(recorder.request)
+        XCTAssertEqual(Self.queryValue(named: "ps", in: first), "30")
+        let cached = model.historySectionSnapshot(filter: .video, query: "History", timestampTitle: "最近观看")
+        XCTAssertEqual(cached.visibleCount, 1)
+        await model.refreshHistory(silent: true)
+        XCTAssertEqual(model.historyState, .loaded)
+        XCTAssertTrue(model.historyHasMore)
+        XCTAssertEqual(model.historySectionSnapshot(filter: .video, query: "History", timestampTitle: "最近观看"), cached)
+        try api.sessionStore.saveLoginCookies(["SESSDATA": "other", "DedeUserID": "2002"], credentialKind: .web)
+        model.synchronizeHistoryAccount()
+        XCTAssertTrue(model.accountHistory.isEmpty)
+        XCTAssertFalse(model.historyHasMore)
+        XCTAssertEqual(model.historyState, .idle)
+        XCTAssertEqual(model.historySectionSnapshot(filter: .video, query: "History", timestampTitle: "最近观看").visibleCount, 0)
+    }
     @MainActor func testAccountHistoryRequiresAuthenticatedHistoryAccount() async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
         let recorder = RequestContractRecorder()
@@ -1700,6 +1731,25 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
             guard case .missingSESSDATA = error else { return XCTFail("Unexpected API error: \(error)") }
         }
         XCTAssertTrue(recorder.requests.isEmpty)
+    }
+    @MainActor func testDeleteHistoryItemPostsKIDAndCSRFWithHistoryReferer() async throws {
+        let requestExpectation = expectation(description: "history delete request captured")
+        let recorder = RequestContractRecorder()
+        RequestContractURLProtocol.install { request in
+            recorder.record(request)
+            requestExpectation.fulfill()
+            return Self.response(for: request, body: #"{"code":0,"data":null}"#)
+        }
+        defer { RequestContractURLProtocol.reset() }
+        let api = try makeAPI(cookieHeader: "SESSDATA=session-value; DedeUserID=1001; bili_jct=csrf-value")
+        let context = try await api.libraryManagementContext(purpose: .historyRead)
+        try await api.deleteHistoryItem(kid: "pgc_48729", context: context)
+        await fulfillment(of: [requestExpectation], timeout: 2)
+        let request = try XCTUnwrap(recorder.request)
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.path, "/x/v2/history/delete")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Referer"), "https://www.bilibili.com/account/history")
+        XCTAssertEqual(formValues(in: request), ["csrf": "csrf-value", "kid": "pgc_48729"])
     }
     @MainActor func testUploaderDynamicFeedBuildsSignedRequestWithAuthenticatedCookie() async throws {
         await BiliAPIResponseMemoryCache.shared.clear()

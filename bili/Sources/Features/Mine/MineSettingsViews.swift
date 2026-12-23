@@ -258,6 +258,9 @@ nonisolated enum MineSettingsVisibilityPolicy {
     static func showsDuoAxisSection(isDuoUnfolded: Bool, isDuoFolded: Bool, showsDeveloperEntries: Bool) -> Bool {
         isDuoUnfolded || isDuoFolded || showsDeveloperEntries
     }
+    static func showsPadGridColumnDensityPicker(isPadIdiom: Bool) -> Bool {
+        isPadIdiom
+    }
 }
 
 struct MineDisplaySettingsSection: View {
@@ -440,15 +443,24 @@ struct RootTabSettingsView: View {
     var body: some View {
         Form {
             Section {
-                HStack(spacing: 12) {
-                    SwiftUI.Label(AppTab.home.settingsTitle, systemImage: AppTab.home.systemImage)
-                    Spacer(minLength: 8)
-                    Text("固定首位").font(.caption).foregroundStyle(.secondary)
-                }.accessibilityIdentifier("settings.rootTabs.home")
                 ForEach(reorderableVisibleTabs) { tab in
                     if isEditing {
-                        SwiftUI.Label(tab.settingsTitle, systemImage: tab.systemImage)
-                            .accessibilityIdentifier("settings.rootTabs.row.\(tab.rawValue)")
+                        if tab == .home {
+                            HStack(spacing: 12) {
+                                SwiftUI.Label(tab.settingsTitle, systemImage: tab.systemImage)
+                                Spacer(minLength: 8)
+                                Text("常驻").font(.caption).foregroundStyle(.secondary)
+                            }.accessibilityIdentifier("settings.rootTabs.row.\(tab.rawValue)")
+                        } else {
+                            SwiftUI.Label(tab.settingsTitle, systemImage: tab.systemImage)
+                                .accessibilityIdentifier("settings.rootTabs.row.\(tab.rawValue)")
+                        }
+                    } else if tab == .home {
+                        HStack(spacing: 12) {
+                            SwiftUI.Label(tab.settingsTitle, systemImage: tab.systemImage)
+                            Spacer(minLength: 8)
+                            Text("常驻").font(.caption).foregroundStyle(.secondary)
+                        }.accessibilityIdentifier("settings.rootTabs.home")
                     } else {
                         Toggle(isOn: visibilityBinding(tab)) {
                             SwiftUI.Label(tab.settingsTitle, systemImage: tab.systemImage)
@@ -471,7 +483,7 @@ struct RootTabSettingsView: View {
             } header: {
                 MineSettingsSectionHeader(
                     "已显示（\(visibleTabs.count)/\(AppTab.maxVisibleTabCount)）",
-                    info: "底部 TabBar 最多显示 \(AppTab.maxVisibleTabCount) 个页面。首页固定在首位；点右上角「编辑」可拖动调整中间页面的顺序；搜索开启时固定在右侧独立搜索位。"
+                    info: "底部 TabBar 最多显示 \(AppTab.maxVisibleTabCount) 个页面。首页常驻显示，不再固定在首位；点右上角「编辑」可拖动调整页面顺序；搜索开启时固定在右侧独立搜索位。"
                 )
             }
             if !hiddenTabs.isEmpty {
@@ -866,6 +878,18 @@ struct MineHomeSettingsSection: View {
             ) {
                 ForEach(VideoCoverAspectRatio.allCases) { ratio in Text(ratio.title).tag(ratio) }
             }.accessibilityIdentifier("settings.display.videoCoverAspectRatio")
+            if MineSettingsVisibilityPolicy.showsPadGridColumnDensityPicker(
+                isPadIdiom: UIDevice.current.userInterfaceIdiom == .pad)
+            {
+                MineSettingsMenuPicker(
+                    "iPad 网格列数",
+                    info: "调整 iPad 上首页、直播、动态、搜索发现与 UP 主空间的视频卡片网格列数上限；窄分屏仍会自动适配宽度。",
+                    get: { libraryStore.padGridColumnDensity },
+                    set: { libraryStore.setPadGridColumnDensity($0) }
+                ) {
+                    ForEach(PadGridColumnDensity.allCases) { density in Text(density.title).tag(density) }
+                }.accessibilityIdentifier("settings.display.padGridColumnDensity")
+            }
             MineSettingsToggle(
                 "显示视频封面时长", get: { libraryStore.showsVideoCoverDurationBadges },
                 set: { libraryStore.setShowsVideoCoverDurationBadges($0) })

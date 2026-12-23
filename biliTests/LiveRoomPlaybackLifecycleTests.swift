@@ -4,13 +4,15 @@ import XCTest
 @testable import bili
 
 @MainActor final class LiveRoomPlaybackLifecycleTests: XCTestCase {
-    func testOnlyPlayableCodecsContributeRoomQualities() throws {
+    func testOnlyPlayableHLSCodecsContributeRoomQualities() throws {
         let json = """
         {"playurl_info":{"playurl":{
           "g_qn_desc":[{"qn":10000,"desc":"原画"},{"qn":400,"desc":"房间蓝光"},{"qn":250,"desc":"超清"}],
           "stream":[
             {"protocol_name":"http_stream","format":[{"format_name":"flv","codec":[
               {"base_url":"https://example.com/a.flv","current_qn":10000,"accept_qn":[10000]}]}]},
+            {"protocol_name":"http_stream","format":[{"format_name":"mp4","codec":[
+              {"base_url":"https://example.com/backup.mp4","current_qn":250,"accept_qn":[250,10000]}]}]},
             {"protocol_name":"http_hls","format":[{"format_name":"ts","codec":[
               {"base_url":"/missing.m3u8","current_qn":250,"accept_qn":[250]},
               {"base_url":"https://example.com/a.m3u8","current_qn":400,"accept_qn":[400,150,150,0,-1]},
@@ -18,7 +20,9 @@ import XCTest
           ]}}}
         """
         let data = try JSONDecoder.bili.decode(LivePlayInfoData.self, from: Data(json.utf8))
-        XCTAssertEqual(data.playableURLCandidates.count, 2)
+        XCTAssertEqual(data.playableURLCandidates.count, 3)
+        let result = LiveStreamFetchResult(candidates: data.playableURLCandidates, qualities: data.availableQualities)
+        XCTAssertEqual(result.playableQualities.map(\.qn), [400, 150, 80])
         XCTAssertEqual(data.availableQualities.map(\.qn), [400, 150, 80])
         XCTAssertEqual(data.availableQualities.map(\.title), ["房间蓝光", "高清", "流畅"])
     }

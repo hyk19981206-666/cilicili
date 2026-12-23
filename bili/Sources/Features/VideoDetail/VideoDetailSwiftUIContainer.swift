@@ -1743,6 +1743,14 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 for: UIApplication.shared.playbackDetailForegroundKeyWindow, containerSize: proxy.size,
                 userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
                 barAxis: dependencies.libraryStore.duoBarAxis)
+            let splitBottomSafeArea: CGFloat = {
+                if !usesVerticalRailInSplit,
+                    let windowBottom = UIApplication.shared.playbackDetailForegroundKeyWindow?.safeAreaInsets.bottom
+                {
+                    return max(windowBottom, 0)
+                }
+                return max(model.rootSafeAreaInsets.bottom, 0)
+            }()
             let skipsHiddenDetailChrome =
                 viewModel.isPortraitFeedPresentationActive
                 && viewModel.portraitFeed?.allowsVerticalPaging == true
@@ -1756,7 +1764,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
                         bottomInset: max(model.rootSafeAreaInsets.bottom, 16),
                         onShowNetworkDiagnostics: onShowNetworkDiagnostics,
                         onShowFavoriteFolders: onShowFavoriteFolders, onShowCoinPicker: onShowCoinPicker,
-                        openVideoOwnerRoute: openVideoOwnerRoute
+                        openVideoOwnerRoute: openVideoOwnerRoute,
+                        onOpenDanmakuComposer: usesVerticalRailInSplit ? nil : onOpenDanmakuComposer
                     ).frame(width: layout.detailContentFrame.width, height: layout.detailContentFrame.height)
                         .position(x: layout.detailContentFrame.midX, y: layout.detailContentFrame.midY)
                         .disablingRotationTransaction(rotationCoordinator.isTransitioning || layout.usesFullscreenLayout)
@@ -1765,9 +1774,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
                         viewModel: viewModel, state: model.contentState,
                         standardHorizontalInset: contentHorizontalInset,
                         topSafeArea: max(model.rootSafeAreaInsets.top, 0),
-                        bottomInset: usesVerticalRailInSplit
-                            ? max(model.rootSafeAreaInsets.bottom, 16)
-                            : max(model.rootSafeAreaInsets.bottom, 20) + 68,
+                        bottomInset: VideoDetailSplitCommentsChromePolicy.commentsBottomInset(
+                            bottomSafeArea: splitBottomSafeArea,
+                            usesVerticalRail: usesVerticalRailInSplit),
                         onOpenCommentComposer: onOpenCommentComposer, onReply: onReply,
                         onReplyInThread: onReplyInThread, openVideoOwnerRoute: openVideoOwnerRoute
                     ).frame(width: layout.contentFrame.width, height: layout.contentFrame.height)
@@ -1782,6 +1791,15 @@ struct VideoRotationFrameReportFloatingWindow: View {
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                         .zIndex(3)
+                    let splitTopSafeArea = max(model.rootSafeAreaInsets.top, 0)
+                    if splitTopSafeArea > 0.5 {
+                        Color.black
+                            .frame(width: proxy.size.width, height: splitTopSafeArea)
+                            .position(x: proxy.size.width / 2, y: splitTopSafeArea / 2)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                            .zIndex(3.1)
+                    }
                 } else if !skipsHiddenDetailChrome {
                     VideoDetailShellContentView(
                         viewModel: viewModel, updateGate: model.contentUpdateGate, runtimeSettings: runtimeSettings,
@@ -1869,9 +1887,13 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 if isTwoColumnSplit, !usesVerticalRailInSplit, !model.contentState.hidesBottomToolbar {
                     VideoDetailSplitColumnBottomToolbar(
                         commentsStore: viewModel.commentsRenderStore,
-                        navigationHistory: model.navigationHistory, onNavigateBack: onNavigateBack,
+                        navigationHistory: model.navigationHistory,
+                        horizontalPadding: contentHorizontalInset,
+                        bottomSafeArea: splitBottomSafeArea,
+                        columnWidth: layout.contentFrame.width,
+                        onNavigateBack: nil,
                         onOpenCommentComposer: { onOpenCommentComposer(nil) },
-                        onOpenDanmakuComposer: onOpenDanmakuComposer
+                        onOpenDanmakuComposer: nil
                     ).frame(width: layout.contentFrame.width).frame(
                         width: layout.contentFrame.width, height: layout.contentFrame.height, alignment: .bottom
                     ).position(x: layout.contentFrame.midX, y: layout.contentFrame.midY).zIndex(4)
@@ -1894,7 +1916,12 @@ struct VideoRotationFrameReportFloatingWindow: View {
             \.navigationHistoryContext, model.navigationHistory
         ).environment(\.navigationHistoryBackAction, model.navigationHistory != nil ? onNavigateBack : nil).environment(
             \.videoDetailActionButtonStyle, dependencies.libraryStore.videoDetailActionButtonStyle
-        ).environment(\.showsVideoDetailActionCounts, runtimeSettings.showsActionCounts).environment(
+        ).environment(
+            \.showsVideoDetailActionCounts,
+            VideoDetailActionStripLayoutPolicy.effectiveShowsActionCounts(
+                settingEnabled: runtimeSettings.showsActionCounts,
+                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
+        ).environment(
             \.commentBodyCollapseLineLimit, runtimeSettings.commentBodyCollapseLineLimit
         ).environment(\.commentInlineReplyExpandThreshold, runtimeSettings.commentInlineReplyExpandThreshold)
     }
@@ -2442,6 +2469,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private let onPausedCollapsedToolbarVisibilityChange: (Bool) -> Void
     private let onPortraitFeedDarkChromeActiveChange: (Bool) -> Void
     private var lastReportedPortraitFeedDarkChromeActive: Bool?
+    private let onSplitToolbarBackAllowedChange: (Bool) -> Void
+    private var lastReportedSplitToolbarBackAllowed: Bool?
     private weak var collapsedHeaderBridge: VideoDetailCollapsedHeaderBridge?
     private var cancellables = Set<AnyCancellable>()
     private var isViewActive = false
@@ -2483,6 +2512,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             guard let self else { return }
             if !active { self.reassertPortraitFeedPresentationIfNeeded() }
             self.contentController.contentModel.setFullscreenStageActive(active)
+            self.syncNavigationBarTouchPassthrough()
         },
         expectedPortraitInlineFrameProvider: { [weak self] portraitSize, hostView in
             self?.expectedPortraitInlinePlayerFrame(in: portraitSize, in: hostView) ?? .zero
@@ -2506,6 +2536,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         onStatusBarCoveredBySheetChange: @escaping (Bool) -> Void = { _ in },
         onPausedCollapsedToolbarVisibilityChange: @escaping (Bool) -> Void = { _ in },
         onPortraitFeedDarkChromeActiveChange: @escaping (Bool) -> Void = { _ in },
+        onSplitToolbarBackAllowedChange: @escaping (Bool) -> Void = { _ in },
         collapsedHeaderBridge: VideoDetailCollapsedHeaderBridge? = nil, usesTransparentNavigationBar: Bool = false,
         onNavigateBack: @escaping () -> Void
     ) {
@@ -2515,6 +2546,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         self.onStatusBarCoveredBySheetChange = onStatusBarCoveredBySheetChange
         self.onPausedCollapsedToolbarVisibilityChange = onPausedCollapsedToolbarVisibilityChange
         self.onPortraitFeedDarkChromeActiveChange = onPortraitFeedDarkChromeActiveChange
+        self.onSplitToolbarBackAllowedChange = onSplitToolbarBackAllowedChange
         self.collapsedHeaderBridge = collapsedHeaderBridge
         self.usesTransparentNavigationBar = usesTransparentNavigationBar
         self.libraryStore = dependencies.libraryStore
@@ -2616,6 +2648,17 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 self.contentController.contentModel.contentState.sheetDriver.refreshBottomEdgeBindings(force: true)
             }
         }.store(in: &cancellables)
+        rotationCoordinator.$phase
+            .combineLatest(
+                rotationCoordinator.$isInPlaceFullscreen,
+                rotationCoordinator.$isPortraitFullscreen,
+                rotationCoordinator.$isLandscape
+            )
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _, _, _ in
+                self?.syncNavigationBarTouchPassthrough()
+            }
+            .store(in: &cancellables)
         libraryStore.$duoBarAxis.receive(on: RunLoop.main).sink { [weak self] _ in
             guard let self else { return }
             self.contentController.contentModel.updateUsesVerticalRailInTwoColumnSplit(
@@ -2693,8 +2736,32 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private var needsInteractivePortraitFeedNavigationBar: Bool {
         contentController.viewModel.portraitFeedTopToolbarModel.isVisible
     }
+    private var needsInteractiveSplitBackNavigationBar: Bool {
+        guard !fullscreenStage.isActive,
+            !rotationCoordinator.isInPlaceFullscreen,
+            !rotationCoordinator.isPortraitFullscreen,
+            !rotationCoordinator.layoutLandscape,
+            !isPortraitFeedPresentationActive
+        else { return false }
+        let horizontalClass: UserInterfaceSizeClass? =
+            traitCollection.horizontalSizeClass == .regular
+            ? .regular : (traitCollection.horizontalSizeClass == .compact ? .compact : nil)
+        let isSplit = AdaptiveLayoutPolicy.videoDetailMode(
+            containerSize: view.bounds.size,
+            horizontalSizeClass: horizontalClass,
+            isFullscreenActive: false,
+            adaptiveEnabled: true) == .twoColumnSplit
+        return isSplit && !usesDuoVerticalRailInTwoColumnSplit(for: view.bounds.size)
+    }
+    private func reportSplitToolbarBackAllowed(_ allowed: Bool) {
+        guard lastReportedSplitToolbarBackAllowed != allowed else { return }
+        lastReportedSplitToolbarBackAllowed = allowed
+        onSplitToolbarBackAllowedChange(allowed)
+    }
     private func syncNavigationBarTouchPassthrough() {
         guard isViewActive else { return }
+        let allowsSplitBack = needsInteractiveSplitBackNavigationBar
+        reportSplitToolbarBackAllowed(allowsSplitBack)
         if needsInteractivePortraitFeedNavigationBar {
             navigationBarTouchPassthrough.end()
         } else if usesTransparentNavigationBar, !isPausedCollapsedToolbarVisible {
@@ -3450,10 +3517,14 @@ struct VideoRotationFrameReportFloatingWindow: View {
             usesDuoVerticalRailInTwoColumnSplit: usesDuoVerticalRailInTwoColumnSplit(for: containerSize))
     }
     private func setImmersivePlayback(_ active: Bool) {
-        guard isImmersivePlayback != active else { return }
+        guard isImmersivePlayback != active else {
+            syncNavigationBarTouchPassthrough()
+            return
+        }
         isImmersivePlayback = active
         lastObservedStatusBarHidden = prefersStatusBarHidden
         onSystemChromeVisibilityChange(active)
+        syncNavigationBarTouchPassthrough()
         if !isInsideViewWillTransition {
             UIView.animate(
                 withDuration: 0.20,

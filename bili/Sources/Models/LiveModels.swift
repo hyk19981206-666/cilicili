@@ -134,7 +134,9 @@ nonisolated struct LivePlayInfoData: Decodable {
     }
     var availableQualities: [LiveStreamQuality] {
         guard let playurl = playurlInfo?.playurl else { return [] }
-        let supported = playurl.stream?.playableCodecs.flatMap { $0.codec.acceptedQualities } ?? []
+        let supported = playurl.stream?.playableCodecs
+            .filter { $0.candidates.contains(where: \.isLikelyHLS) }
+            .flatMap { $0.codec.acceptedQualities } ?? []
         var titles: [Int: String] = [:]
         for quality in playurl.qualityDescriptions ?? [] where titles[quality.qn] == nil {
             titles[quality.qn] = quality.description?.trimmedNil
@@ -178,7 +180,7 @@ nonisolated struct LiveStreamFetchResult: Equatable, Hashable {
     let qualities: [LiveStreamQuality]
     var playableQualities: [LiveStreamQuality] {
         let derived = candidates.compactMap { c -> LiveStreamQuality? in
-            guard let qn = c.currentQN, qn > 0 else { return nil }
+            guard c.isLikelyHLS, let qn = c.currentQN, qn > 0 else { return nil }
             return LiveStreamQuality(qn: qn, description: c.qualityTitle)
         }
         return LiveStreamQuality.merged(qualities + derived)

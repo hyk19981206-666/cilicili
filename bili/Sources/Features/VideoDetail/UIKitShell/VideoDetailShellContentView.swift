@@ -1424,7 +1424,10 @@ struct VideoDetailShellContentView: View {
         ).allowsHitTesting(!contentActionsSuppressed).environment(\.shouldAllowVideoRouteTap, { allowsContentTap })
             .environment(\.openVideoOwnerRouteAction, openVideoOwnerRoute).environment(
                 \.commentContentOwnerMID, viewModel.detail.owner?.mid
-            ).onChange(of: selectedContentTab) { _, tab in onSelectedTabChange(tab) }.background(
+            ).onChange(of: selectedContentTab) { _, tab in
+                if tab == .comments { viewModel.beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: false) }
+                onSelectedTabChange(tab)
+            }.background(
                 VideoDetailTheme.background)
     }
 }
@@ -1447,6 +1450,7 @@ struct VideoDetailShellRepresentable: UIViewControllerRepresentable {
     @Binding var usesAdaptiveStatusBarStyle: Bool
     @Binding var isPausedCollapsedToolbarVisible: Bool
     @Binding var isPortraitFeedDarkChromeActive: Bool
+    @Binding var isSplitToolbarBackAllowed: Bool
     @Binding var isShowingDanmakuSettings: Bool
     @Binding var isShowingFavoriteFolders: Bool
     @Binding var isShowingCoinPicker: Bool
@@ -1466,6 +1470,7 @@ struct VideoDetailShellRepresentable: UIViewControllerRepresentable {
         let adaptiveStatusBarStyle = $usesAdaptiveStatusBarStyle
         let pausedCollapsedToolbarVisible = $isPausedCollapsedToolbarVisible
         let portraitFeedDarkChromeActive = $isPortraitFeedDarkChromeActive
+        let splitToolbarBackAllowed = $isSplitToolbarBackAllowed
         let favoriteFolders = $isShowingFavoriteFolders
         let coinPicker = $isShowingCoinPicker
         func syncAsync(_ binding: Binding<Bool>, _ value: Bool) {
@@ -1510,6 +1515,7 @@ struct VideoDetailShellRepresentable: UIViewControllerRepresentable {
             onStatusBarCoveredBySheetChange: { syncAsync(adaptiveStatusBarStyle, $0) },
             onPausedCollapsedToolbarVisibilityChange: { syncAsync(pausedCollapsedToolbarVisible, $0) },
             onPortraitFeedDarkChromeActiveChange: { syncAsync(portraitFeedDarkChromeActive, $0) },
+            onSplitToolbarBackAllowedChange: { syncAsync(splitToolbarBackAllowed, $0) },
             collapsedHeaderBridge: collapsedHeaderBridge, usesTransparentNavigationBar: usesTransparentNavigationBar,
             onNavigateBack: onNavigateBack)
         controller.updatePageColorScheme(explicitPageColorScheme ?? appContentColorScheme ?? inheritedColorScheme)
@@ -1627,6 +1633,7 @@ struct VideoDetailSplitDetailPane: View {
     let onShowFavoriteFolders: () -> Void
     let onShowCoinPicker: () -> Void
     let openVideoOwnerRoute: ((VideoOwner) -> Void)?
+    var onOpenDanmakuComposer: (() -> Void)? = nil
     private var allowsContentTap: Bool {
         !state.suppressesInteractiveContentActions && state.contentTapGuard.shouldAllowContentTap()
     }
@@ -1641,7 +1648,8 @@ struct VideoDetailSplitDetailPane: View {
                     mountsSecondaryContent: mountsSecondaryContent, runtimeSettings: runtimeSettings.snapshot,
                     onShowNetworkDiagnostics: onShowNetworkDiagnostics,
                     onShowFavoriteFolders: onShowFavoriteFolders, onShowCoinPicker: onShowCoinPicker,
-                    showsSummary: true, showsRecommendations: true)
+                    showsSummary: true, showsRecommendations: true,
+                    onOpenDanmakuComposer: onOpenDanmakuComposer)
             }
             .frame(width: layoutWidth, alignment: .leading)
             .padding(.top, PlaybackDetailContentMetrics.topPadding)
@@ -1669,16 +1677,27 @@ struct VideoDetailSplitDetailPane: View {
 }
 
 private struct VideoDetailSplitCommentsHeaderBar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var store: VideoDetailCommentsRenderStore
     let horizontalPadding: CGFloat
     let topSafeArea: CGFloat
     let selectSort: (CommentSort) -> Void
     var body: some View {
+        let countText = CommentComposerAccessPolicy.normalizedActiveCountText(store.replyCountText)
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 8) {
-                Text("评论")
-                    .font(.headline)
-                    .foregroundStyle(.primary)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("评论")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    if let countText {
+                        Text(countText)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .contentTransition(reduceMotion ? .identity : .numericText())
+                    }
+                }
                 Spacer(minLength: 8)
                 CommentSortControl(
                     selectedSort: store.selectedSort, isInteractive: true, style: .compact,
@@ -1751,34 +1770,97 @@ struct VideoDetailSplitCommentsPane: View {
     }
 }
 
+nonisolated enum VideoDetailSplitCommentsChromePolicy: Sendable {
+    static let controlHeight: CGFloat = 44
+    static let topPadding: CGFloat = 8
+    static let minimumBottomPadding: CGFloat = 16
+    static let extraScrollClearance: CGFloat = 16
+    static let scrimFadeAboveToolbar: CGFloat = 28
+    static let compactComposerColumnBreakpoint: CGFloat = 380
+
+    static func toolbarBottomPadding(bottomSafeArea: CGFloat) -> CGFloat {
+        max(max(bottomSafeArea, 0), minimumBottomPadding)
+    }
+
+    static func toolbarOccupiedHeight(bottomSafeArea: CGFloat) -> CGFloat {
+        topPadding + controlHeight + toolbarBottomPadding(bottomSafeArea: bottomSafeArea)
+    }
+
+    static func bottomScrimHeight(bottomSafeArea: CGFloat) -> CGFloat {
+        toolbarOccupiedHeight(bottomSafeArea: bottomSafeArea) + scrimFadeAboveToolbar
+    }
+
+    static func commentsBottomInset(bottomSafeArea: CGFloat, usesVerticalRail: Bool) -> CGFloat {
+        let normalizedSafeArea = max(bottomSafeArea, 0)
+        if usesVerticalRail {
+            return max(normalizedSafeArea, minimumBottomPadding)
+        }
+        return toolbarOccupiedHeight(bottomSafeArea: normalizedSafeArea) + extraScrollClearance
+    }
+
+    static func resolvedHorizontalPadding(for standardHorizontalInset: CGFloat) -> CGFloat {
+        max(standardHorizontalInset, 16)
+    }
+
+    static func composerPlaceholder(
+        replyCountText: String?, isInputDisabled: Bool = false, disabledPlaceholder: String? = nil,
+        columnWidth: CGFloat
+    ) -> String {
+        _ = columnWidth
+        if isInputDisabled {
+            return CommentComposerAccessPolicy.resolvedComposerPlaceholder(
+                replyCountText: replyCountText, isInputDisabled: true,
+                disabledPlaceholder: disabledPlaceholder)
+        }
+        return CommentComposerTriggerButton.placeholder
+    }
+}
+
 struct VideoDetailSplitColumnBottomToolbar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var commentsStore: VideoDetailCommentsRenderStore
     let navigationHistory: NavigationHistoryContext?
-    let onNavigateBack: () -> Void
+    var horizontalPadding: CGFloat = 16
+    var bottomSafeArea: CGFloat = 0
+    var columnWidth: CGFloat = 0
+    var onNavigateBack: (() -> Void)? = nil
     let onOpenCommentComposer: (() -> Void)?
-    let onOpenDanmakuComposer: (() -> Void)?
+    var onOpenDanmakuComposer: (() -> Void)? = nil
     private var composerPlaceholder: String {
-        CommentComposerAccessPolicy.resolvedComposerPlaceholder(
+        VideoDetailSplitCommentsChromePolicy.composerPlaceholder(
             replyCountText: commentsStore.replyCountText,
             isInputDisabled: commentsStore.inputDisable,
-            disabledPlaceholder: commentsStore.inputDisableText)
+            disabledPlaceholder: commentsStore.inputDisableText,
+            columnWidth: columnWidth)
+    }
+    private var resolvedHorizontalPadding: CGFloat {
+        VideoDetailSplitCommentsChromePolicy.resolvedHorizontalPadding(for: horizontalPadding)
+    }
+    private var resolvedBottomPadding: CGFloat {
+        VideoDetailSplitCommentsChromePolicy.toolbarBottomPadding(bottomSafeArea: bottomSafeArea)
+    }
+    private var scrimHeight: CGFloat {
+        VideoDetailSplitCommentsChromePolicy.bottomScrimHeight(bottomSafeArea: bottomSafeArea)
     }
     var body: some View {
         GlassEffectContainer(spacing: 10) {
             HStack(spacing: 10) {
-                if let navigationHistory {
-                    VideoDetailHistoryBackMenu(
-                        history: navigationHistory, onBack: onNavigateBack, circularControlSize: 44
-                    ).biliGlassEffect(interactive: true, in: Circle())
-                } else {
-                    Button(action: onNavigateBack) {
-                        Image(systemName: "chevron.backward").font(.system(size: 17, weight: .medium)).frame(
-                            width: 44, height: 44
-                        ).contentShape(Circle())
-                    }.buttonStyle(.plain).foregroundStyle(.primary).tint(.primary).accessibilityLabel("返回")
-                        .accessibilityIdentifier("video.detail.history-back").biliGlassEffect(
-                            interactive: true, in: Circle())
+                if let onNavigateBack {
+                    if let navigationHistory {
+                        VideoDetailHistoryBackMenu(
+                            history: navigationHistory, onBack: onNavigateBack,
+                            circularControlSize: VideoDetailSplitCommentsChromePolicy.controlHeight
+                        ).biliGlassEffect(interactive: true, in: Circle())
+                    } else {
+                        Button(action: onNavigateBack) {
+                            Image(systemName: "chevron.backward").font(.system(size: 17, weight: .medium)).frame(
+                                width: VideoDetailSplitCommentsChromePolicy.controlHeight,
+                                height: VideoDetailSplitCommentsChromePolicy.controlHeight
+                            ).contentShape(Circle())
+                        }.buttonStyle(.plain).foregroundStyle(.primary).tint(.primary).accessibilityLabel("返回")
+                            .accessibilityIdentifier("video.detail.history-back").biliGlassEffect(
+                                interactive: true, in: Circle())
+                    }
                 }
                 if let onOpenCommentComposer {
                     let isInputDisabled = commentsStore.inputDisable
@@ -1805,7 +1887,11 @@ struct VideoDetailSplitColumnBottomToolbar: View {
                             }
                         }
                         .padding(.horizontal, 14)
-                        .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
+                        .frame(
+                            maxWidth: .infinity,
+                            minHeight: VideoDetailSplitCommentsChromePolicy.controlHeight,
+                            maxHeight: VideoDetailSplitCommentsChromePolicy.controlHeight
+                        )
                         .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -1820,13 +1906,33 @@ struct VideoDetailSplitColumnBottomToolbar: View {
                 }
                 if let onOpenDanmakuComposer {
                     Button(action: onOpenDanmakuComposer) {
-                        Image("DanmakuCompose").font(.system(size: 17, weight: .medium)).frame(width: 44, height: 44)
-                            .contentShape(Circle())
+                        Image("DanmakuCompose").font(.system(size: 17, weight: .medium)).frame(
+                            width: VideoDetailSplitCommentsChromePolicy.controlHeight,
+                            height: VideoDetailSplitCommentsChromePolicy.controlHeight
+                        ).contentShape(Circle())
                     }.buttonStyle(.plain).foregroundStyle(.primary).tint(.primary).accessibilityLabel("发弹幕")
                         .accessibilityIdentifier("video.detail.toolbar-danmaku").biliGlassEffect(
                             interactive: true, in: Circle())
                 }
-            }.padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 16)
+            }
+            .padding(.horizontal, resolvedHorizontalPadding)
+            .padding(.top, VideoDetailSplitCommentsChromePolicy.topPadding)
+            .padding(.bottom, resolvedBottomPadding)
+        }
+        .background(alignment: .bottom) {
+            LinearGradient(
+                stops: [
+                    .init(color: VideoDetailTheme.background.opacity(0), location: 0),
+                    .init(color: VideoDetailTheme.background.opacity(0.42), location: 0.28),
+                    .init(color: VideoDetailTheme.background.opacity(0.80), location: 0.60),
+                    .init(color: VideoDetailTheme.background.opacity(0.94), location: 1),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: scrimHeight)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
     }
 }

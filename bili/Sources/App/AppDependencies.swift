@@ -80,16 +80,26 @@ import UIKit
             HomeRecommendFeedbackCenter.shared.flushPendingSaves()
             self?.homeRecommendDiagnosticsStore.flushPendingSaves()
             PlayerPerformanceStore.shared.flushPendingPersistenceForBackground()
+            VideoPlaybackStandbyPool.shared.clear(reason: "background")
+            VideoDetailLaunchPreheater.shared.clear(reason: "background")
+            LocalHLSBridge.handleAppDidEnterBackground()
             Task(priority: .utility) {
                 await PlayerDiagnosticsFileWriter.shared.flushNow()
                 await LocalHLSBridge.flushSourcePreferencesForBackground()
             }
+        }.store(in: &sessionCancellables)
+        NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification).sink { _ in
+            LocalHLSBridge.handleAppWillEnterForeground()
         }.store(in: &sessionCancellables)
         NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).sink { _ in
             Task(priority: .utility) { await RemoteImageCache.shared.applyAdaptiveBudget() }
         }.store(in: &sessionCancellables)
         NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification).sink { _ in
             Task(priority: .utility) { await RemoteImageCache.shared.applyAdaptiveBudget() }
+        }.store(in: &sessionCancellables)
+        NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification).sink { _ in
+            VideoPlaybackStandbyPool.shared.clear(reason: "memoryWarning")
+            VideoDetailLaunchPreheater.shared.clear(reason: "memoryWarning")
         }.store(in: &sessionCancellables)
         NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification).sink { [weak self] _ in
             Task { @MainActor [weak self] in self?.handleAppDidBecomeActive() }
@@ -105,10 +115,12 @@ import UIKit
             ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
         {
             let feedSource = libraryStore.homeRecommendFeedSourcePreference
+            LocalHLSBridge.prewarmSharedProxyListener()
             networkPreconnectTask = Task(priority: .userInitiated) {
                 async let imageWarm: Void = RemoteImageCache.shared.preconnectImageHost()
                 async let apiWarm: Void = api.preconnectCoreHosts(feedSource: feedSource)
-                _ = await (imageWarm, apiWarm)
+                async let mediaWarm: Void = LocalHLSBridge.preconnectPreferredMediaHosts()
+                _ = await (imageWarm, apiWarm, mediaWarm)
             }
         }
     }
@@ -199,7 +211,8 @@ import UIKit
             Task(priority: .utility) {
                 async let imageWarm: Void = RemoteImageCache.shared.preconnectImageHost()
                 async let apiWarm: Void = api.preconnectCoreHosts(feedSource: feedSource)
-                _ = await (imageWarm, apiWarm)
+                async let mediaWarm: Void = LocalHLSBridge.preconnectPreferredMediaHosts()
+                _ = await (imageWarm, apiWarm, mediaWarm)
             }
         } else {
             scheduleStartupWorkIfNeeded()
@@ -214,12 +227,14 @@ import UIKit
             await RemoteImageCache.shared.refreshNetworkSessionForPathChange()
             BiliPlaybackNetworkSessionPool.shared.refreshForNetworkPathChange()
             PlaybackRangeStreamingSessionCoordinator.refreshForNetworkPathChange()
+            LocalHLSBridge.markSharedProxyNeedsLivenessProbe()
             PlaybackCDNProbeCoordinator.shared.refreshIfNeeded(libraryStore: libraryStore)
             guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
             await BiliNetworkPreconnectCoordinator.shared.reset()
             async let imageWarm: Void = RemoteImageCache.shared.preconnectImageHost(force: true)
             async let apiWarm: Void = api.preconnectCoreHosts(feedSource: feedSource, force: true)
-            _ = await (imageWarm, apiWarm)
+            async let mediaWarm: Void = LocalHLSBridge.preconnectPreferredMediaHosts(force: true)
+            _ = await (imageWarm, apiWarm, mediaWarm)
         }
     }
 }

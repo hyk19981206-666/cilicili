@@ -155,9 +155,11 @@ nonisolated final class HLSTransferPaceMeter: @unchecked Sendable {
         let state = self.snapshot()
         let floorMs: Double
         switch environment.networkClass {
-        case .wifi: floorMs = (snapshot.isStartupPending || snapshot.isSeeking) ? 260 : 320
-        case .unknown: floorMs = 340
-        case .cellular: floorMs = 520
+        case .wifi: floorMs = (snapshot.isStartupPending || snapshot.isSeeking) ? 150 : 320
+        case .unknown: floorMs = (snapshot.isStartupPending || snapshot.isSeeking) ? 200 : 340
+        case .cellular:
+            let isConstrainedCellular = environment.isLowPowerModeEnabled || environment.isThermallyConstrained
+            floorMs = (!isConstrainedCellular && (snapshot.isStartupPending || snapshot.isSeeking)) ? 220 : 520
         case .constrained: floorMs = 640
         }
         let baseMs = max(Double(baseDelayNanoseconds) / 1_000_000.0, floorMs)
@@ -180,7 +182,9 @@ nonisolated final class HLSTransferPaceMeter: @unchecked Sendable {
     ) -> Bool {
         guard sourceURLCount > 1 else { return false }
         if environment.isLowPowerModeEnabled || environment.isThermallyConstrained { return false }
-        if snapshot.isStartupPending { return !environment.shouldPreferConservativePlayback }
+        if snapshot.isStartupPending {
+            return !environment.shouldPreferConservativePlayback || environment.networkClass == .cellular
+        }
         if snapshot.isSeeking {
             return environment.networkClass != .constrained
         }
@@ -205,10 +209,22 @@ nonisolated final class HLSTransferPaceMeter: @unchecked Sendable {
     ) -> TimeInterval {
         let isUrgent = snapshot.isStartupPending || snapshot.isSeeking || snapshot.effectiveDeadlineSeconds <= 4.0
         if isUrgent {
+            let isCellularOrConstrained =
+                environment.networkClass == .cellular || environment.networkClass == .constrained
             if hasAlternateSource {
-                return environment.networkClass == .constrained ? 2.0 : 1.4
+                if snapshot.isStartupPending,
+                    !environment.isLowPowerModeEnabled,
+                    !environment.isThermallyConstrained
+                {
+                    switch environment.networkClass {
+                    case .wifi, .unknown: return 0.85
+                    case .cellular: return 1.35
+                    case .constrained: return 2.2
+                    }
+                }
+                return isCellularOrConstrained ? 2.2 : 1.5
             }
-            return environment.networkClass == .constrained ? 2.8 : 2.2
+            return isCellularOrConstrained ? 2.8 : 2.0
         }
         let largeBoost: TimeInterval = rangeLength > 3_000_000 ? 0.3 : 0
         if hasAlternateSource {
@@ -232,11 +248,23 @@ nonisolated final class HLSTransferPaceMeter: @unchecked Sendable {
         hasAlternateSource: Bool,
         environment: PlaybackEnvironment
     ) -> Bool {
+        let baselineRate = self.snapshot().connectionBytesPerSecond
+        // Only abort early at 0.45s on Wi-Fi startup when we have proof the link is fast
+        // (>= 1.5 MB/s) so high-RTT or transiently slow networks don't thrash across mirrors.
+        let hasFastWiFiBaseline = baselineRate >= 1_500_000
+        let minimumElapsed: TimeInterval
+        if snapshot.isStartupPending && environment.networkClass == .wifi && hasFastWiFiBaseline {
+            minimumElapsed = 0.45
+        } else if environment.networkClass == .cellular {
+            minimumElapsed = 1.5
+        } else {
+            minimumElapsed = 1.0
+        }
         guard hasAlternateSource,
             !environment.isLowPowerModeEnabled,
             !environment.isThermallyConstrained,
             environment.networkClass != .constrained,
-            elapsedSeconds >= 1.0,
+            elapsedSeconds >= minimumElapsed,
             receivedBytes > 0
         else { return false }
 
@@ -253,7 +281,6 @@ nonisolated final class HLSTransferPaceMeter: @unchecked Sendable {
             return false
         }
 
-        let baselineRate = self.snapshot().connectionBytesPerSecond
         if baselineRate > 0 {
             return currentRate < baselineRate * Self.slowdownPaceRatio
         }
@@ -319,6 +346,8 @@ nonisolated final class HLSRequestPriorityScheduler: @unchecked Sendable {
         var activeAudio = 0
         var nextSequence: UInt64 = 0
         var waiters: [Waiter] = []
+        var pendingAcquireIDs = Set<UUID>()
+        var cancelledBeforeEnqueue = Set<UUID>()
     }
 
     static let shared = HLSRequestPriorityScheduler(
@@ -365,13 +394,21 @@ nonisolated final class HLSRequestPriorityScheduler: @unchecked Sendable {
     private func acquire(priority: PriorityClass, isAudio: Bool, deadlineSeconds: Double) async throws {
         try Task.checkCancellation()
         let waiterID = UUID()
+        lock.withLock { state in
+            state.pendingAcquireIDs.insert(waiterID)
+        }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let shouldResumeImmediately = lock.withLock { state -> Bool in
+                enum Decision { case granted, cancelled, queued }
+                let decision = lock.withLock { state -> Decision in
+                    state.pendingAcquireIDs.remove(waiterID)
+                    if state.cancelledBeforeEnqueue.remove(waiterID) != nil || Task.isCancelled {
+                        return .cancelled
+                    }
                     let hasHigherPriorityWaiter = state.waiters.contains { $0.priority < priority }
                     if !hasHigherPriorityWaiter && canStartLocked(priority: priority, isAudio: isAudio, state: state) {
                         recordStartLocked(priority: priority, isAudio: isAudio, state: &state)
-                        return true
+                        return .granted
                     }
                     state.nextSequence &+= 1
                     state.waiters.append(
@@ -383,20 +420,28 @@ nonisolated final class HLSRequestPriorityScheduler: @unchecked Sendable {
                             enqueuedAt: CACurrentMediaTime(),
                             sequence: state.nextSequence,
                             continuation: continuation))
-                    return false
+                    return .queued
                 }
-                if shouldResumeImmediately {
+                switch decision {
+                case .granted:
                     continuation.resume()
+                case .cancelled:
+                    continuation.resume(throwing: CancellationError())
+                case .queued:
+                    break
                 }
             }
         } onCancel: {
             let cancelled = lock.withLock { state -> (CheckedContinuation<Void, Error>?, [CheckedContinuation<Void, Error>]) in
-                guard let index = state.waiters.firstIndex(where: { $0.id == waiterID }) else {
-                    return (nil, [])
+                if let index = state.waiters.firstIndex(where: { $0.id == waiterID }) {
+                    let waiter = state.waiters.remove(at: index)
+                    let granted = drainLocked(&state)
+                    return (waiter.continuation, granted)
                 }
-                let waiter = state.waiters.remove(at: index)
-                let granted = drainLocked(&state)
-                return (waiter.continuation, granted)
+                if state.pendingAcquireIDs.contains(waiterID) {
+                    state.cancelledBeforeEnqueue.insert(waiterID)
+                }
+                return (nil, [])
             }
             cancelled.0?.resume(throwing: CancellationError())
             for continuation in cancelled.1 {
@@ -550,8 +595,10 @@ nonisolated enum HLSParallelChunkPolicy {
         case .wifi, .unknown:
             let isSingleStreamThrottled =
                 measuredRate > 0 && measuredRate < max(requiredBytesPerSecond * 1.8, 2_500_000.0)
+            let startupParallelThreshold =
+                snapshot.isStartupPending ? minimumParallelRangeBytes : highBitrateSegmentThresholdBytes
             let isHighBitrateUnderTightDeadline =
-                range.length >= highBitrateSegmentThresholdBytes
+                range.length >= startupParallelThreshold
                 && sourceURLCount >= 2
                 && snapshot.effectiveDeadlineSeconds <= 10.0
                 && (measuredRate == 0 || measuredRate < 6_000_000.0)

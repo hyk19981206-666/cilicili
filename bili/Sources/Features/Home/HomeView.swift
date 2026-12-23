@@ -267,6 +267,7 @@ struct HomeView: View {
     @Environment(\.visibleHomePageOptions) private var visibleHomePageOptions
     @Environment(\.defaultHomePageOption) private var defaultHomePageOption
     @Environment(\.usesDuoVerticalBar) private var usesDuoVerticalBar
+    @Environment(\.isDuoUnfoldedInnerDisplay) private var isDuoUnfoldedInnerDisplay
     let launchConfiguration: HomeFeedLaunchConfiguration
     let actionStore: HomeFeedScreenActionStore
     @ObservedObject private var viewModel: HomeViewModel
@@ -293,6 +294,10 @@ struct HomeView: View {
             case .feed: .feed(viewModel.mode)
             }
         let hiddenTabs = hiddenRootMenuPages ?? AppTab.hiddenDefaultRootPages(visibleTabs: visibleRootTabs)
+        let usesDuoVerticalInnerOverlay = HomeTopBarLayoutPolicy.usesDuoVerticalInnerOverlayPageSwitcher(
+            isDuoUnfoldedInnerDisplay: isDuoUnfoldedInnerDisplay, usesDuoVerticalBar: usesDuoVerticalBar)
+        let duoOverlayMenuOptions = HomePageOption.homeMenuOptions(
+            from: visibleHomePageOptions, allowsPortraitStream: launchConfiguration.onOpenPortraitStream != nil)
         Group {
             switch pageSelection {
             case .live:
@@ -307,9 +312,38 @@ struct HomeView: View {
                     launchConfiguration: launchConfiguration)
             }
         }.environment(\.feedChromeTitleState, titleState).contentMargins(.top, 12, for: .scrollContent)
-            .safeAreaPadding(.top, usesDuoVerticalBar ? RootFloatingFeedTitleLayout.inlineTopSafeAreaPadding : 0)
+            .safeAreaPadding(
+                .top,
+                (usesDuoVerticalBar && !usesDuoVerticalInnerOverlay)
+                    ? RootFloatingFeedTitleLayout.inlineTopSafeAreaPadding : 0
+            )
+            .safeAreaBar(edge: .top, spacing: 0) {
+                if usesDuoVerticalInnerOverlay {
+                    ZStack {
+                        HStack {
+                            HomeTopBarProfileToolbarButton(actions: topBarActions, usesVerticalBar: false)
+                                .frame(
+                                    width: HomeTopBarAvatarLayoutPolicy.glassDiameter,
+                                    height: HomeTopBarAvatarLayoutPolicy.glassDiameter)
+                                .biliGlassEffect(interactive: true, in: Circle())
+                            Spacer()
+                        }
+                        .padding(.leading, 16)
+                        if duoOverlayMenuOptions.count > 1 {
+                            HomePadPageSwitcherToolbarControl(
+                                selection: activeSelection, menuOptions: duoOverlayMenuOptions,
+                                wrapsInGlassCapsule: true,
+                                onSelect: selectPage,
+                                onOpenPortraitStream: launchConfiguration.onOpenPortraitStream)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: HomeTopBarAvatarLayoutPolicy.glassDiameter)
+                    .padding(.top, 4)
+                    .padding(.bottom, 4)
+                }
+            }
             .overlay(alignment: .topLeading) {
-                if usesDuoVerticalBar {
+                if usesDuoVerticalBar && !usesDuoVerticalInnerOverlay {
                     HomeTitleSwitcherMenu(
                         selection: activeSelection, titleState: titleState, hiddenTabs: hiddenTabs,
                         visibleOptions: visibleHomePageOptions,
@@ -325,6 +359,7 @@ struct HomeView: View {
                     actions: topBarActions, liveViewModel: pageSelection == .live ? liveFeedHolder.viewModel : nil,
                     dailyPicksViewModel: pageSelection == .dailyPicks ? dailyPicksHolder.viewModel : nil,
                     usesDuoVerticalBar: usesDuoVerticalBar,
+                    isDuoUnfoldedInnerDisplay: isDuoUnfoldedInnerDisplay,
                     onRefreshLive: { Task { await liveFeedHolder.refresh() } }, onSelect: selectPage,
                     onOpenPortraitStream: launchConfiguration.onOpenPortraitStream)
             }.toolbarVisibility(.visible, for: .navigationBar).onChange(of: pageSelection) { _, _ in titleState.reset()
@@ -355,6 +390,7 @@ struct HomeFeedScreenContent: View {
     @Environment(\.openVideoOwnerRouteAction) private var openVideoOwnerRoute
     @Environment(\.restrictsHomeFeedLayoutToAdaptiveGrid) private var restrictsHomeFeedLayoutToAdaptiveGrid
     @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
+    @Environment(\.padGridColumnDensity) private var padGridColumnDensity
     @StateObject private var runtimeSettings = HomeRuntimeSettingsStore()
     @ObservedObject var viewModel: HomeViewModel
     @Binding var detailPath: NavigationPath
@@ -371,29 +407,41 @@ struct HomeFeedScreenContent: View {
         }
     }
     private var preloadContext: HomeFeedPreloadContext {
-        let store = dependencies.libraryStore
-        return HomeFeedPreloadContext(
-            api: dependencies.api, preferredQuality: store.effectivePreferredVideoQuality,
-            cdnPreference: store.effectivePlaybackCDNPreference)
+        HomeFeedPreloadContext.current(from: dependencies)
     }
     private var contentActions: HomeFeedContentActions {
-        let context = preloadContext
+        let dependencies = self.dependencies
         let feedVideoSelect: ((VideoItem) -> Void)? = launchConfiguration.onFeedVideoSelect.map { select in
-            { [viewModel] video in select(video, viewModel.mode) }
+            { [viewModel, actionStore, dependencies] video in
+                actionStore.preload.pauseVisiblePreload()
+                actionStore.preload.beginPressedPreloadIfNeeded(
+                    for: video, context: HomeFeedPreloadContext.current(from: dependencies),
+                    startsStandbyPrewarm: false)
+                viewModel.recordRecommendClick(video)
+                select(video, viewModel.mode)
+            }
         }
         return HomeFeedContentActions(
             onVideoSelect: feedVideoSelect ?? launchConfiguration.onVideoSelect,
             onVideoTap: { video in
-                actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: context)
+                actionStore.preload.pauseVisiblePreload()
+                actionStore.preload.beginPressedPreloadIfNeeded(
+                    for: video, context: HomeFeedPreloadContext.current(from: dependencies),
+                    startsStandbyPrewarm: false)
                 viewModel.recordRecommendClick(video)
                 actionStore.mode.openDetail(
                     for: video, onVideoSelect: launchConfiguration.onVideoSelect,
                     appendDetailPath: { detailPath.append($0) })
-            }, onVideoPress: { video in actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: context) },
+            }, onVideoPress: { video in
+                actionStore.preload.beginPressedPreloadIfNeeded(
+                    for: video, context: HomeFeedPreloadContext.current(from: dependencies))
+            },
             onCardAppear: { video, index in
                 viewModel.recordRecommendExposure(video, index: index)
                 viewModel.scheduleImageLookahead(visibleIndex: index)
-                actionStore.preload.recordVisibleCard(video, index: index, context: context)
+                actionStore.preload.recordVisibleCard(
+                    video, index: index, allVideos: viewModel.videos,
+                    context: HomeFeedPreloadContext.current(from: dependencies))
             }, onCardDisappear: { video in actionStore.preload.recordCardDisappearance(video) },
             onLoadMore: { video in await viewModel.loadMoreIfNeeded(current: video) },
             onRetryLoadMore: { await viewModel.retryLoadMore() },
@@ -423,7 +471,8 @@ struct HomeFeedScreenContent: View {
     var body: some View {
         let layout = effectiveLayout
         let metrics = viewportState.layoutMetrics(
-            for: layout, horizontalSizeClass: horizontalSizeClass, coverAspectRatio: videoCoverAspectRatio)
+            for: layout, horizontalSizeClass: horizontalSizeClass, coverAspectRatio: videoCoverAspectRatio,
+            padGridColumnDensity: padGridColumnDensity)
         let prefetchProfile = HomeFeedCoverPrefetchProfile.make(
             layout: layout, metrics: metrics, displayScale: displayScale)
         HomeFeedScrollView(
@@ -449,6 +498,7 @@ struct HomeFeedScreenContent: View {
                 appendDetailPath: { detailPath.append($0) })
         }.navigationBarTitleDisplayMode(.inline).onAppear {
             StageOneBaselineMetricsStore.shared.markHomeFirstInteractive()
+            actionStore.preload.resumeVisiblePreloadIfNeeded(context: preloadContext)
         }
     }
     private var topBannerOverlay: some View {

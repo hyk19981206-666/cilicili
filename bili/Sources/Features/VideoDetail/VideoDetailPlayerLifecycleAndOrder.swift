@@ -216,6 +216,7 @@ extension VideoDetailViewModel {
             previousPlayer?.stop(reason: .replacedByAnotherPlayer)
             clearPlaybackTransitionPlayer()
         }
+        let previousPlayerIdentity = stablePlayerIdentity
         stablePlayerIdentity = identity
         stablePlayerErrorCancellable = nil
         stablePlayerFirstFrameCancellable = nil
@@ -224,7 +225,22 @@ extension VideoDetailViewModel {
         var signpostMessage = "bvid=\(detail.bvid) creating"
         defer { PlayerMetricsLog.endSignpostedInterval("PlayerCreate", signpostState, message: signpostMessage) }
         recordHLSVideoVariantPlan(startupVariant: variant, alternateVideoRenditions: [])
-        let playerViewModel = makeStablePlayerViewModel(
+        let isSameVideoRebuild =
+            previousPlayer != nil && selectedCID.map { previousPlayerIdentity?.hasPrefix("\($0)-") == true } == true
+        let adoptedStandbyPlayer: PlayerStateViewModel? = {
+            if isSameVideoRebuild { return nil }
+            guard playbackContentMode == .video, resumeTime <= 0.25, playbackHandoffSource == nil,
+                !preservesPreviousPlayerUntilFirstFrame, let cid = selectedCID
+            else {
+                VideoPlaybackStandbyPool.shared.clearIfHolding(
+                    bvid: detail.bvid, cid: selectedCID, reason: "incompatibleAdoption")
+                return nil
+            }
+            return VideoPlaybackStandbyPool.shared.consume(
+                bvid: detail.bvid, cid: cid, variant: variant,
+                cdnPreference: libraryStore.effectivePlaybackCDNPreference)
+        }()
+        let playerViewModel = adoptedStandbyPlayer ?? makeStablePlayerViewModel(
             variant: variant, alternateVideoRenditions: [], resumeTime: resumeTime)
         guard !isPlaybackInvalidatedForNavigation else {
             playerViewModel.stop(reason: .navigation)
@@ -232,13 +248,14 @@ extension VideoDetailViewModel {
         }
         installStablePlayerViewModel(
             playerViewModel, variant: variant, resumeCandidate: resumeCandidate, resumeTime: resumeTime,
-            playbackRate: playbackRate, shouldAutoplay: shouldAutoplay, playbackHandoffSource: playbackHandoffSource)
-        signpostMessage = "bvid=\(detail.bvid) ready autoplay=\(shouldAutoplay)"
+            playbackRate: playbackRate, shouldAutoplay: shouldAutoplay, playbackHandoffSource: playbackHandoffSource,
+            adoptedFromStandby: adoptedStandbyPlayer != nil)
+        signpostMessage = "bvid=\(detail.bvid) ready autoplay=\(shouldAutoplay) standby=\(adoptedStandbyPlayer != nil)"
     }
     func installStablePlayerViewModel(
         _ playerViewModel: PlayerStateViewModel, variant: PlayVariant, resumeCandidate: PlaybackResumeCandidate,
         resumeTime: TimeInterval, playbackRate: BiliPlaybackRate, shouldAutoplay: Bool,
-        playbackHandoffSource: PlayerStateViewModel?
+        playbackHandoffSource: PlayerStateViewModel?, adoptedFromStandby: Bool = false
     ) {
         guard !isPlaybackInvalidatedForNavigation else {
             playerViewModel.stop(reason: .navigation)
@@ -261,7 +278,7 @@ extension VideoDetailViewModel {
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
         PlayerMetricsLog.record(
             .playerCreated, metricsID: detail.bvid, title: detail.title,
-            message: "\(variant.title) · CDN \(cdnPreference.title)")
+            message: "\(variant.title) · CDN \(cdnPreference.title)\(adoptedFromStandby ? " · standby=hit" : "")")
         if let host = variant.videoURL?.host ?? variant.audioURL?.host {
             PlayerMetricsLog.record(
                 .network, metricsID: detail.bvid, title: detail.title,
@@ -271,7 +288,9 @@ extension VideoDetailViewModel {
         observeFirstFrameMetrics(playerViewModel, variant: variant, resumeCandidate: resumeCandidate)
         applySponsorBlockSegmentsToPlayer()
         scheduleSponsorBlockSegmentsAfterFirstFrame()
-        if shouldAutoplay {
+        if adoptedFromStandby {
+            playerViewModel.promoteFromStandbyPrewarm(shouldAutoplay: shouldAutoplay, playbackRate: playbackRate)
+        } else if shouldAutoplay {
             if let playbackHandoffSource {
                 playerViewModel.startSeamlessPlaybackHandoff(from: playbackHandoffSource)
             } else {
@@ -615,6 +634,10 @@ extension VideoDetailViewModel {
         }
         isPlaybackTerminatedForNavigation = true
         isPlaybackInvalidatedForNavigation = true
+        let exitingBVID = detail.bvid
+        if !exitingBVID.isEmpty {
+            Task { await VideoPreloadCenter.shared.releasePlaybackPriority(for: exitingBVID) }
+        }
         if isAwaitingRelatedVideoReturnPlayback {
             stablePlayerViewModel?.stopPictureInPictureIfNeeded()
             stablePlayerViewModel?.pauseForNavigation()
@@ -967,6 +990,10 @@ extension VideoDetailViewModel {
                 self.sponsorBlockRemoteSegments = []
                 self.recomputeAndApplySponsorBlockSegments(preservesSkippedIDs: true)
             } else {
+                let remoteDelay: UInt64 =
+                    PlaybackEnvironment.current.shouldPreferConservativePlayback ? 300_000_000 : 150_000_000
+                try? await Task.sleep(nanoseconds: remoteDelay)
+                guard isStillCurrent() else { return }
                 do {
                     let remote = try await self.sponsorBlockService.fetchSkipSegments(
                         bvid: bvid, cid: cid, categories: config.sortedEnabledCategoryRawValues,

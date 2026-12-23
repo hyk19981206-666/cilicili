@@ -53,6 +53,7 @@ nonisolated enum LiveFeedCardPresentationPolicy {
 struct LiveFeedScreenContent: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.padGridColumnDensity) private var padGridColumnDensity
     @EnvironmentObject private var dependencies: AppDependencies
     @ObservedObject var holder: LiveViewModelHolder
     var showsNativeToolbar = false
@@ -63,7 +64,8 @@ struct LiveFeedScreenContent: View {
         } else {
             GeometryReader { proxy in
                 let metrics = liveFeedGridMetrics(
-                    size: AdaptiveLayoutPolicy.safeContentSize(for: proxy), horizontalSizeClass: horizontalSizeClass)
+                    size: AdaptiveLayoutPolicy.safeContentSize(for: proxy), horizontalSizeClass: horizontalSizeClass,
+                    padGridColumnDensity: padGridColumnDensity)
                 let columnCount = LiveFeedCategoryPresentation.effectiveColumnCount(
                     baseColumnCount: metrics.columnCount, isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
                 ScrollView {
@@ -77,14 +79,17 @@ struct LiveFeedScreenContent: View {
     }
 }
 
-private func liveFeedGridMetrics(size: CGSize, horizontalSizeClass: UserInterfaceSizeClass?) -> (
+private func liveFeedGridMetrics(
+    size: CGSize, horizontalSizeClass: UserInterfaceSizeClass?,
+    padGridColumnDensity: PadGridColumnDensity = .defaultValue
+) -> (
     inset: CGFloat, columnCount: Int) {
     guard size.width > 0 else { return (LibraryStore.standardPageHorizontalInset, 2) }
     let inset = AdaptiveLayoutPolicy.horizontalInset(
         for: size.width, horizontalSizeClass: horizontalSizeClass, containerHeight: size.height, adaptiveEnabled: true)
     let columns = AdaptiveLayoutPolicy.feedGridColumnCount(
         containerWidth: size.width, containerHeight: size.height, horizontalSizeClass: horizontalSizeClass,
-        horizontalInset: inset, columnSpacing: 12, adaptiveEnabled: true)
+        horizontalInset: inset, columnSpacing: 12, adaptiveEnabled: true, padGridColumnDensity: padGridColumnDensity)
     return (inset, columns)
 }
 
@@ -104,6 +109,7 @@ struct LiveFeedView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.feedChromeTitleState) private var titleState
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.padGridColumnDensity) private var padGridColumnDensity
     @ObservedObject var viewModel: LiveViewModel
     var showsNativeToolbar = true
     var followedViewModel: LiveViewModel?
@@ -111,7 +117,8 @@ struct LiveFeedView: View {
     @State private var containerSize: CGSize = .zero
     @State private var trailingChromeClearance: CGFloat = 0
     private var gridMetrics: (inset: CGFloat, columnCount: Int) {
-        let base = liveFeedGridMetrics(size: containerSize, horizontalSizeClass: horizontalSizeClass)
+        let base = liveFeedGridMetrics(
+            size: containerSize, horizontalSizeClass: horizontalSizeClass, padGridColumnDensity: padGridColumnDensity)
         return (
             base.inset,
             LiveFeedCategoryPresentation.effectiveColumnCount(
@@ -310,12 +317,16 @@ private struct LiveRefreshToolbarButton: View {
 
 private struct LiveCardPressButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var onPressBegan: (() -> Void)? = nil
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.93 : 1)
             .scaleEffect((!reduceMotion && configuration.isPressed) ? 0.985 : 1)
             .animation(reduceMotion ? nil : .smooth(duration: 0.12), value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { _, isPressed in
+                if isPressed { onPressBegan?() }
+            }
     }
 }
 
@@ -370,6 +381,7 @@ private struct LiveRoomCardContextMenu: ViewModifier {
 
 private struct LiveFeedContent: View {
     @Environment(\.openLiveRoomAction) private var openLiveRoom
+    @Environment(\.prewarmLiveRoomAction) private var prewarmLiveRoom
     @ObservedObject var viewModel: LiveViewModel
     let columnCount: Int
     private var columns: [GridItem] { Array(repeating: GridItem(.flexible(), spacing: 12), count: max(columnCount, 1)) }
@@ -392,17 +404,18 @@ private struct LiveFeedContent: View {
         }
     }
     @ViewBuilder private func roomLink(for room: LiveRoom) -> some View {
+        let pressStyle = LiveCardPressButtonStyle(onPressBegan: { prewarmLiveRoom?(room) })
         if let openLiveRoom {
             Button {
                 openLiveRoom(room)
             } label: {
                 LiveRoomCard(room: room)
-            }.buttonStyle(LiveCardPressButtonStyle())
+            }.buttonStyle(pressStyle)
                 .modifier(LiveRoomCardContextMenu(room: room))
                 .accessibilityIdentifier("live.feed.card.\(room.id)")
         } else {
             NavigationLink(value: room) { LiveRoomCard(room: room) }
-                .buttonStyle(LiveCardPressButtonStyle())
+                .buttonStyle(pressStyle)
                 .modifier(LiveRoomCardContextMenu(room: room))
                 .accessibilityIdentifier("live.feed.card.\(room.id)")
         }

@@ -226,7 +226,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var accountFavoriteChangeRevision = 0
     @Published private(set) var accountWatchLaterChangeRevision = 0
     @Published private(set) var dynamicCommentHitAreaVisualizationExperimentEnabled = false
-    static let defaultShowsVideoDetailActionCounts = false
+    static let defaultShowsVideoDetailActionCounts = true
     @Published private(set) var videoDetailActionButtonStyle: VideoDetailActionButtonStyle = .plain
     @Published private(set) var showsVideoDetailActionCounts: Bool = defaultShowsVideoDetailActionCounts
     @Published private(set) var minimizesTabBarOnScroll = true
@@ -241,6 +241,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var showsVideoCoverDurationBadges = VideoCoverDurationBadgeSettings.defaultIsEnabled
     @Published private(set) var showsVideoCoverStats = false
     @Published private(set) var videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
+    @Published private(set) var padGridColumnDensity: PadGridColumnDensity = .defaultValue
     @Published private(set) var remoteImageDiagnosticsEnabled = RemoteImageDiagnosticsSettings.defaultIsEnabled
     @Published private(set) var force120HzScrollingEnabled = false
     @Published private(set) var visibleRootTabs: [AppTab] = AppTab.defaultVisibleTabs
@@ -852,6 +853,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         showsVideoCoverStats = userDefaults.bool(forKey: VideoCoverStatsSettings.storageKey)
         videoCoverAspectRatio = VideoCoverAspectRatio.normalized(
             userDefaults.string(forKey: VideoCoverAspectRatio.storageKey))
+        padGridColumnDensity = PadGridColumnDensity.normalized(
+            userDefaults.string(forKey: PadGridColumnDensity.storageKey))
         remoteImageDiagnosticsEnabled = readBool(
             Self.remoteImageDiagnosticsEnabledKey, default: RemoteImageDiagnosticsSettings.defaultIsEnabled)
         force120HzScrollingEnabled = readBool(Self.force120HzScrollingEnabledKey, default: false)
@@ -1603,6 +1606,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     func setVideoCoverAspectRatio(_ aspectRatio: VideoCoverAspectRatio) {
         storeRaw(\.videoCoverAspectRatio, aspectRatio, key: VideoCoverAspectRatio.storageKey)
     }
+    func setPadGridColumnDensity(_ density: PadGridColumnDensity) {
+        storeRaw(\.padGridColumnDensity, density, key: PadGridColumnDensity.storageKey)
+    }
     func setRemoteImageDiagnosticsEnabled(_ isEnabled: Bool) {
         remoteImageDiagnosticsEnabled = isEnabled
         RemoteImageDiagnosticsSettings.setEnabled(isEnabled, in: userDefaults)
@@ -1632,8 +1638,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
                 let predecessorIndex = tabs[..<searchIndex].lastIndex { existing in
                     existing != .search && (canonicalOrder.firstIndex(of: existing) ?? .max) < targetIndex
                 }
-                let insertionIndex = min(searchIndex, (predecessorIndex ?? 0) + 1)
-                tabs.insert(tab, at: max(1, insertionIndex))
+                let insertionIndex = min(searchIndex, predecessorIndex.map { $0 + 1 } ?? 0)
+                tabs.insert(tab, at: insertionIndex)
             }
         } else {
             guard tabs.contains(tab), tabs.count > 1 else { return }
@@ -1642,10 +1648,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         setVisibleRootTabs(tabs)
     }
     func moveReorderableRootTabs(fromOffsets: IndexSet, toOffset: Int) {
-        var middle = visibleRootTabs.filter(\.canReorderInRootTabBar)
-        middle.move(fromOffsets: fromOffsets, toOffset: toOffset)
-        var updated: [AppTab] = [.home]
-        updated.append(contentsOf: middle)
+        var updated = visibleRootTabs.filter(\.canReorderInRootTabBar)
+        updated.move(fromOffsets: fromOffsets, toOffset: toOffset)
         if visibleRootTabs.contains(.search) { updated.append(.search) }
         setVisibleRootTabs(updated)
     }

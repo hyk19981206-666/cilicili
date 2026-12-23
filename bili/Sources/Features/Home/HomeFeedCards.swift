@@ -174,13 +174,23 @@ struct HomeFeedContentActions {
 struct PressPreloadButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let onPress: () -> Void
-    init(onPress: @escaping () -> Void) { self.onPress = onPress }
+    var onRelease: (() -> Void)? = nil
+    init(onPress: @escaping () -> Void, onRelease: (() -> Void)? = nil) {
+        self.onPress = onPress
+        self.onRelease = onRelease
+    }
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.contentShape(Rectangle()).opacity(configuration.isPressed ? 0.94 : 1).scaleEffect(
             (!reduceMotion && configuration.isPressed) ? 0.985 : 1
         ).animation(reduceMotion ? nil : .smooth(duration: 0.12), value: configuration.isPressed).onChange(
             of: configuration.isPressed
-        ) { _, isPressed in if isPressed { onPress() } }
+        ) { wasPressed, isPressed in
+            if isPressed {
+                onPress()
+            } else if wasPressed {
+                onRelease?()
+            }
+        }
     }
 }
 
@@ -189,12 +199,23 @@ extension View {
         -> some View
     { if shouldAttachTask { task(id: id) { await action() } } else { self } }
     fileprivate func homeFeedCardLifecycle(
-        cell: HomeVideoCellModel, loadMoreTriggerCellID: String?, actions: HomeFeedContentActions
+        cell: HomeVideoCellModel, isLoadMoreTrigger: Bool, actions: HomeFeedContentActions
     ) -> some View {
         onAppear { actions.onCardAppear(cell.video, cell.index) }.onDisappear { actions.onCardDisappear(cell.video) }
-            .homeLoadMoreTask(if: cell.id == loadMoreTriggerCellID, id: cell.id) {
+            .homeLoadMoreTask(if: isLoadMoreTrigger, id: cell.id) {
                 await actions.onLoadMore(cell.video)
             }
+    }
+}
+
+enum HomeFeedPaginationSentinel {
+    static func triggerIDs(in cells: [HomeVideoCellModel], window: Int = HomeViewModel.paginationPrefetchWindow)
+        -> Set<String>
+    {
+        guard let last = cells.last else { return [] }
+        let safeWindow = max(1, window)
+        let sentinel = cells[max(0, cells.count - safeWindow)]
+        return sentinel.id == last.id ? [last.id] : [sentinel.id, last.id]
     }
 }
 
@@ -206,7 +227,9 @@ struct HomeFeedContentSection: View {
     var loadMoreErrorMessage: String? = nil
     let actions: HomeFeedContentActions
     var viewportHeight: CGFloat? = nil
-    private var loadMoreTriggerCellID: String? { cells.last?.id }
+    private var loadMoreTriggerCellIDs: Set<String> {
+        HomeFeedPaginationSentinel.triggerIDs(in: cells, window: HomeViewModel.paginationPrefetchWindow)
+    }
     private var visibleLastSeenMarkerIndex: Int? {
         guard let lastSeenMarkerIndex, lastSeenMarkerIndex > 0, lastSeenMarkerIndex < cells.count else { return nil }
         return lastSeenMarkerIndex
@@ -215,13 +238,14 @@ struct HomeFeedContentSection: View {
         if cells.isEmpty {
             HomeFeedSkeletonSection(metrics: metrics, viewportHeight: viewportHeight)
         } else if metrics.mode.isDoubleColumn {
+            let triggerIDs = loadMoreTriggerCellIDs
             LazyVGrid(columns: metrics.feedColumns, spacing: metrics.feedSpacing) {
                 ForEach(cells) { cell in
                     if visibleLastSeenMarkerIndex == cell.index {
                         HomeFeedLastSeenMarkerCard(metrics: metrics, action: actions.onRefreshFromLastSeenMarker)
                     }
                     HomeFeedDoubleColumnCard(
-                        metrics: metrics, cell: cell, loadMoreTriggerCellID: loadMoreTriggerCellID, actions: actions
+                        metrics: metrics, cell: cell, isLoadMoreTrigger: triggerIDs.contains(cell.id), actions: actions
                     ).equatable()
                 }
                 if isLoadingMore {
@@ -257,6 +281,7 @@ struct HomeFeedContentSection: View {
                     singleColumnGrid(cells: cells, includesLoadingMore: isLoadingMore)
                 }
             } else {
+                let triggerIDs = loadMoreTriggerCellIDs
                 LazyVStack(spacing: 0) {
                     ForEach(cells) { cell in
                         if visibleLastSeenMarkerIndex == cell.index {
@@ -265,7 +290,7 @@ struct HomeFeedContentSection: View {
                         }
                         HomeFeedSingleColumnCard(
                             metrics: metrics, cell: cell, isFirstCell: cell.id == cells.first?.id,
-                            loadMoreTriggerCellID: loadMoreTriggerCellID, actions: actions
+                            isLoadMoreTrigger: triggerIDs.contains(cell.id), actions: actions
                         ).equatable()
                     }
                     if isLoadingMore {
@@ -281,11 +306,12 @@ struct HomeFeedContentSection: View {
         ).padding(.top, 0).padding(.bottom, 18)
     }
     private func singleColumnGrid(cells gridCells: [HomeVideoCellModel], includesLoadingMore: Bool) -> some View {
-        LazyVGrid(columns: metrics.singleColumnColumns, alignment: .leading, spacing: metrics.singleColumnGridSpacing) {
+        let triggerIDs = loadMoreTriggerCellIDs
+        return LazyVGrid(columns: metrics.singleColumnColumns, alignment: .leading, spacing: metrics.singleColumnGridSpacing) {
             ForEach(gridCells) { cell in
                 HomeFeedSingleColumnCard(
                     metrics: metrics, cell: cell, isFirstCell: cell.id == cells.first?.id,
-                    loadMoreTriggerCellID: loadMoreTriggerCellID, actions: actions
+                    isLoadMoreTrigger: triggerIDs.contains(cell.id), actions: actions
                 ).equatable()
             }
             if includesLoadingMore {
@@ -304,11 +330,11 @@ private struct HomeFeedSingleColumnCard: View, Equatable {
     let metrics: HomeFeedLayoutMetrics
     let cell: HomeVideoCellModel
     let isFirstCell: Bool
-    let loadMoreTriggerCellID: String?
+    let isLoadMoreTrigger: Bool
     let actions: HomeFeedContentActions
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.metrics == rhs.metrics && lhs.cell == rhs.cell && lhs.isFirstCell == rhs.isFirstCell
-            && (lhs.cell.id == lhs.loadMoreTriggerCellID) == (rhs.cell.id == rhs.loadMoreTriggerCellID)
+            && lhs.isLoadMoreTrigger == rhs.isLoadMoreTrigger
             && lhs.actions.cardMenuActions?.canAddWatchLater == rhs.actions.cardMenuActions?.canAddWatchLater
             && lhs.actions.recommendationFeedback?.isBusy == rhs.actions.recommendationFeedback?.isBusy
     }
@@ -316,24 +342,24 @@ private struct HomeFeedSingleColumnCard: View, Equatable {
         HomeFeedVideoCardButton(metrics: metrics, video: cell.video, display: cell.display, actions: actions).padding(
             .top, metrics.mode == .borderedSingleColumn ? 6 : (isFirstCell ? 0 : 9)
         ).padding(.bottom, metrics.mode == .borderedSingleColumn ? 6 : 14).homeFeedCardLifecycle(
-            cell: cell, loadMoreTriggerCellID: loadMoreTriggerCellID, actions: actions)
+            cell: cell, isLoadMoreTrigger: isLoadMoreTrigger, actions: actions)
     }
 }
 
 private struct HomeFeedDoubleColumnCard: View, Equatable {
     let metrics: HomeFeedLayoutMetrics
     let cell: HomeVideoCellModel
-    let loadMoreTriggerCellID: String?
+    let isLoadMoreTrigger: Bool
     let actions: HomeFeedContentActions
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.metrics == rhs.metrics && lhs.cell == rhs.cell
-            && (lhs.cell.id == lhs.loadMoreTriggerCellID) == (rhs.cell.id == rhs.loadMoreTriggerCellID)
+            && lhs.isLoadMoreTrigger == rhs.isLoadMoreTrigger
             && lhs.actions.cardMenuActions?.canAddWatchLater == rhs.actions.cardMenuActions?.canAddWatchLater
             && lhs.actions.recommendationFeedback?.isBusy == rhs.actions.recommendationFeedback?.isBusy
     }
     var body: some View {
         HomeFeedVideoCardButton(metrics: metrics, video: cell.video, display: cell.display, actions: actions)
-            .homeFeedCardLifecycle(cell: cell, loadMoreTriggerCellID: loadMoreTriggerCellID, actions: actions)
+            .homeFeedCardLifecycle(cell: cell, isLoadMoreTrigger: isLoadMoreTrigger, actions: actions)
     }
 }
 
@@ -366,13 +392,19 @@ struct HomeFeedVideoCardButton: View, Equatable {
                 onVideoSelect(video)
             } label: {
                 HomeFeedVideoCardLabel(metrics: metrics, display: display, showsRecommendReason: showsRecommendReason)
-            }.buttonStyle(PressPreloadButtonStyle { actions.onVideoPress(video) })
+            }.buttonStyle(
+                PressPreloadButtonStyle(
+                    onPress: { actions.onVideoPress(video) },
+                    onRelease: { VideoPlaybackStandbyPool.shared.scheduleAbandonedPressCleanup(forBVID: video.bvid) }))
         } else {
             Button {
                 actions.onVideoTap(video)
             } label: {
                 HomeFeedVideoCardLabel(metrics: metrics, display: display, showsRecommendReason: showsRecommendReason)
-            }.buttonStyle(PressPreloadButtonStyle { actions.onVideoPress(video) })
+            }.buttonStyle(
+                PressPreloadButtonStyle(
+                    onPress: { actions.onVideoPress(video) },
+                    onRelease: { VideoPlaybackStandbyPool.shared.scheduleAbandonedPressCleanup(forBVID: video.bvid) }))
         }
     }
 }

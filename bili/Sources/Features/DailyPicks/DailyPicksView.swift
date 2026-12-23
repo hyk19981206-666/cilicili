@@ -265,6 +265,7 @@ struct DailyPicksView: View {
     @Environment(\.restrictsHomeFeedLayoutToAdaptiveGrid) private var restrictsHomeFeedLayoutToAdaptiveGrid
     @Environment(\.rootTabScrollRequest) private var rootTabScrollRequest
     @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
+    @Environment(\.padGridColumnDensity) private var padGridColumnDensity
     @StateObject private var runtimeSettings = HomeRuntimeSettingsStore()
     @ObservedObject var viewModel: DailyPicksViewModel
     @Binding var detailPath: NavigationPath
@@ -292,34 +293,36 @@ struct DailyPicksView: View {
         viewportState.layoutMetrics(
             for: effectiveLayout,
             horizontalSizeClass: horizontalSizeClass,
-            coverAspectRatio: videoCoverAspectRatio)
+            coverAspectRatio: videoCoverAspectRatio,
+            padGridColumnDensity: padGridColumnDensity)
     }
 
     private var preloadContext: HomeFeedPreloadContext {
-        let store = dependencies.libraryStore
-        return HomeFeedPreloadContext(
-            api: dependencies.api,
-            preferredQuality: store.effectivePreferredVideoQuality,
-            cdnPreference: store.effectivePlaybackCDNPreference)
+        HomeFeedPreloadContext.current(from: dependencies)
     }
 
     private var cardActions: HomeFeedContentActions {
-        let context = preloadContext
+        let dependencies = self.dependencies
         return HomeFeedContentActions(
             onVideoSelect: launchConfiguration.onVideoSelect,
             onVideoTap: { video in
                 viewModel.markVideoOpened(video)
-                actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: context)
+                actionStore.preload.pauseVisiblePreload()
+                actionStore.preload.beginPressedPreloadIfNeeded(
+                    for: video, context: HomeFeedPreloadContext.current(from: dependencies),
+                    startsStandbyPrewarm: false)
                 actionStore.mode.openDetail(
                     for: video,
                     onVideoSelect: launchConfiguration.onVideoSelect,
                     appendDetailPath: { detailPath.append($0) })
             },
             onVideoPress: { video in
-                actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: context)
+                actionStore.preload.beginPressedPreloadIfNeeded(
+                    for: video, context: HomeFeedPreloadContext.current(from: dependencies))
             },
             onCardAppear: { video, index in
-                actionStore.preload.recordVisibleCard(video, index: index, context: context)
+                actionStore.preload.recordVisibleCard(
+                    video, index: index, context: HomeFeedPreloadContext.current(from: dependencies))
             },
             onCardDisappear: { video in
                 actionStore.preload.recordCardDisappearance(video)
