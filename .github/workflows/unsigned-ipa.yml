@@ -25,7 +25,7 @@ jobs:
   build:
     name: Build unsigned IPA
     runs-on: ${{ inputs.runner || 'macos-26' }}
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
