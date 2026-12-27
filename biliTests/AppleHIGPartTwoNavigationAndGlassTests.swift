@@ -212,4 +212,190 @@ final class AppleHIGPartTwoNavigationAndGlassTests: XCTestCase {
         XCTAssertEqual(AppTabBarIconRenderer.symbolPointSize, 22)
         XCTAssertEqual(AppTabBarIconRenderer.canvasSize, CGSize(width: 27, height: 24))
     }
+
+    @MainActor
+    func testRootTabBarHidesLabelsByDefaultAndTogglesLiveWithPersistenceAndBackup() async throws {
+        // 1. Default OFF (icon-only), UserDefaults persistence, RootRuntimeSettingsSnapshot, and backup round-trip.
+        XCTAssertFalse(LibraryStore.defaultShowsTabBarLabels)
+        let suiteName = "cc.bili.tests.tabBarLabels.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = LibraryStore(userDefaults: defaults)
+        XCTAssertFalse(store.showsTabBarLabels)
+        XCTAssertFalse(RootRuntimeSettingsSnapshot(libraryStore: store).showsTabBarLabels)
+
+        store.setShowsTabBarLabels(true)
+        XCTAssertTrue(store.showsTabBarLabels)
+        XCTAssertTrue(RootRuntimeSettingsSnapshot(libraryStore: store).showsTabBarLabels)
+
+        let reloaded = LibraryStore(userDefaults: defaults)
+        XCTAssertTrue(reloaded.showsTabBarLabels)
+
+        let archive = SettingsBackupService.exportArchive(from: defaults)
+        let importSuiteName = "cc.bili.tests.tabBarLabels.import.\(UUID().uuidString)"
+        let importDefaults = try XCTUnwrap(UserDefaults(suiteName: importSuiteName))
+        importDefaults.removePersistentDomain(forName: importSuiteName)
+        defer { importDefaults.removePersistentDomain(forName: importSuiteName) }
+        try SettingsBackupService.importArchive(archive, into: importDefaults)
+        let restored = LibraryStore(userDefaults: importDefaults)
+        XCTAssertTrue(restored.showsTabBarLabels)
+
+        // 2. Live TabView / UITabBarController icon-only rendering & in-place toggle without rebuilding controller.
+        @MainActor final class Driver: ObservableObject {
+            @Published var selected: AppTab = .home
+            @Published var showsLabels = LibraryStore.defaultShowsTabBarLabels
+        }
+        struct Harness: View {
+            @ObservedObject var driver: Driver
+            let tabs: [AppTab] = [.home, .dynamic, .mine]
+            var body: some View {
+                TabView(selection: $driver.selected) {
+                    ForEach(tabs) { tab in
+                        let icon = tab.tabBarIconImage(
+                            isSelected: driver.selected == tab, showsLabel: driver.showsLabels)
+                        Tab(value: tab) {
+                            NavigationStack {
+                                Color.clear
+                            }.tint(.pink).coordinatesRootTabBarTransitions(
+                                isDetailPresented: false, hidesRootTabBar: false, tabBarColorScheme: nil,
+                                displayedTabs: tabs, showsTabBarLabels: driver.showsLabels)
+                        } label: {
+                            if driver.showsLabels {
+                                Label {
+                                    Text(tab.title)
+                                } icon: {
+                                    Image(uiImage: icon)
+                                }
+                            } else {
+                                Image(uiImage: icon)
+                                    .accessibilityLabel(tab.title)
+                            }
+                        }
+                    }
+                }.tint(Color(uiColor: .label))
+            }
+        }
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let driver = Driver()
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: Harness(driver: driver))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        func findTabBarController(from vc: UIViewController?) -> UITabBarController? {
+            if let tbc = vc as? UITabBarController { return tbc }
+            for child in vc?.children ?? [] {
+                if let found = findTabBarController(from: child) { return found }
+            }
+            return nil
+        }
+
+        for _ in 0..<20 where findTabBarController(from: host) == nil {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let tabBarController = try XCTUnwrap(findTabBarController(from: host))
+        try await Task.sleep(for: .milliseconds(200))
+
+        // Icon-only default state: titles empty, accessibility labels preserved, enlarged 31x28 template bitmaps synced.
+        XCTAssertEqual(AppTabBarIconRenderer.iconOnlySymbolPointSize, 25)
+        XCTAssertEqual(AppTabBarIconRenderer.iconOnlyCanvasSize, CGSize(width: 31, height: 28))
+        XCTAssertEqual(tabBarController.tabs.count, 3)
+        let expectedTitles = [AppTab.home.title, AppTab.dynamic.title, AppTab.mine.title]
+        for (idx, uiTab) in tabBarController.tabs.enumerated() {
+            XCTAssertEqual(uiTab.title, "", "Icon-only mode must hide visible title for tab \(idx)")
+            XCTAssertEqual(
+                uiTab.accessibilityLabel, expectedTitles[idx],
+                "Icon-only mode must preserve VoiceOver accessibilityLabel for tab \(idx)")
+            let img = try XCTUnwrap(uiTab.image)
+            XCTAssertFalse(img.isSymbolImage)
+            XCTAssertEqual(img.size, AppTabBarIconRenderer.iconOnlyCanvasSize)
+            #if HAS_IOS27_SDK
+            if #available(iOS 27.0, *) {
+                let selImg = try XCTUnwrap(uiTab.selectedImage)
+                XCTAssertFalse(selImg.isSymbolImage)
+                XCTAssertTrue(img !== selImg)
+                XCTAssertEqual(selImg.size, AppTabBarIconRenderer.iconOnlyCanvasSize)
+            }
+            #endif
+        }
+
+        // Toggle ON in-place: same UITabBarController instance, visible titles appear and icons restore to 27x24.
+        driver.showsLabels = true
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(findTabBarController(from: host) === tabBarController)
+        for (idx, uiTab) in tabBarController.tabs.enumerated() {
+            XCTAssertEqual(uiTab.title, expectedTitles[idx])
+            XCTAssertEqual(uiTab.accessibilityLabel, expectedTitles[idx])
+            XCTAssertEqual(try XCTUnwrap(uiTab.image).size, AppTabBarIconRenderer.canvasSize)
+            #if HAS_IOS27_SDK
+            if #available(iOS 27.0, *) {
+                XCTAssertEqual(try XCTUnwrap(uiTab.selectedImage).size, AppTabBarIconRenderer.canvasSize)
+            }
+            #endif
+        }
+
+        // Toggle back OFF in-place: titles hidden again, accessibility labels preserved, icons enlarge back to 31x28.
+        driver.showsLabels = false
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(findTabBarController(from: host) === tabBarController)
+        for (idx, uiTab) in tabBarController.tabs.enumerated() {
+            XCTAssertEqual(uiTab.title, "")
+            XCTAssertEqual(uiTab.accessibilityLabel, expectedTitles[idx])
+            XCTAssertEqual(try XCTUnwrap(uiTab.image).size, AppTabBarIconRenderer.iconOnlyCanvasSize)
+            #if HAS_IOS27_SDK
+            if #available(iOS 27.0, *) {
+                XCTAssertEqual(try XCTUnwrap(uiTab.selectedImage).size, AppTabBarIconRenderer.iconOnlyCanvasSize)
+            }
+            #endif
+        }
+    }
+
+    @MainActor
+    func testBottomScrollEdgeBlurDefaultsOffAndEnablesSoftAcrossRootAndVideoDetailWithBackup() throws {
+        XCTAssertFalse(BottomScrollEdgeBlurPolicy.defaultIsEnabled)
+
+        XCTAssertFalse(BottomScrollEdgeBlurPolicy.usesSoftBottomEdgeEffect(settingEnabled: false, isPageEnabled: true))
+        XCTAssertFalse(BottomScrollEdgeBlurPolicy.usesSoftBottomEdgeEffect(settingEnabled: false, isPageEnabled: false))
+        XCTAssertTrue(BottomScrollEdgeBlurPolicy.usesSoftBottomEdgeEffect(settingEnabled: true, isPageEnabled: true))
+        XCTAssertFalse(BottomScrollEdgeBlurPolicy.usesSoftBottomEdgeEffect(settingEnabled: true, isPageEnabled: false))
+
+        XCTAssertTrue(BottomScrollEdgeBlurPolicy.isBottomEdgeEffectHidden(settingEnabled: false, isPageEnabled: true))
+        XCTAssertFalse(BottomScrollEdgeBlurPolicy.isBottomEdgeEffectHidden(settingEnabled: false, isPageEnabled: false))
+        XCTAssertFalse(BottomScrollEdgeBlurPolicy.isBottomEdgeEffectHidden(settingEnabled: true, isPageEnabled: true))
+        XCTAssertTrue(
+            BottomScrollEdgeBlurPolicy.isBottomEdgeEffectHidden(
+                settingEnabled: true, isPageEnabled: true, explicitlyHidden: true))
+
+        let suiteName = "cc.bili.tests.bottomScrollEdge.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = LibraryStore(userDefaults: defaults)
+        XCTAssertFalse(store.bottomScrollEdgeBlurEnabled)
+        XCTAssertFalse(RootRuntimeSettingsSnapshot(libraryStore: store).bottomScrollEdgeBlurEnabled)
+        let videoStore = VideoDetailRuntimeSettingsStore()
+        videoStore.bind(store)
+        XCTAssertFalse(videoStore.bottomScrollEdgeBlurEnabled)
+
+        store.setBottomScrollEdgeBlurEnabled(true)
+        XCTAssertTrue(store.bottomScrollEdgeBlurEnabled)
+        XCTAssertTrue(RootRuntimeSettingsSnapshot(libraryStore: store).bottomScrollEdgeBlurEnabled)
+        XCTAssertTrue(LibraryStore(userDefaults: defaults).bottomScrollEdgeBlurEnabled)
+
+        let archive = SettingsBackupService.exportArchive(from: defaults)
+        let importSuiteName = "cc.bili.tests.bottomScrollEdge.import.\(UUID().uuidString)"
+        let importDefaults = try XCTUnwrap(UserDefaults(suiteName: importSuiteName))
+        importDefaults.removePersistentDomain(forName: importSuiteName)
+        defer { importDefaults.removePersistentDomain(forName: importSuiteName) }
+        try SettingsBackupService.importArchive(archive, into: importDefaults)
+        XCTAssertTrue(LibraryStore(userDefaults: importDefaults).bottomScrollEdgeBlurEnabled)
+    }
 }

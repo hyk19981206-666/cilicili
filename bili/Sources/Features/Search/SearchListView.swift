@@ -1,23 +1,7 @@
 import SwiftUI
 import UIKit
 
-nonisolated private struct SearchListViewportGeometry: Equatable, Sendable {
-    let safeSize: CGSize
-    let trailingChromeClearance: CGFloat
-}
-
 private struct SearchTitleScrollSample: Equatable { let sum, insetsTop: CGFloat }
-
-nonisolated struct SearchActionFeedbackNotice: Equatable {
-    let id: UUID
-    let isSuccess: Bool
-    let message: String
-    init(isSuccess: Bool, message: String) {
-        self.id = UUID()
-        self.isSuccess = isSuccess
-        self.message = message
-    }
-}
 
 nonisolated enum SearchPresentationPolicy {
     static let minimumChipHeight: CGFloat = 44
@@ -86,7 +70,8 @@ struct SearchListView: View {
             ? AdaptiveLayoutPolicy.searchDiscoveryColumnCount(
                 containerWidth: containerSize.width, containerHeight: containerSize.height,
                 horizontalSizeClass: horizontalSizeClass, adaptiveEnabled: true,
-                padGridColumnDensity: padGridColumnDensity) : 2
+                padGridColumnDensity: padGridColumnDensity,
+                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom) : 2
         return SearchPresentationPolicy.effectiveColumnCount(
             baseColumnCount: base, isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
     }
@@ -95,7 +80,8 @@ struct SearchListView: View {
             containerSize.width > 0
             ? AdaptiveLayoutPolicy.listCardColumnCount(
                 containerWidth: containerSize.width, containerHeight: containerSize.height,
-                horizontalSizeClass: horizontalSizeClass, adaptiveEnabled: true) : 1
+                horizontalSizeClass: horizontalSizeClass, adaptiveEnabled: true,
+                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom) : 1
         return SearchPresentationPolicy.effectiveColumnCount(
             baseColumnCount: base, isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
     }
@@ -125,11 +111,7 @@ struct SearchListView: View {
                 maxWidth: AdaptiveLayoutPolicy.searchResultsMaxWidth, horizontalInset: horizontalInset,
                 trailingChromeClearance: trailingChromeClearance
             ).padding(.bottom, 18)
-        }.onGeometryChange(for: SearchListViewportGeometry.self) { geometry in
-            SearchListViewportGeometry(
-                safeSize: AdaptiveLayoutPolicy.safeContentSize(for: geometry),
-                trailingChromeClearance: AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: geometry))
-        } action: { _, geometry in
+        }.onAdaptiveViewportChange(.grid) { geometry in
             let rounded = CGSize(width: geometry.safeSize.width, height: geometry.safeSize.height.rounded(.down))
             if abs(rounded.width - containerSize.width) > 0.5 || abs(rounded.height - containerSize.height) > 0.5 {
                 containerSize = rounded
@@ -162,38 +144,10 @@ struct SearchListView: View {
         ).scrollDismissesKeyboard(.immediately).scrollBounceBehavior(.always, axes: .vertical)
             .defersRemoteImageLoadsDuringFastScroll().duoCoverFullWidthContainer().background(Color(.systemGroupedBackground))
             .nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false)
-            .overlay(alignment: .top) {
-                if let notice = actionNotice {
-                    Button {
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { actionNotice = nil }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: notice.isSuccess ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                .foregroundStyle(notice.isSuccess ? Color.green : Color.orange)
-                                .accessibilityHidden(true)
-                            Text(notice.message).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
-                                .lineLimit(2)
-                        }.padding(.horizontal, 14).padding(.vertical, 10)
-                            .frame(minHeight: SearchPresentationPolicy.minimumChipHeight)
-                            .biliGlassEffect(in: Capsule())
-                    }.buttonStyle(.plain)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                        .accessibilityLabel(notice.message)
-                        .accessibilityHint("轻点关闭提示")
-                        .accessibilityAction(named: "关闭提示") { actionNotice = nil }
-                        .task(id: notice.id) {
-                            AccessibilityNotification.Announcement(notice.message).post()
-                            guard !UIAccessibility.isVoiceOverRunning, !UIAccessibility.isSwitchControlRunning else { return }
-                            try? await Task.sleep(for: .seconds(notice.isSuccess ? 2.4 : 4.2))
-                            guard !Task.isCancelled else { return }
-                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
-                                if actionNotice?.id == notice.id { actionNotice = nil }
-                            }
-                        }
-                }
-            }
+            .floatingGlassNoticeOverlay(
+                notice: $actionNotice,
+                minimumHeight: SearchPresentationPolicy.minimumChipHeight
+            )
     }
     private func presentActionFeedback(isSuccess: Bool, message: String) {
         withAnimation(reduceMotion ? nil : .spring(duration: 0.26)) {
@@ -319,7 +273,7 @@ struct SearchListView: View {
                             }.buttonStyle(SearchCardPressButtonStyle())
                                 .accessibilityLabel("热门搜索第 \(rank) 名，\(item.showName ?? item.keyword)")
                         }
-                    }
+                    }.id(discoveryColumns.count)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -408,7 +362,7 @@ struct SearchListView: View {
     }
     @ViewBuilder private var resultsContent: some View {
         let triggerIDs = SearchPaginationSentinel.triggerIDs(
-            in: viewModel.results, window: SearchViewModel.paginationPrefetchWindow)
+            in: viewModel.results, window: SearchViewModel.paginationPrefetchWindow.size)
         if resultColumnCount > 1 {
             LazyVGrid(columns: resultColumns, alignment: .leading, spacing: 12) {
                 ForEach(viewModel.results) { result in
@@ -472,7 +426,7 @@ struct SearchListView: View {
 }
 
 enum SearchPaginationSentinel {
-    static func triggerIDs(in results: [SearchResultItem], window: Int = SearchViewModel.paginationPrefetchWindow)
+    static func triggerIDs(in results: [SearchResultItem], window: Int = SearchViewModel.paginationPrefetchWindow.size)
         -> Set<String>
     {
         guard let last = results.last else { return [] }
@@ -541,8 +495,9 @@ struct SearchLoadingList: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     var body: some View {
         GeometryReader { proxy in
-            let safeSize = AdaptiveLayoutPolicy.safeContentSize(for: proxy)
-            let trailingChromeClearance = AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy)
+            let viewport = AdaptiveLayoutPolicy.viewport(for: proxy, kind: .grid)
+            let safeSize = viewport.safeSize
+            let trailingChromeClearance = viewport.trailingChromeClearance
             let horizontalInset =
                 safeSize.width > 0
                 ? AdaptiveLayoutPolicy.horizontalInset(
@@ -552,7 +507,8 @@ struct SearchLoadingList: View {
                 safeSize.width > 0
                 ? AdaptiveLayoutPolicy.listCardColumnCount(
                     containerWidth: safeSize.width, containerHeight: safeSize.height,
-                    horizontalSizeClass: horizontalSizeClass, adaptiveEnabled: true) : 1
+                    horizontalSizeClass: horizontalSizeClass, adaptiveEnabled: true,
+                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom) : 1
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     SearchLoadingContent(scope: .video, columnCount: columnCount)

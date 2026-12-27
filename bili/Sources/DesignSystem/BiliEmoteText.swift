@@ -24,7 +24,7 @@ nonisolated struct BiliEmotePreviewItem: Identifiable, Hashable, Sendable {
 extension EnvironmentValues {
     @Entry var commentTimestampJumpContext: CommentTimestampJumpContext? = nil
     @Entry var commentBodyCollapseLineLimit: Int = 6
-    @Entry var commentEmoteTapHandler: ((BiliEmotePreviewItem) -> Void)? = nil
+    @Entry var commentEmoteTapHandler: EnvironmentAction<BiliEmotePreviewItem>? = nil
     @Entry var isOffscreenCommentHeightMeasurement = false
 }
 
@@ -284,10 +284,10 @@ struct BiliEmoteText: View {
                 } else {
                     openAppURL?(Self.normalizedActionURL(url))
                 }
-            }, onEmoteTap: onEmoteTap ?? commentEmoteTapHandler, onNonLinkTap: onNonLinkTap, onExpand: onExpand
+            }, onEmoteTap: onEmoteTap ?? commentEmoteTapHandler?.closure, onNonLinkTap: onNonLinkTap, onExpand: onExpand
         ).frame(maxWidth: fillsAvailableWidth ? .infinity : nil, alignment: .leading)
     }
-    private static func normalizedActionURL(_ url: URL) -> URL {
+    static func normalizedActionURL(_ url: URL) -> URL {
         if url.path.lowercased().contains("note-app/view"),
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
             let cvid = components.queryItems?.first(where: { $0.name == "cvid" })?.value, !cvid.isEmpty,
@@ -318,6 +318,32 @@ struct BiliLinkedText: View {
         self.lineLimit = lineLimit
         self.lineSpacing = lineSpacing
     }
+    static func cachedAttributedString(for input: BiliEmoteRenderInput) -> NSAttributedString {
+        cachedRenderResult(for: input).attributedString
+    }
+    static func cachedRenderResult(for input: BiliEmoteRenderInput) -> BiliEmoteRenderResult {
+        let key = input.cacheKey
+        if let cached = BiliAttributedEmoteLabel.sharedRenderCache.result(for: key) {
+            return cached
+        }
+        let rendered = input.render(baseCacheKey: key)
+        if rendered.missingImageURLs.isEmpty {
+            BiliAttributedEmoteLabel.sharedRenderCache.set(rendered, for: key)
+        }
+        return rendered
+    }
+    static func cacheRenderResultIfComplete(_ result: BiliEmoteRenderResult, for baseKey: String) {
+        if result.missingImageURLs.isEmpty {
+            BiliAttributedEmoteLabel.sharedRenderCache.set(result, for: baseKey)
+        }
+    }
+    static func cachedInlinePreview(
+        _ source: BiliEmoteRenderResult, width: CGFloat, lineLimit: Int, tint: UIColor
+    ) -> NSAttributedString? {
+        let key = source.key + "|\(ceil(width))|\(lineLimit)|\(tint.rgbaCacheKey)"
+        return InlineTextExpansion.preview(
+            source.attributedString, width: ceil(width), lineLimit: lineLimit, tint: tint, cacheKey: key)
+    }
     var body: some View {
         BiliAttributedEmoteLabel(
             input: BiliEmoteRenderInput(
@@ -344,7 +370,7 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
     var onEmoteTap: ((BiliEmotePreviewItem) -> Void)? = nil
     let onNonLinkTap: (() -> Void)?
     var onExpand: (() -> Void)? = nil
-    private static let sharedRenderCache = BiliEmoteRenderCache()
+    fileprivate static let sharedRenderCache = BiliEmoteRenderCache()
     static func clearRenderCache() { sharedRenderCache.clear() }
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIView(context: Context) -> BiliInteractiveAttributedLabel {
@@ -863,7 +889,7 @@ private final class BiliEmoteRenderCacheEntry {
 }
 
 nonisolated enum BiliEmoteCacheBudget {
-    static let renderCountLimit = 240
+    static let renderCountLimit = 480
     static let renderCostLimit = 24 * 1024 * 1024
     static let imageCountLimit = 160
     static let imageCostLimit = 16 * 1024 * 1024
@@ -925,11 +951,45 @@ struct BiliEmoteRenderInput {
     private var vote: CommentVoteRef? { content?.vote }
     var cacheKey: String {
         let sep = "\u{1f}"
+        let rawEmotes = content?.emotes
+        let currentMentions = mentions
+        let currentTopics = topics
+        let isSimplePlainText =
+            (rawEmotes?.isEmpty ?? true) && inlineEmotes.isEmpty && currentMentions.isEmpty && currentTopics.isEmpty
+            && vote == nil && leadingName == nil && !showsLeadingUPBadge
+        if isSimplePlainText {
+            var result = String()
+            result.reserveCapacity(trimmedMessage.utf8.count + 96)
+            result.append("P")
+            result.append(sep)
+            result.append(trimmedMessage)
+            result.append(sep)
+            result.append(baseFont.fontName)
+            result.append(sep)
+            result.append(String(Double(baseFont.pointSize)))
+            result.append(sep)
+            result.append(textColor.rgbaCacheKey)
+            result.append(sep)
+            result.append(linkColor.rgbaCacheKey)
+            result.append(sep)
+            result.append(expandTintColor.rgbaCacheKey)
+            result.append(sep)
+            result.append(String(Double(emoteSize)))
+            result.append(sep)
+            result.append(String(lineLimit ?? -1))
+            result.append(sep)
+            result.append(String(Double(lineSpacing)))
+            result.append(sep)
+            result.append(String(timestampDurationLimitSeconds ?? -1))
+            return result
+        }
         var result = String()
-        result.reserveCapacity(trimmedMessage.utf8.count + 160)
+        result.reserveCapacity(trimmedMessage.utf8.count + 162)
+        result.append("R")
+        result.append(sep)
         result.append(trimmedMessage)
         result.append(sep)
-        if let rawEmotes = content?.emotes, !rawEmotes.isEmpty {
+        if let rawEmotes, !rawEmotes.isEmpty {
             let sorted = rawEmotes.map {
                 "\($0.key)=\($0.value.displayURL ?? ""):\($0.value.effectiveSizeScale)"
             }.sorted()
@@ -949,7 +1009,6 @@ struct BiliEmoteRenderInput {
             }
         }
         result.append(sep)
-        let currentMentions = mentions
         if !currentMentions.isEmpty {
             let sorted = currentMentions.map {
                 "\($0.text)=\($0.mid.map(String.init) ?? ""):\($0.url ?? "")"
@@ -960,7 +1019,6 @@ struct BiliEmoteRenderInput {
             }
         }
         result.append(sep)
-        let currentTopics = topics
         if !currentTopics.isEmpty {
             let sorted = currentTopics.map { "\($0.key)=\($0.value.link ?? "")" }.sorted()
             for (index, entry) in sorted.enumerated() {
@@ -1324,34 +1382,54 @@ final class BiliEmoteImageStore {
         }
         return nil
     }
+    private static func prepareForDisplay(_ image: UIImage) async -> UIImage {
+        await image.byPreparingForDisplay() ?? image
+    }
     func image(for url: URL) async -> UIImage? {
         if let cachedImage = cachedImage(for: url) { return cachedImage }
         let optimized = Self.optimizedEmoteURL(for: url)
         if let image = await RemoteImageCache.shared.load(url: optimized, scale: 2, targetPixelSize: 132) {
-            cache.setObject(image, forKey: url as NSURL, cost: image.memoryCost)
-            return image
+            let prepared = await Self.prepareForDisplay(image)
+            cache.setObject(prepared, forKey: url as NSURL, cost: prepared.memoryCost)
+            return prepared
         }
         if optimized != url,
             let fallback = await RemoteImageCache.shared.load(url: url, scale: 2, targetPixelSize: 132)
         {
-            cache.setObject(fallback, forKey: url as NSURL, cost: fallback.memoryCost)
-            return fallback
+            let prepared = await Self.prepareForDisplay(fallback)
+            cache.setObject(prepared, forKey: url as NSURL, cost: prepared.memoryCost)
+            return prepared
         }
         return nil
     }
     func prefetch(_ urls: [URL], maximumConcurrentLoads: Int = 6) async {
         var seen = Set<String>()
         var sources: [RemoteImageSource] = []
+        var pendingPairs: [(original: URL, optimized: URL)] = []
         for url in urls {
             guard cachedImage(for: url) == nil else { continue }
             let identity = url.absoluteString.biliImageCacheIdentityURLString()
             guard seen.insert(identity).inserted else { continue }
             let optimized = Self.optimizedEmoteURL(for: url)
             sources.append(RemoteImageSource(url: optimized, fallbackURL: optimized == url ? nil : url))
+            pendingPairs.append((original: url, optimized: optimized))
         }
         guard !sources.isEmpty else { return }
         await RemoteImageCache.shared.prefetch(
             sources, scale: 2, targetPixelSize: 132, maximumConcurrentLoads: maximumConcurrentLoads)
+        for pair in pendingPairs {
+            guard !Task.isCancelled else { return }
+            guard cache.object(forKey: pair.original as NSURL) == nil else { continue }
+            if let decoded = RemoteImageDecodedMemoryStore.shared.image(
+                for: pair.optimized, scale: 2, targetPixelSize: 132)
+                ?? (pair.optimized != pair.original
+                    ? RemoteImageDecodedMemoryStore.shared.image(for: pair.original, scale: 2, targetPixelSize: 132)
+                    : nil)
+            {
+                let prepared = await Self.prepareForDisplay(decoded)
+                cache.setObject(prepared, forKey: pair.original as NSURL, cost: prepared.memoryCost)
+            }
+        }
     }
     func clear() {
         cache.removeAllObjects()

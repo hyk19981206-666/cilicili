@@ -49,7 +49,7 @@ import XCTest
         XCTAssertEqual(expanded.detailMetadataText, "128.4万观看 · 11-28")
         XCTAssertEqual(expanded.metadataText, "影视飓风 · 128.4万观看 · 11-28")
     }
-    func testCollapsedInfoTitleUsesTwoLinesAndExpandButtonPolicy() {
+    @MainActor func testCollapsedInfoTitleUsesTwoLinesAndExpandButtonPolicy() {
         XCTAssertEqual(VideoDetailInfoTitleText.resolvedLineLimit(isExpanded: false), 2)
         XCTAssertNil(VideoDetailInfoTitleText.resolvedLineLimit(isExpanded: true))
         let store = VideoDetailDescriptionRenderStore()
@@ -64,22 +64,33 @@ import XCTest
         XCTAssertFalse(
             VideoDetailResolvedInfoContent.canToggleExpansion(
                 allowsCollapse: false, presentation: presentationWithDescription))
-        var longTitleNoDescription = VideoDetailDescriptionRenderSnapshot()
-        longTitleNoDescription.titleText = "这是一个超过十二个字符的长标题测试文本"
-        longTitleNoDescription.descriptionText = "这个视频暂时没有简介。"
-        store.update(longTitleNoDescription)
-        let presentationLongTitle = VideoDetailInfoPresentation(store: store, isExpanded: false)
-        XCTAssertFalse(presentationLongTitle.hasDescriptionContent)
+        var singleLineTitleNoDescription = VideoDetailDescriptionRenderSnapshot()
+        singleLineTitleNoDescription.titleText = "这是一个单行就能完整放下的标题"
+        singleLineTitleNoDescription.descriptionText = "这个视频暂时没有简介。"
+        store.update(singleLineTitleNoDescription)
+        let presentationSingleLine = VideoDetailInfoPresentation(store: store, isExpanded: false)
+        XCTAssertFalse(presentationSingleLine.hasDescriptionContent)
+        XCTAssertFalse(
+            VideoDetailResolvedInfoContent.canToggleExpansion(
+                allowsCollapse: true, presentation: presentationSingleLine, contentWidth: 358))
+        var truncatedTitleNoDescription = VideoDetailDescriptionRenderSnapshot()
+        truncatedTitleNoDescription.titleText =
+            "这是一个超过两行折叠限制的超长视频标题测试文本，用于在没有视频简介时验证只有发生实际截断才会展示展开按钮"
+        truncatedTitleNoDescription.descriptionText = "这个视频暂时没有简介。"
+        store.update(truncatedTitleNoDescription)
+        let presentationTruncated = VideoDetailInfoPresentation(store: store, isExpanded: false)
+        XCTAssertFalse(presentationTruncated.hasDescriptionContent)
         XCTAssertTrue(
-            VideoDetailResolvedInfoContent.canToggleExpansion(allowsCollapse: true, presentation: presentationLongTitle)
-        )
+            VideoDetailResolvedInfoContent.canToggleExpansion(
+                allowsCollapse: true, presentation: presentationTruncated, contentWidth: 358))
         var shortTitleNoDescription = VideoDetailDescriptionRenderSnapshot()
         shortTitleNoDescription.titleText = "简短标题"
         shortTitleNoDescription.descriptionText = ""
         store.update(shortTitleNoDescription)
         let presentationShort = VideoDetailInfoPresentation(store: store, isExpanded: false)
         XCTAssertFalse(
-            VideoDetailResolvedInfoContent.canToggleExpansion(allowsCollapse: true, presentation: presentationShort))
+            VideoDetailResolvedInfoContent.canToggleExpansion(
+                allowsCollapse: true, presentation: presentationShort, contentWidth: 358))
     }
     @MainActor func testRelatedArtworkPrefetchSpecMatchesRelatedRowDimensionsAndRuntimeSettingsMirrorLibrary() {
         let spec = VideoDetailViewModel.relatedArtworkPrefetchSpec(
@@ -98,5 +109,31 @@ import XCTest
         XCTAssertEqual(runtime.usesCustomPlaybackControlsOverlay, library.usesCustomPlaybackControlsOverlay)
         XCTAssertEqual(runtime.commentBodyCollapseLineLimit, library.commentBodyCollapseLineLimit)
         XCTAssertEqual(runtime.commentInlineReplyExpandThreshold, library.commentInlineReplyExpandThreshold)
+    }
+    @MainActor func testVideoPlayerUIPolishLayoutAndAccessibilityInvariants() {
+        XCTAssertGreaterThanOrEqual(VideoDetailNativeCompactEntryLayoutCalculator.stepButtonTouchSide, 44)
+        XCTAssertEqual(VideoDetailRelatedStyle.rowVerticalPadding, 6)
+        XCTAssertEqual(VideoDetailRelatedStyle.coverCornerRadius, 10)
+        XCTAssertGreaterThanOrEqual(PlayerControlEdgeScrimPolicy.bottomMaxOpacity, 0.55)
+        XCTAssertEqual(PlayerNativeControlMetrics.portrait.controlHeight, 36)
+        XCTAssertGreaterThanOrEqual(PlayerNativeControlMetrics.portrait.controlSpacing, 10)
+
+        let compactActions = VideoDetailCompactFourActionStripLayout(contentWidth: 353)
+        XCTAssertEqual(compactActions.contentGroupWidth, 353, accuracy: 0.001)
+        XCTAssertGreaterThan(compactActions.actionSpacing, 20)
+
+        let placeholderModel = VideoDetailActionStripModel(
+            owner: VideoOwner(mid: 7, name: "测试UP", face: nil), ownerFanCountText: "粉丝 -",
+            canFavorite: true, shareURL: nil, shareSubject: "", shareMessage: "", contentWidth: 353,
+            isFollowing: false, isLiked: false, isCoined: false, isFavorited: false, coinCount: 0,
+            isMutatingLike: false, isMutatingCoin: false, isMutatingFavorite: false, isMutatingFollow: false)
+        XCTAssertNil(placeholderModel.displayOwnerFanSubtitle)
+
+        let populatedModel = VideoDetailActionStripModel(
+            owner: VideoOwner(mid: 7, name: "测试UP", face: nil), ownerFanCountText: "128万粉丝",
+            canFavorite: true, shareURL: nil, shareSubject: "", shareMessage: "", contentWidth: 353,
+            isFollowing: false, isLiked: false, isCoined: false, isFavorited: false, coinCount: 0,
+            isMutatingLike: false, isMutatingCoin: false, isMutatingFavorite: false, isMutatingFollow: false)
+        XCTAssertEqual(populatedModel.displayOwnerFanSubtitle, "128万粉丝")
     }
 }

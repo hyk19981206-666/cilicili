@@ -241,12 +241,6 @@ struct DailyPicksToolbar: ToolbarContent {
     }
 }
 
-nonisolated private struct DailyPicksViewportGeometry: Equatable, Sendable {
-    let safeWidth: CGFloat
-    let viewportHeight: CGFloat
-    let trailingChromeClearance: CGFloat
-}
-
 private struct DailyPicksTitleScrollSample: Equatable {
     let offset: CGFloat
     let topInset: CGFloat
@@ -294,7 +288,8 @@ struct DailyPicksView: View {
             for: effectiveLayout,
             horizontalSizeClass: horizontalSizeClass,
             coverAspectRatio: videoCoverAspectRatio,
-            padGridColumnDensity: padGridColumnDensity)
+            padGridColumnDensity: padGridColumnDensity,
+            userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
     }
 
     private var preloadContext: HomeFeedPreloadContext {
@@ -657,15 +652,9 @@ struct DailyPicksView: View {
                 ).frame(width: 0, height: 0)
             }
         }
-        .onGeometryChange(for: DailyPicksViewportGeometry.self) { geometry in
-            let safeSize = AdaptiveLayoutPolicy.safeContentSize(for: geometry)
-            return DailyPicksViewportGeometry(
-                safeWidth: safeSize.width,
-                viewportHeight: safeSize.height,
-                trailingChromeClearance: AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: geometry))
-        } action: { _, geometry in
-            viewportState.updateFeedContainerWidth(geometry.safeWidth)
-            _ = viewportState.updateViewportHeight(geometry.viewportHeight)
+        .onAdaptiveViewportChange(.grid) { geometry in
+            viewportState.updateFeedContainerWidth(geometry.safeSize.width)
+            _ = viewportState.updateViewportHeight(geometry.safeSize.height)
             if abs(trailingChromeClearance - geometry.trailingChromeClearance) > 0.5 {
                 trailingChromeClearance = geometry.trailingChromeClearance
             }
@@ -722,7 +711,9 @@ struct DailyPicksView: View {
         .background(effectiveLayout.homeFeedBackground)
         .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: effectiveLayout)
         .onAppear {
-            runtimeSettings.bind(dependencies.libraryStore)
+            let libraryStore = dependencies.libraryStore
+            let settingsStore = runtimeSettings
+            DispatchQueue.main.async { settingsStore.bind(libraryStore) }
             viewModel.syncLocalWatchedState()
         }
         .task(
@@ -1232,6 +1223,7 @@ private struct DailyPicksVideoGroupGrid: View {
                     cardView(for: cell)
                 }
             }
+            .id(metrics.feedColumns.count)
             .adaptiveCenteredFeedContainer(
                 maxWidth: metrics.maxContentWidth,
                 horizontalInset: metrics.feedHorizontalPadding,

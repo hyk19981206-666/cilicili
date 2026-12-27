@@ -217,37 +217,38 @@ struct RootTabView: View {
             isPadDisplay: isPadDisplay, hidesPlaybackStatusBar: hidesPlaybackStatusBar)
         let hidesGlobalHomeIndicator = AdaptiveLayoutPolicy.shouldHideRootBrowsingHomeIndicator(
             hidesPlaybackStatusBar: hidesPlaybackStatusBar)
-        return rootTabBar.overlay {
+        return rootTabBar.nativeBottomScrollEdgeBlur().overlay {
             if showsColdLaunchPortraitCurtain {
                 PortraitFeedColdLaunchCurtain()
             }
-        }.onGeometryChange(for: RootDisplayLayoutTraits.self) { proxy in
+        }.onGeometryChange(for: AdaptiveGeometryInput.self) { proxy in
+            AdaptiveGeometryInput(size: proxy.size, safeAreaInsets: proxy.safeAreaInsets)
+        } action: { input in
             let idiom = UIDevice.current.userInterfaceIdiom
             let window = UIApplication.shared.playbackDetailForegroundKeyWindow
             let isDuoUnfolded =
-                AdaptiveLayoutPolicy.isDuoUnfoldedInnerDisplay(containerSize: proxy.size, userInterfaceIdiom: idiom)
+                AdaptiveLayoutPolicy.isDuoUnfoldedInnerDisplay(containerSize: input.size, userInterfaceIdiom: idiom)
                 || (window.map {
                     AdaptiveLayoutPolicy.isDuoUnfoldedInnerDisplay(
                         containerSize: $0.bounds.size, userInterfaceIdiom: $0.traitCollection.userInterfaceIdiom)
                 } ?? false)
             let isDuoFolded =
                 !isDuoUnfolded
-                && (AdaptiveLayoutPolicy.isDuoFoldedCoverDisplay(containerSize: proxy.size, userInterfaceIdiom: idiom)
+                && (AdaptiveLayoutPolicy.isDuoFoldedCoverDisplay(containerSize: input.size, userInterfaceIdiom: idiom)
                     || AdaptiveLayoutPolicy.isDuoFoldedCoverDisplay(for: window))
             let restrictsHomeLayout =
                 AdaptiveLayoutPolicy.restrictsHomeFeedLayoutToAdaptiveGrid(
-                    containerSize: proxy.size, safeAreaInsets: proxy.safeAreaInsets, userInterfaceIdiom: idiom)
+                    containerSize: input.size, safeAreaInsets: input.safeAreaInsets, userInterfaceIdiom: idiom)
                 || AdaptiveLayoutPolicy.restrictsHomeFeedLayoutToAdaptiveGrid(for: window)
-            let activeSize = (window?.bounds.size).flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil } ?? proxy.size
+            let activeSize = (window?.bounds.size).flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil } ?? input.size
             let activeIdiom = window?.traitCollection.userInterfaceIdiom ?? idiom
             let supportsVerticalBar = AdaptiveLayoutPolicy.supportsDuoNativeVerticalBar(
                 containerSize: activeSize, userInterfaceIdiom: activeIdiom)
-            return RootDisplayLayoutTraits(
+            let nextValue = RootDisplayLayoutTraits(
                 isDuoUnfoldedInnerDisplay: isDuoUnfolded, isDuoFoldedCoverDisplay: isDuoFolded,
                 isDuoVerticalBarSupported: supportsVerticalBar,
                 restrictsHomeFeedLayoutToAdaptiveGrid: restrictsHomeLayout,
                 isLandscape: activeSize.width > activeSize.height)
-        } action: { nextValue in
             let didChangeDuoDisplayMode = isDuoInnerFullscreenActive != nextValue.isDuoUnfoldedInnerDisplay
             if didChangeDuoDisplayMode { isDuoInnerFullscreenActive = nextValue.isDuoUnfoldedInnerDisplay }
             let didChangeDuoCoverMode = isDuoFoldedCoverActive != nextValue.isDuoFoldedCoverDisplay
@@ -279,13 +280,9 @@ struct RootTabView: View {
                     hidesHomeIndicator: hidesGlobalHomeIndicator
                 ).frame(width: 0, height: 0).allowsHitTesting(false)
             }
-        }.environment(\.openVideoAction, openVideo).environment(\.openLiveRoomAction, openLiveRoom).environment(
-            \.prewarmLiveRoomAction, beginLiveRoomPreload
-        ).environment(
-            \.prewarmVideoRouteAction, beginPlaybackPreload
-        ).environment(\.openPgcSeasonRouteAction, openPgcSeasonRoute).environment(
-            \.openVideoOwnerRouteAction, openVideoOwnerRoute
-        ).environment(\.openAppURLAction, openAppURL).environment(\.appThemeTintColor, rootSettings.appTintColor)
+        }.modifier(RootRoutingEnvironment(configure: configureRoutingActions)).environment(
+            \.appThemeTintColor, rootSettings.appTintColor
+        )
             .environment(\.appThemeTintFillColor, rootSettings.appTintFillColor).environment(
                 \.appThemeSoftBadgeTextColor, rootSettings.appSoftBadgeTextColor
             )
@@ -299,6 +296,8 @@ struct RootTabView: View {
                 \.videoCoverAspectRatio, rootSettings.videoCoverAspectRatio
             ).environment(
                 \.padGridColumnDensity, rootSettings.padGridColumnDensity
+            ).environment(
+                \.bottomScrollEdgeBlurEnabled, rootSettings.bottomScrollEdgeBlurEnabled
             ).environment(
                 \.visibleRootTabs, visibleRootTabs
             ).environment(\.hiddenRootMenuPages, hiddenRootPages).environment(
@@ -345,7 +344,9 @@ struct RootTabView: View {
                     .appSynchronizedSheetAppearance(colorScheme: resolvedContentScheme)
             }.presentsAppUpdateSheet(updateStore: dependencies.appUpdateStore).onAppear {
                 refreshSystemColorScheme()
-                runtimeSettings.bind(dependencies.libraryStore)
+                let libraryStore = dependencies.libraryStore
+                let settingsStore = runtimeSettings
+                DispatchQueue.main.async { settingsStore.bind(libraryStore) }
                 if AppOrientationLock.supportedOrientations == .portrait {
                     AppOrientationLock.reconcileDisplayOrientation(
                         in: UIApplication.shared.playbackDetailForegroundKeyWindow?.windowScene)
@@ -417,8 +418,22 @@ struct RootTabView: View {
     private var usesBottomCompactTabBarOnPad: Bool {
         RootTabBarPlacementPolicy.usesCompactBottomTabBar(userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
     }
+    func configureRoutingActions(_ routingActions: RootRoutingActionRegistry) {
+        routingActions.update(
+            openVideo: openVideo,
+            openLiveRoom: openLiveRoom,
+            prewarmLiveRoom: beginLiveRoomPreload,
+            prewarmVideoRoute: beginPlaybackPreload,
+            openPgcSeasonRoute: openPgcSeasonRoute,
+            openVideoOwnerRoute: openVideoOwnerRoute,
+            openAppURL: openAppURL
+        )
+    }
+
     private var rootTabBar: some View {
-        let appTintColor = runtimeSettings.currentSnapshot(fallback: dependencies.libraryStore).appTintColor
+        let rootSettings = runtimeSettings.currentSnapshot(fallback: dependencies.libraryStore)
+        let appTintColor = rootSettings.appTintColor
+        let showsTabBarLabels = rootSettings.showsTabBarLabels
         let usesBottomFloatingTabBar = usesBottomCompactTabBarOnPad && displayedRootTabs != [.home]
         return Group {
             if displayedRootTabs == [.home] {
@@ -426,17 +441,22 @@ struct RootTabView: View {
             } else {
                 TabView(selection: tabSelection) {
                     ForEach(displayedRootTabs.filter { $0 != .search }) { tab in
-                        let tabIcon = tab.tabBarIconImage(isSelected: selectedTab == tab)
+                        let tabIcon = tab.tabBarIconImage(isSelected: selectedTab == tab, showsLabel: showsTabBarLabels)
                         if tab == .messages {
                             Tab(value: tab) {
                                 rootTabSlot(tab).tint(appTintColor)
                                     .environment(\.horizontalSizeClass, rootHorizontalSizeClass)
                                     .environment(\.usesBottomFloatingTabBar, usesBottomFloatingTabBar)
                             } label: {
-                                Label {
-                                    Text(tab.title)
-                                } icon: {
+                                if showsTabBarLabels {
+                                    Label {
+                                        Text(tab.title)
+                                    } icon: {
+                                        Image(uiImage: tabIcon)
+                                    }
+                                } else {
                                     Image(uiImage: tabIcon)
+                                        .accessibilityLabel(tab.title)
                                 }
                             }.badge(
                                 dependencies.sessionStore.isLoggedIn ? mineViewModelHolder.totalUnreadMessageCount : 0)
@@ -446,10 +466,15 @@ struct RootTabView: View {
                                     .environment(\.horizontalSizeClass, rootHorizontalSizeClass)
                                     .environment(\.usesBottomFloatingTabBar, usesBottomFloatingTabBar)
                             } label: {
-                                Label {
-                                    Text(tab.title)
-                                } icon: {
+                                if showsTabBarLabels {
+                                    Label {
+                                        Text(tab.title)
+                                    } icon: {
+                                        Image(uiImage: tabIcon)
+                                    }
+                                } else {
                                     Image(uiImage: tabIcon)
+                                        .accessibilityLabel(tab.title)
                                 }
                             }
                         }
@@ -572,7 +597,9 @@ struct RootTabView: View {
                 to: rootTabContentWithChrome(for: tab, detailPath: detailPath).adaptiveDuoFullscreenChrome(
                     isHidden: disablesDuoVerticalBar, statusBarHidden: hidesGlobalStatusBar,
                     persistentOverlaysHidden: hidesPlaybackStatusBar
-                ).environment(\.rootTabScrollRequest, rootTabScrollRequests[tab]).environment(
+                ).environment(\.padGridColumnDensity, rootSettings.padGridColumnDensity)
+                    .environment(\.bottomScrollEdgeBlurEnabled, rootSettings.bottomScrollEdgeBlurEnabled)
+                    .environment(\.rootTabScrollRequest, rootTabScrollRequests[tab]).environment(
                     \.showsHiddenRootPageSwitcher, showsPageSwitcher
                 ).environment(
                     \.rootHiddenPageSwitcher,
@@ -594,6 +621,7 @@ struct RootTabView: View {
         }.coordinatesRootTabBarTransitions(
             isDetailPresented: !detailPath.wrappedValue.isEmpty, hidesRootTabBar: visibleRootTabs.count == 1,
             tabBarColorScheme: navigationBarColorScheme,
+            displayedTabs: displayedRootTabs, showsTabBarLabels: rootSettings.showsTabBarLabels,
             onRootTabTap: selectedTab == tab ? { tabSelection.wrappedValue = showsPageSwitcher ? .home : tab } : nil,
             capturesSelectedTabTap: showsPageSwitcher, isSearchTab: false,
             swipeConfiguration: rootSwipeConfiguration(for: tab, disablesDuoVerticalBar: disablesDuoVerticalBar)
@@ -620,7 +648,9 @@ struct RootTabView: View {
                 ).environment(\.isRootTabContent, true).adaptiveDuoFullscreenChrome(
                     isHidden: disablesDuoVerticalBar, statusBarHidden: hidesGlobalStatusBar,
                     persistentOverlaysHidden: hidesPlaybackStatusBar
-                ).environment(\.rootTabScrollRequest, rootTabScrollRequests[.search]).environment(
+                ).environment(\.padGridColumnDensity, rootSettings.padGridColumnDensity)
+                    .environment(\.bottomScrollEdgeBlurEnabled, rootSettings.bottomScrollEdgeBlurEnabled)
+                    .environment(\.rootTabScrollRequest, rootTabScrollRequests[.search]).environment(
                     \.showsHiddenRootPageSwitcher, false
                 ).environment(\.rootHiddenPageSwitcher, nil).toolbarBackground(.hidden, for: .navigationBar)
                     .toolbarColorScheme(navigationBarColorScheme, for: .navigationBar).navigationTitle("")
@@ -636,6 +666,7 @@ struct RootTabView: View {
             ).coordinatesRootTabBarTransitions(
                 isDetailPresented: !detailPath.wrappedValue.isEmpty, hidesRootTabBar: visibleRootTabs.count == 1,
                 tabBarColorScheme: navigationBarColorScheme,
+                displayedTabs: displayedRootTabs, showsTabBarLabels: rootSettings.showsTabBarLabels,
                 onRootTabTap: selectedTab == .search ? { tabSelection.wrappedValue = .search } : nil,
                 capturesSelectedTabTap: false, isSearchTab: false)
         }.navigationHistoryStack(path: detailPath, rootTitle: AppTab.search.title).nativeBottomScrollEdgeBlur()

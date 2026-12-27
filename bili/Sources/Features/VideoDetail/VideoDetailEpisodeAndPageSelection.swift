@@ -974,6 +974,7 @@ private struct VideoDetailCompactEntryWithSheet: View {
     @Environment(\.appVideoSheetContext) private var videoSheetContext
     let sectionTitle, sheetTitle, countUnit: String
     let items: [VideoDetailCompactSelectionItem]
+    var sheetItemsProvider: (() -> [VideoDetailCompactSelectionItem])? = nil
     var collectionTitle: String? = nil
     var sections: [VideoDetailSelectionSection] = []
     let accessibilityIdentifier: String
@@ -996,8 +997,80 @@ private struct VideoDetailCompactEntryWithSheet: View {
         ) {
             VideoDetailCompactSelectionSheet(
                 sectionTitle: sheetTitle, searchCategoryTitle: sectionTitle,
-                items: items, sections: sections, selectItem: selectItem)
+                items: sheetItemsProvider?() ?? items, sections: sections, selectItem: selectItem)
         }
+    }
+}
+
+@MainActor enum VideoDetailSelectionDataCache {
+    struct PageKey: Hashable {
+        let selectedCID: Int?
+        let pageCount: Int
+        let firstCID: Int?
+        let lastCID: Int?
+        let coverURL: String?
+    }
+
+    struct UgcSeasonKey: Hashable {
+        let seasonID: Int?
+        let title: String?
+        let sectionCount: Int
+        let episodeCount: Int
+        let firstEpisodeBVID: String?
+        let lastEpisodeBVID: String?
+        let currentBVID: String
+    }
+
+    private static let maxEntries = 16
+    private static var pageCache: [PageKey: [VideoDetailCompactSelectionItem]] = [:]
+    private static var seasonCache: [UgcSeasonKey: (items: [VideoDetailCompactSelectionItem], sections: [VideoDetailSelectionSection])] = [:]
+    private(set) static var pageBuildCountForTesting = 0
+    private(set) static var seasonBuildCountForTesting = 0
+
+    static func clearMemoryCache() {
+        pageCache.removeAll(keepingCapacity: false)
+        seasonCache.removeAll(keepingCapacity: false)
+    }
+
+    static func resetForTesting() {
+        pageCache.removeAll()
+        seasonCache.removeAll()
+        pageBuildCountForTesting = 0
+        seasonBuildCountForTesting = 0
+    }
+
+    static func pageItems(
+        pages: [VideoPage], selectedCID: Int?, fallbackCoverURL: String?
+    ) -> [VideoDetailCompactSelectionItem] {
+        let key = PageKey(
+            selectedCID: selectedCID, pageCount: pages.count, firstCID: pages.first?.cid,
+            lastCID: pages.last?.cid, coverURL: fallbackCoverURL)
+        if let cached = pageCache[key] { return cached }
+        pageBuildCountForTesting += 1
+        let built = pages.map { page in
+            VideoDetailCompactSelectionItem(
+                page: page, isSelected: page.cid == selectedCID, fallbackCoverURL: fallbackCoverURL)
+        }
+        if pageCache.count >= maxEntries { pageCache.removeAll(keepingCapacity: true) }
+        pageCache[key] = built
+        return built
+    }
+
+    static func ugcSeasonEntryData(
+        season: UgcSeason, detail: VideoItem
+    ) -> (items: [VideoDetailCompactSelectionItem], sections: [VideoDetailSelectionSection]) {
+        let episodes = season.episodes
+        let key = UgcSeasonKey(
+            seasonID: season.id, title: season.title, sectionCount: season.sections?.count ?? 0,
+            episodeCount: episodes.count, firstEpisodeBVID: episodes.first?.bvid,
+            lastEpisodeBVID: episodes.last?.bvid, currentBVID: detail.bvid)
+        if let cached = seasonCache[key] { return cached }
+        seasonBuildCountForTesting += 1
+        let built = VideoDetailUgcSeasonSection.buildSelectionData(
+            season: season, detail: detail, watchedProgressLookup: nil)
+        if seasonCache.count >= maxEntries { seasonCache.removeAll(keepingCapacity: true) }
+        seasonCache[key] = built
+        return built
     }
 }
 
@@ -1006,11 +1079,9 @@ struct VideoDetailPageMenu: View {
     let selectPage: (VideoPage) -> Void
     var body: some View {
         if store.shouldShowPageSelector {
-            let items = store.pages.map { page in
-                VideoDetailCompactSelectionItem(
-                    page: page, isSelected: page.cid == store.selectedCID,
-                    fallbackCoverURL: store.coverDisplay?.sourceCoverURL?.absoluteString)
-            }
+            let items = VideoDetailSelectionDataCache.pageItems(
+                pages: store.pages, selectedCID: store.selectedCID,
+                fallbackCoverURL: store.coverDisplay?.sourceCoverURL?.absoluteString)
             VideoDetailCompactEntryWithSheet(
                 sectionTitle: "分P", sheetTitle: "全部分P", countUnit: "P", items: items,
                 accessibilityIdentifier: "video.detail.pageMenu.compact"
@@ -1026,11 +1097,17 @@ struct VideoDetailUgcSeasonSection: View {
     let selectEpisode: (VideoItem) -> Void
     var body: some View {
         if let season, season.episodes.count > 1 {
-            let built = Self.buildSelectionData(
-                season: season, detail: detail, watchedProgressLookup: watchedProgressLookup)
+            let built = VideoDetailSelectionDataCache.ugcSeasonEntryData(season: season, detail: detail)
             let resolvedTitle = season.displayTitle ?? "全部合集"
             VideoDetailCompactEntryWithSheet(
                 sectionTitle: "合集", sheetTitle: resolvedTitle, countUnit: "集", items: built.items,
+                sheetItemsProvider: watchedProgressLookup.map { lookup in
+                    {
+                        Self.buildSelectionData(
+                            season: season, detail: detail, watchedProgressLookup: lookup
+                        ).items
+                    }
+                },
                 collectionTitle: season.displayTitle, sections: built.sections,
                 accessibilityIdentifier: "video.detail.seasonMenu.compact"
             ) { item in if let video = item.selectVideo { selectEpisode(video) } }
@@ -1122,10 +1199,23 @@ struct VideoDetailPgcEpisodeSection<ActionContent: View>: View {
     var body: some View {
         Group {
             if let season {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 0) {
                     VideoDetailPgcSeasonInfoBlock(
-                        season: season, detail: detail, defaultExpanded: defaultExpandDescription)
+                        season: season, detail: detail, defaultExpanded: defaultExpandDescription,
+                        showsDescription: !defaultExpandDescription)
                     actionContent()
+                        .padding(.top, VideoDetailSummarySpacingPolicy.infoToActions)
+                    if defaultExpandDescription, let desc = season.evaluate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                        !desc.isEmpty
+                    {
+                        Text(desc)
+                            .appTypography(.videoDetailBody, fallback: .subheadline)
+                            .lineSpacing(3.5)
+                            .foregroundStyle(CommentPalette.authorName)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .commentCopyContextMenu(text: desc, title: "复制简介")
+                            .padding(.top, VideoDetailSummarySpacingPolicy.actionsToDescription)
+                    }
                     if season.selectableEpisodes.count > 1 {
                         let items = season.selectableEpisodes.map { episode in
                             let progress = episode.bvid.flatMap { watchedProgressLookup?($0, episode.durationSeconds) }
@@ -1138,18 +1228,22 @@ struct VideoDetailPgcEpisodeSection<ActionContent: View>: View {
                             collectionTitle: season.displayTitle,
                             accessibilityIdentifier: "video.detail.episodeMenu.compact"
                         ) { item in if let video = item.selectVideo { selectEpisode(video) } }
+                        .padding(.top, VideoDetailSummarySpacingPolicy.overviewToCard)
                     }
                 }
             } else if state == .idle || state.isLoading {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 0) {
                     VideoDetailInfoLoadingPlaceholder(titleText: detail.title)
                     actionContent()
+                        .padding(.top, VideoDetailSummarySpacingPolicy.infoToActions)
                     VideoDetailCompactEpisodePlaceholderCard()
+                        .padding(.top, VideoDetailSummarySpacingPolicy.overviewToCard)
                 }.allowsHitTesting(false).accessibilityLabel("正在加载分集")
             } else if case .failed(let message) = state {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 0) {
                     VideoDetailInfoLoadingPlaceholder(titleText: detail.title)
                     actionContent()
+                        .padding(.top, VideoDetailSummarySpacingPolicy.infoToActions)
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Label("分集加载失败", systemImage: "exclamationmark.circle").font(.subheadline.weight(.semibold))
@@ -1171,6 +1265,7 @@ struct VideoDetailPgcEpisodeSection<ActionContent: View>: View {
                     }
                     .padding(13)
                     .background(VideoDetailTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding(.top, VideoDetailSummarySpacingPolicy.overviewToCard)
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading).task(
@@ -1220,16 +1315,19 @@ struct VideoDetailPgcSeasonInfoBlock: View {
     let season: PgcSeasonInfo
     let detail: VideoItem
     let defaultExpanded: Bool
+    var showsDescription = true
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDescriptionExpanded: Bool
     init(
         season: PgcSeasonInfo, detail: VideoItem,
-        defaultExpanded: Bool = LibraryStore.defaultVideoDetailDefaultExpandDescriptionEnabled
+        defaultExpanded: Bool = LibraryStore.defaultVideoDetailDefaultExpandDescriptionEnabled,
+        showsDescription: Bool = true
     ) {
         self.season = season
         self.detail = detail
         self.defaultExpanded = defaultExpanded
+        self.showsDescription = showsDescription
         _isDescriptionExpanded = State(initialValue: defaultExpanded)
     }
     private var episodeCount: Int { season.selectableEpisodes.count }
@@ -1258,7 +1356,7 @@ struct VideoDetailPgcSeasonInfoBlock: View {
                     if let subtitleText { Text(subtitleText).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let descriptionText {
+            if showsDescription, let descriptionText {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(descriptionText).appTypography(.videoDetailBody, fallback: .subheadline).lineSpacing(3.5)
                         .foregroundStyle(CommentPalette.authorName).lineLimit(effectiveIsDescriptionExpanded ? nil : 3)
@@ -1466,6 +1564,9 @@ extension VideoDetailViewModel {
         guard !isPlaybackTerminatedForNavigation, video.bvid != detail.bvid else { return }
         switchEpisodeContent(
             to: video, startsFromBeginning: startsFromBeginning, reloadsInlineContent: startsFromBeginning)
+        // `resetInlineStateForContentSwitch()` always clears related videos. Manual episode selection skips the
+        // inline content reload above, so schedule the related list explicitly instead of leaving it idle forever.
+        scheduleRelatedLoadIfNeeded()
         let switchedBVID = video.bvid
         Task(priority: .userInitiated) { [weak self] in
             guard let self, self.detail.bvid == switchedBVID else { return }

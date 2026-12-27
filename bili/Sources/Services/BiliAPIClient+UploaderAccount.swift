@@ -533,7 +533,7 @@ extension BiliAPIClient {
         try Task.checkCancellation()
         let current = await MainActor.run { UploaderSpaceRequestIdentity(self.requestSnapshot()) }
         guard mid > 0, UploaderSpaceRequestIdentity(snapshot) == current else { throw BiliAPIError.missingPayload }
-        return snapshot.isLoggedIn && snapshot.isAccountPurposeEnabled && !snapshot.guestModeEnabled
+        return snapshot.isLoggedIn && snapshot.allowsUploaderCredentials
             ? snapshot.cookieHeader : snapshot.anonymousCookieHeader
     }
     func fetchSpaceFavoriteFolders(mid: Int, snapshot: RequestSnapshot) async throws -> UploaderSpaceFavoriteGroup {
@@ -583,7 +583,7 @@ extension BiliAPIClient {
         var fields = ["build": profile.build, "version": profile.appVersion, "c_locale": "zh_CN", "s_locale": "zh_CN",
             "channel": profile.channel, "mobi_app": profile.mobiApp, "platform": profile.platform,
             "statistics": profile.statistics, "vmid": String(mid)]
-        let usesAccount = snapshot.isLoggedIn
+        let usesAccount = snapshot.isLoggedIn && snapshot.allowsUploaderCredentials
         if usesAccount, let accessKey = snapshot.appAccessKey, !accessKey.isEmpty { fields["access_key"] = accessKey }
         let cookie = usesAccount ? snapshot.cookieHeader : snapshot.anonymousCookieHeader
         let overview: UploaderSpaceOverview = try await getPayload(
@@ -863,14 +863,14 @@ extension BiliAPIClient {
             referer: "https://www.bilibili.com/video/av\(aid)", cookieHeader: context.cookieHeader)
     }
     func fetchAccountWatchLater() async throws -> [AccountVideoEntry] {
-        let snapshot = await requestSnapshot(purpose: .historyRead)
+        let snapshot = requestSnapshot(purpose: .historyRead)
         guard snapshot.isLoggedIn else { throw BiliAPIError.missingSESSDATA }
         let response: BiliResponse<DynamicJSONValue> = try await get(
             base: baseURL, path: "/x/v2/history/toview", query: [:], cookieHeader: snapshot.cookieHeader,
             cachePolicy: .reloadIgnoringLocalCacheData)
         try response.checkCode()
         let entries = response.payload?.accountVideoEntries ?? []
-        let latest = await requestSnapshot(purpose: .historyRead)
+        let latest = requestSnapshot(purpose: .historyRead)
         if latest.isLoggedIn, latest.currentUserMID == snapshot.currentUserMID,
             latest.playbackCredentialVersion == snapshot.playbackCredentialVersion,
             latest.cookieHeader == snapshot.cookieHeader {
@@ -924,7 +924,7 @@ extension BiliAPIClient {
             guard folderID > 0, UploaderSpaceRequestIdentity(snapshot) == current else {
                 throw BiliAPIError.missingPayload
             }
-            cookieHeader = snapshot.isLoggedIn && snapshot.isAccountPurposeEnabled && !snapshot.guestModeEnabled
+            cookieHeader = snapshot.isLoggedIn && snapshot.allowsUploaderCredentials
                 ? snapshot.cookieHeader : snapshot.anonymousCookieHeader
         } else {
             let context = await accountLibraryRequestContext(purpose: .interaction)
@@ -978,13 +978,13 @@ extension BiliAPIClient {
         }
     }
     nonisolated func libraryManagementContext(purpose: BiliAccountPurpose) async throws -> LibraryManagementContext {
-        let snapshot = await requestSnapshot(purpose: purpose)
+        let snapshot = requestSnapshot(purpose: purpose)
         guard snapshot.isLoggedIn, snapshot.currentUserMID != nil else { throw BiliAPIError.missingSESSDATA }
         guard snapshot.csrfToken?.isEmpty == false else { throw BiliAPIError.missingCSRF }
         return LibraryManagementContext(purpose: purpose, snapshot: snapshot)
     }
     nonisolated func isCurrentLibraryContext(_ context: LibraryManagementContext) async -> Bool {
-        let current = await requestSnapshot(purpose: context.purpose)
+        let current = requestSnapshot(purpose: context.purpose)
         return current.isLoggedIn && current.currentUserMID == context.snapshot.currentUserMID
             && current.playbackCredentialVersion == context.snapshot.playbackCredentialVersion
             && current.cookieHeader == context.snapshot.cookieHeader

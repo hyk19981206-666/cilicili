@@ -152,6 +152,8 @@ enum KeychainError: LocalizedError {
 
 struct RootRuntimeSettingsSnapshot: Equatable {
     var appearanceMode: AppAppearanceMode = .system
+    var showsTabBarLabels: Bool = LibraryStore.defaultShowsTabBarLabels
+    var bottomScrollEdgeBlurEnabled: Bool = BottomScrollEdgeBlurPolicy.defaultIsEnabled
     var minimizesTabBarOnScroll = true
     var duoBarAxis: DuoBarAxisPreference = .horizontal
     var duoOuterBarAxis: DuoBarAxisPreference { duoBarAxis }
@@ -179,7 +181,10 @@ struct RootRuntimeSettingsSnapshot: Equatable {
 extension RootRuntimeSettingsSnapshot {
     @MainActor init(libraryStore: LibraryStore) {
         self.init(
-            appearanceMode: libraryStore.appearanceMode, minimizesTabBarOnScroll: libraryStore.minimizesTabBarOnScroll,
+            appearanceMode: libraryStore.appearanceMode,
+            showsTabBarLabels: libraryStore.showsTabBarLabels,
+            bottomScrollEdgeBlurEnabled: libraryStore.bottomScrollEdgeBlurEnabled,
+            minimizesTabBarOnScroll: libraryStore.minimizesTabBarOnScroll,
             duoBarAxis: libraryStore.duoBarAxis,
             visibleRootTabs: libraryStore.visibleRootTabs,
             visibleHomePageOptions: libraryStore.visibleHomePageOptions,
@@ -282,11 +287,13 @@ struct VideoDetailRuntimeSettingsSnapshot: Equatable {
     var preferredVideoQuality: Int? = LibraryStore.defaultPreferredVideoQuality
     var effectivePlaybackCDNPreference: PlaybackCDNPreference = .automatic
     var minimizesTabBarOnScroll = true
+    var bottomScrollEdgeBlurEnabled: Bool = BottomScrollEdgeBlurPolicy.defaultIsEnabled
     var duoBarAxis: DuoBarAxisPreference = .horizontal
     var hidesDuoVerticalRailDanmakuButton = false
     var defersVideoDetailSecondaryContent = true
     var defaultExpandDescriptionEnabled = LibraryStore.defaultVideoDetailDefaultExpandDescriptionEnabled
     var swipeTabSwitchEnabled = LibraryStore.defaultVideoDetailSwipeTabSwitchEnabled
+    var defaultContentTab: VideoDetailContentTab = LibraryStore.defaultVideoDetailDefaultContentTab
     var portraitVideoDefaultStandardAspectEnabled =
         LibraryStore.defaultVideoDetailPortraitDefaultStandardAspectEnabled
     var showsActionCounts = LibraryStore.defaultShowsVideoDetailActionCounts
@@ -313,11 +320,13 @@ struct VideoDetailRuntimeSettingsSnapshot: Equatable {
                 preferredVideoQuality: store.effectivePreferredVideoQuality,
                 effectivePlaybackCDNPreference: store.effectivePlaybackCDNPreference,
                 minimizesTabBarOnScroll: store.minimizesTabBarOnScroll,
+                bottomScrollEdgeBlurEnabled: store.bottomScrollEdgeBlurEnabled,
                 duoBarAxis: store.duoBarAxis,
                 hidesDuoVerticalRailDanmakuButton: store.hidesDuoVerticalRailDanmakuButton,
                 defersVideoDetailSecondaryContent: true,
                 defaultExpandDescriptionEnabled: store.videoDetailDefaultExpandDescriptionEnabled,
                 swipeTabSwitchEnabled: store.videoDetailSwipeTabSwitchEnabled,
+                defaultContentTab: store.videoDetailDefaultContentTab,
                 portraitVideoDefaultStandardAspectEnabled: store.videoDetailPortraitDefaultStandardAspectEnabled,
                 showsActionCounts: store.showsVideoDetailActionCounts,
                 usesCustomPlaybackControlsOverlay: store.usesCustomPlaybackControlsOverlay,

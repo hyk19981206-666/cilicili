@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 import UIKit
 
-extension String {
+nonisolated extension String {
     var nilIfEmpty: String? {
         let value = trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty ? nil : value
@@ -63,15 +63,16 @@ struct LiveFeedScreenContent: View {
                 followedViewModel: holder.followedViewModel, refreshAction: holder.refresh)
         } else {
             GeometryReader { proxy in
+                let viewport = AdaptiveLayoutPolicy.viewport(for: proxy, kind: .grid)
                 let metrics = liveFeedGridMetrics(
-                    size: AdaptiveLayoutPolicy.safeContentSize(for: proxy), horizontalSizeClass: horizontalSizeClass,
-                    padGridColumnDensity: padGridColumnDensity)
+                    size: viewport.safeSize, horizontalSizeClass: horizontalSizeClass,
+                    padGridColumnDensity: padGridColumnDensity, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
                 let columnCount = LiveFeedCategoryPresentation.effectiveColumnCount(
                     baseColumnCount: metrics.columnCount, isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
                 ScrollView {
                     LiveFeedSkeletonList(columnCount: columnCount).adaptiveCenteredFeedContainer(
                         maxWidth: AdaptiveLayoutPolicy.multiColumnFeedMaxWidth, horizontalInset: metrics.inset,
-                        trailingChromeClearance: AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy))
+                        trailingChromeClearance: viewport.trailingChromeClearance)
                 }.rootFloatingTabBarContentPadding().nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false)
                     .background(Color(.systemGroupedBackground))
             }.duoCoverFullWidthContainer().task { holder.configure(api: dependencies.api) }
@@ -81,7 +82,8 @@ struct LiveFeedScreenContent: View {
 
 private func liveFeedGridMetrics(
     size: CGSize, horizontalSizeClass: UserInterfaceSizeClass?,
-    padGridColumnDensity: PadGridColumnDensity = .defaultValue
+    padGridColumnDensity: PadGridColumnDensity = .defaultValue,
+    userInterfaceIdiom: UIUserInterfaceIdiom = .unspecified
 ) -> (
     inset: CGFloat, columnCount: Int) {
     guard size.width > 0 else { return (LibraryStore.standardPageHorizontalInset, 2) }
@@ -89,13 +91,9 @@ private func liveFeedGridMetrics(
         for: size.width, horizontalSizeClass: horizontalSizeClass, containerHeight: size.height, adaptiveEnabled: true)
     let columns = AdaptiveLayoutPolicy.feedGridColumnCount(
         containerWidth: size.width, containerHeight: size.height, horizontalSizeClass: horizontalSizeClass,
-        horizontalInset: inset, columnSpacing: 12, adaptiveEnabled: true, padGridColumnDensity: padGridColumnDensity)
+        horizontalInset: inset, columnSpacing: 12, adaptiveEnabled: true, padGridColumnDensity: padGridColumnDensity,
+        userInterfaceIdiom: userInterfaceIdiom)
     return (inset, columns)
-}
-
-nonisolated private struct LiveFeedViewportGeometry: Equatable, Sendable {
-    let safeSize: CGSize
-    let trailingChromeClearance: CGFloat
 }
 
 private struct LiveTitleScrollSample: Equatable {
@@ -118,7 +116,8 @@ struct LiveFeedView: View {
     @State private var trailingChromeClearance: CGFloat = 0
     private var gridMetrics: (inset: CGFloat, columnCount: Int) {
         let base = liveFeedGridMetrics(
-            size: containerSize, horizontalSizeClass: horizontalSizeClass, padGridColumnDensity: padGridColumnDensity)
+            size: containerSize, horizontalSizeClass: horizontalSizeClass, padGridColumnDensity: padGridColumnDensity,
+            userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
         return (
             base.inset,
             LiveFeedCategoryPresentation.effectiveColumnCount(
@@ -172,10 +171,7 @@ struct LiveFeedView: View {
             }.adaptiveCenteredFeedContainer(
                 maxWidth: AdaptiveLayoutPolicy.multiColumnFeedMaxWidth, horizontalInset: metrics.inset,
                 trailingChromeClearance: trailingChromeClearance).padding(.bottom, 22)
-        }.onGeometryChange(for: LiveFeedViewportGeometry.self) { geometry in
-            LiveFeedViewportGeometry(safeSize: AdaptiveLayoutPolicy.safeContentSize(for: geometry),
-                trailingChromeClearance: AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: geometry))
-        } action: { _, geometry in
+        }.onAdaptiveViewportChange(.grid) { geometry in
             let rounded = CGSize(width: geometry.safeSize.width, height: geometry.safeSize.height.rounded(.down))
             if abs(rounded.width - containerSize.width) > 0.5 || abs(rounded.height - containerSize.height) > 0.5 {
                 containerSize = rounded
@@ -399,7 +395,7 @@ private struct LiveFeedContent: View {
             } else {
                 LazyVGrid(columns: columns, spacing: 18) {
                     ForEach(viewModel.rooms) { room in roomLink(for: room) }
-                }
+                }.id(columns.count)
             }
         }
     }

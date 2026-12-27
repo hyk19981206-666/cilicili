@@ -4,7 +4,7 @@ import UIKit
 struct MineDeveloperDiagnosticsView: View {
     @AppStorage(PlaybackRecoveryTestSettings.showsPlayerMenuEntryKey) private var showsRecoveryTestEntry = false
     @AppStorage(PlaybackDeveloperMenuPolicy.showsPlayerDebugEntriesKey) private var showsPlayerDebugEntries = false
-    @ObservedObject var libraryStore: LibraryStore
+    let libraryStore: LibraryStore
     let api: BiliAPIClient
     var body: some View {
         Form {
@@ -90,7 +90,7 @@ struct MineDeveloperDiagnosticsView: View {
 
 struct MineHomeRecommendDiagnosticsView: View {
     @EnvironmentObject private var diagnosticsStore: HomeRecommendDiagnosticsStore
-    @EnvironmentObject private var libraryStore: LibraryStore
+    @Environment(LibraryStore.self) private var libraryStore
     @ObservedObject private var feedbackStore = HomeRecommendFeedbackCenter.shared
     @ObservedObject private var baselineMetricsStore = StageOneBaselineMetricsStore.shared
     private var snapshot: HomeRecommendDiagnosticsSnapshot { diagnosticsStore.snapshot }
@@ -264,7 +264,7 @@ struct MineHomeRecommendDiagnosticsView: View {
 }
 
 struct PlayerPerformanceLogView: View {
-    @EnvironmentObject private var libraryStore: LibraryStore
+    @Environment(LibraryStore.self) private var libraryStore
     @StateObject private var store = PlayerPerformanceStore.shared
     @State private var didCopy = false
     var body: some View {
@@ -391,7 +391,7 @@ private struct PlayerPerformanceSampleGroupRow: View {
                 PlayerPerformanceMetricText.msCell(
                     "播放器首帧", group.averagePlayerFirstFrameMilliseconds, icon: "play.rectangle")
                 PlayerPerformanceMetricText.msCell("播放地址", group.averagePlayURLMilliseconds, icon: "link")
-                PlayerPerformanceMetricText.msCell("Prepare", group.averagePrepareMilliseconds, icon: "gearshape")
+                PlayerPerformanceMetricText.msCell("Prepare", group.averagePrepareMilliseconds, icon: "gear")
                 PlayerPerformanceMetricText.msCell(
                     "Seek 恢复", group.averageSeekRecoveryMilliseconds, icon: "speedometer")
                 let coverage = group.averageSeekBufferReadyCoveragePercent
@@ -444,7 +444,7 @@ private struct PlayerPerformanceSessionRow: View {
                 PlayerPerformanceMetricText.msCell(
                     "详情", session.detailLoadMilliseconds, icon: "doc.text.magnifyingglass")
                 PlayerPerformanceMetricText.msCell("播放地址", session.playURLMilliseconds, icon: "link")
-                PlayerPerformanceMetricText.msCell("Prepare", session.prepareMilliseconds, icon: "gearshape")
+                PlayerPerformanceMetricText.msCell("Prepare", session.prepareMilliseconds, icon: "gear")
                 PlayerPerformanceMetricText.msCell(
                     "续播 Seek", session.resumeApplyMilliseconds, icon: "clock.arrow.circlepath")
                 PlayerPerformanceMetricText.msCell(
@@ -568,7 +568,7 @@ private struct PlayerPerformanceEventRow: View {
         case .detailLoadStart, .detailLoaded: "doc.text.magnifyingglass"
         case .playURLStart, .playURLLoaded: "link"
         case .playerCreated: "play.rectangle"
-        case .prepareRequested, .mediaPrepared, .prepareReturned: "gearshape"
+        case .prepareRequested, .mediaPrepared, .prepareReturned: "gear"
         case .playRequested: "play.fill"
         case .firstFrame: "bolt.fill"
         case .startupBreakdown: "chart.bar.xaxis"
@@ -770,7 +770,7 @@ extension PlaybackDetailPerformanceMilestone {
 }
 
 struct MineMainThreadHangDiagnosticsView: View {
-    @ObservedObject var libraryStore: LibraryStore
+    let libraryStore: LibraryStore
     @ObservedObject private var store = MainThreadHangDiagnosticsStore.shared
     @State private var copiedReport = false
 
@@ -857,7 +857,7 @@ struct MineMainThreadHangDiagnosticsView: View {
 }
 
 struct MineStartupAccelerationDiagnosticsView: View {
-    @ObservedObject var libraryStore: LibraryStore
+    let libraryStore: LibraryStore
     @ObservedObject private var perfStore = PlayerPerformanceStore.shared
     @State private var standby = StartupStandbyStats()
     @State private var snapshots: [SWRSnapshotCounter] = []

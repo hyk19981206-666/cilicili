@@ -10,6 +10,11 @@ nonisolated struct VideoDetailCommentDialogDisplayItem: Identifiable, Equatable 
         self.reply = reply
         display = VideoDetailCommentDisplayModel(comment: reply)
     }
+    init(reply: Comment, display: VideoDetailCommentDisplayModel) {
+        id = reply.id
+        self.reply = reply
+        self.display = display
+    }
 }
 
 private struct CommentReplyItemRowBody: View {
@@ -19,8 +24,6 @@ private struct CommentReplyItemRowBody: View {
     let comment: Comment
     let display: VideoDetailCommentDisplayModel
     let avatarSize: CGFloat
-    var usesDialogImageGrid = false
-    var expandsContentColumn = true
     var showDialog: (() -> Void)?
     var verticalPadding: CGFloat = 10
     var body: some View {
@@ -34,7 +37,7 @@ private struct CommentReplyItemRowBody: View {
             replyAction: replyAction, comment: comment)
     }
     @ViewBuilder private var contentColumn: some View {
-        let col = VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 CommentAuthorIdentity(name: display.authorName, owner: display.authorOwner, isVIP: display.isVIPAuthor)
                 if !display.timeText.isEmpty {
@@ -50,12 +53,7 @@ private struct CommentReplyItemRowBody: View {
                 typographyRole: .commentBody, onNonLinkTap: commentTapAction
             ).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4).fixedSize(horizontal: false, vertical: true)
             if !display.pictures.isEmpty {
-                if usesDialogImageGrid {
-                    DynamicCommentImageGrid(images: display.pictures).padding(.top, 8)
-                } else {
-                    CommentImageButton(images: display.pictures, transitionScope: comment.id.description).padding(
-                        .top, 8)
-                }
+                CommentImageButton(images: display.pictures, transitionScope: comment.id.description).padding(.top, 8)
             }
             if let showDialog {
                 Button(action: showDialog) {
@@ -65,7 +63,8 @@ private struct CommentReplyItemRowBody: View {
                 .buttonStyle(.plain).foregroundStyle(CommentPalette.replyAction).padding(.top, 8)
             }
         }
-        if expandsContentColumn { col.frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1) } else { col }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .layoutPriority(1)
     }
     private var replyAction: (() -> Void)? { replyToComment.map { action in { action(comment) } } }
     private var commentTapAction: (() -> Void)? {
@@ -174,10 +173,10 @@ struct CommentDialogSheet: View {
             CommentDialogPageView(
                 rootComment: rootComment, focusReply: focusReply, store: store, loadDialog: loadDialog,
                 reloadDialog: reloadDialog, loadMoreDialog: loadMoreDialog)
-        }.environment(\.videoCommentReplyComposerAction) { composerTarget = .reply(root: rootComment, parent: $0) }
-            .environment(\.commentReplyChainProvider) {
+        }.environment(\.videoCommentReplyComposerAction, .init { composerTarget = .reply(root: rootComment, parent: $0) })
+            .environment(\.commentReplyChainProvider, .init {
                 dialogReplyChain(endingAt: $0, store: store, rootComment: rootComment, focusReply: focusReply)
-            }.commentActionModals(coordinator: commentActionCoordinator, libraryStore: dependencies.libraryStore)
+            }).commentActionModals(coordinator: commentActionCoordinator, libraryStore: dependencies.libraryStore)
             .commentSheetPresentation(
                 onDismiss: { if let splitSheetDismiss { splitSheetDismiss() } else { dismiss() } },
                 onRefresh: { Task { await reloadDialog(rootComment, focusReply) } }
@@ -196,102 +195,26 @@ struct CommentDialogSheet: View {
 }
 
 private struct CommentDialogPageView: View {
-    @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.videoDetailStandardHorizontalInset) private var standardHorizontalInset
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let rootComment: Comment
     let focusReply: Comment
-    let store: VideoDetailCommentThreadRenderStore
+    @ObservedObject var store: VideoDetailCommentThreadRenderStore
     let loadDialog: (Comment, Comment) async -> Void
     let reloadDialog: (Comment, Comment) async -> Void
     let loadMoreDialog: (Comment, Comment) async -> Void
-    @State private var didScrollOnLoad = false
+
     var body: some View {
-        let snapshot = store.dialogSnapshot(for: rootComment, reply: focusReply)
-        let replyIDs = snapshot.items.map(\.id)
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    CommentReplyRootView(comment: rootComment).padding(.horizontal, standardHorizontalInset).padding(
-                        .vertical, 10)
-                    CommentSheetSectionBand()
-                    if !snapshot.items.isEmpty {
-                        Text("对话上下文 · \(BiliFormatters.compactCount(snapshot.items.count))")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(CommentPalette.authorName)
-                            .monospacedDigit()
-                            .padding(.horizontal, standardHorizontalInset)
-                            .padding(.vertical, 10)
-                        Divider()
-                    }
-                    dialogStateBody(snapshot: snapshot)
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .defersRemoteImageLoadsDuringFastScroll().nativeTopScrollEdgeEffect().task(
-                id: store.contentRevision
-            ) { await loadDialog(rootComment, focusReply) }.onAppear {
-                scrollToFocusedReply(using: proxy, replyIDs: replyIDs, animated: false)
-            }.onChange(of: replyIDs) { _, newIDs in scrollToFocusedReply(using: proxy, replyIDs: newIDs, animated: true)
-            }.task(id: "\(focusReply.id)-\(snapshot.state)-\(replyIDs.count)") {
-                guard !didScrollOnLoad, replyIDs.contains(focusReply.id) else { return }
-                let isLoaded = snapshot.state == .loaded
-                try? await Task.sleep(for: .milliseconds(isLoaded ? 140 : 90))
-                guard !Task.isCancelled else { return }
-                if isLoaded { didScrollOnLoad = true }
-                scrollToFocusedReply(using: proxy, replyIDs: replyIDs, animated: isLoaded)
-            }
-        }
-    }
-    @ViewBuilder private func dialogStateBody(snapshot: VideoDetailCommentThreadDialogSnapshot) -> some View {
-        let retry: () -> Void = { Task { await reloadDialog(rootComment, focusReply) } }
-        if snapshot.items.isEmpty && snapshot.state.isLoading {
-            CommentLoadingSkeletonList().padding(.horizontal, standardHorizontalInset).padding(.vertical, 6)
-        } else if snapshot.items.isEmpty, case .failed(let message) = snapshot.state {
-            CommentErrorView(message: message, retry: retry).padding(.horizontal, standardHorizontalInset).padding(
-                .vertical, 16)
-        } else if snapshot.items.isEmpty {
-            EmptyStateView(title: "暂无对话", systemImage: "text.bubble", message: "暂时没有找到这条回复的上下文。").padding(
-                .horizontal, standardHorizontalInset
-            ).padding(.vertical, 16)
-        } else {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(snapshot.items) { item in
-                    CommentReplyItemRowBody(
-                        comment: item.reply, display: item.display, avatarSize: CommentRowMetrics.subReplyAvatarSize,
-                        usesDialogImageGrid: true, expandsContentColumn: true
-                    ).padding(.horizontal, standardHorizontalInset).frame(maxWidth: .infinity, alignment: .leading)
-                        .commentHighlightFlash(
-                            isHighlighted: item.id == focusReply.id, tintColor: appTintColor, steadyOpacity: 0.06
-                        ).id(item.id)
-                    Divider().padding(
-                        .leading, standardHorizontalInset + CommentRowMetrics.subReplyContentLeadingOffset)
-                }
-                if case .failed(let message) = snapshot.state {
-                    CommentErrorView(message: message, retry: retry).padding(.horizontal, standardHorizontalInset)
-                        .padding(.vertical, 16)
-                } else if snapshot.state.isLoading {
-                    InlineLoadingStateView(title: "正在加载更多对话").padding(.horizontal, standardHorizontalInset).padding(
-                        .vertical, 10)
-                } else if snapshot.hasMore {
-                    Button {
-                        Task { await loadMoreDialog(rootComment, focusReply) }
-                    } label: {
-                        Label("查看更多对话", systemImage: "chevron.down").font(.caption.weight(.semibold)).frame(
-                            maxWidth: .infinity, minHeight: 44, alignment: .leading
-                        ).padding(.horizontal, standardHorizontalInset).contentShape(Rectangle())
-                    }.buttonStyle(.plain).foregroundStyle(CommentPalette.replyAction)
-                }
-            }
-        }
-    }
-    private func scrollToFocusedReply(using proxy: ScrollViewProxy, replyIDs: [Int], animated: Bool) {
-        guard replyIDs.contains(focusReply.id) else { return }
-        DispatchQueue.main.async {
-            if animated && !reduceMotion {
-                withAnimation(.easeInOut(duration: 0.22)) { proxy.scrollTo(focusReply.id, anchor: .center) }
-            } else {
-                proxy.scrollTo(focusReply.id, anchor: .center)
-            }
+        CommentDialogThreadTableHostView(
+            rootComment: rootComment,
+            focusReply: focusReply,
+            snapshot: store.dialogSnapshot(for: rootComment, reply: focusReply),
+            horizontalPadding: standardHorizontalInset,
+            replyComposerSource: .environment,
+            reload: { Task { await reloadDialog(rootComment, focusReply) } },
+            loadMore: { Task { await loadMoreDialog(rootComment, focusReply) } }
+        )
+        .task(id: store.contentRevision) {
+            await loadDialog(rootComment, focusReply)
         }
     }
 }
@@ -368,20 +291,20 @@ struct CommentRepliesSheet: View {
                     reloadReplies: reloadReplies, loadMoreReplies: loadMoreReplies,
                     loadFoldedReplies: loadFoldedReplies, selectReplySort: selectReplySort,
                     showDialog: { dialogPath.append($0) }, loadReplies: loadReplies
-                ).environment(\.commentReplyChainProvider) { target in
+                ).environment(\.commentReplyChainProvider, .init { target in
                     CommentReplyTreeBuilder.replyChain(
                         endingAt: target, in: store.replies(for: rootComment), rootComment: rootComment)
-                }
+                })
             },
             destinationContent: { reply in
                 CommentDialogPageView(
                     rootComment: rootComment, focusReply: reply, store: store, loadDialog: loadDialog,
                     reloadDialog: reloadDialog, loadMoreDialog: loadMoreDialog
-                ).environment(\.commentReplyChainProvider) {
+                ).environment(\.commentReplyChainProvider, .init {
                     dialogReplyChain(endingAt: $0, store: store, rootComment: rootComment, focusReply: reply)
-                }
+                })
             }
-        ).environment(\.videoCommentReplyComposerAction) { composerTarget = .reply(root: rootComment, parent: $0) }
+        ).environment(\.videoCommentReplyComposerAction, .init { composerTarget = .reply(root: rootComment, parent: $0) })
             .commentActionModals(coordinator: commentActionCoordinator, libraryStore: dependencies.libraryStore)
             .commentSheetPresentation(
                 onDismiss: dismissSheet,
@@ -413,22 +336,20 @@ struct CommentRepliesSheet: View {
 }
 
 private struct CommentRepliesSheetContentHost: View {
-    @Environment(\.videoDetailStandardHorizontalInset) private var standardHorizontalInset
     @Environment(\.commentModerationContext) private var moderationContext
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.videoDetailStandardHorizontalInset) private var standardHorizontalInset
     let rootComment: Comment
     @ObservedObject var store: VideoDetailCommentThreadRenderStore
     let highlightedReplyID: Int?
     let isActiveScreen: Bool
+    let defaultViewMode: CommentReplySheetViewMode
     let reloadReplies: (Comment) async -> Void
     let loadMoreReplies: (Comment) async -> Void
     let loadFoldedReplies: (Comment) async -> Void
     let selectReplySort: (CommentSort, Comment) async -> Void
     let showDialog: (Comment) -> Void
     let loadReplies: (Comment) async -> Void
-    @StateObject private var treeCoordinator: CommentReplyTreeCoordinator
-    @State private var didCompleteLoadedAnchorScroll = false
-    @State private var anchorHighlightTrigger = 0
+
     init(
         rootComment: Comment, store: VideoDetailCommentThreadRenderStore, highlightedReplyID: Int? = nil,
         isActiveScreen: Bool = true, defaultViewMode: CommentReplySheetViewMode = .linear,
@@ -441,7 +362,7 @@ private struct CommentRepliesSheetContentHost: View {
         self.store = store
         self.highlightedReplyID = highlightedReplyID
         self.isActiveScreen = isActiveScreen
-        _treeCoordinator = StateObject(wrappedValue: CommentReplyTreeCoordinator(initialMode: defaultViewMode))
+        self.defaultViewMode = defaultViewMode
         self.reloadReplies = reloadReplies
         self.loadMoreReplies = loadMoreReplies
         self.loadFoldedReplies = loadFoldedReplies
@@ -449,167 +370,39 @@ private struct CommentRepliesSheetContentHost: View {
         self.showDialog = showDialog
         self.loadReplies = loadReplies
     }
-    private func treeStateSnapshot() -> (Int, Bool, Bool, Bool) {
+
+    private func treeStateSnapshot() -> (loadedCount: Int, hasMore: Bool, hasFoldCard: Bool, isFailed: Bool) {
         let current = store.repliesSnapshot(for: rootComment)
-        let failed: Bool
-        if case .failed = current.state { failed = true } else { failed = false }
-        return (current.replies.count, current.hasMoreReplies, current.foldCard != nil, failed)
+        return CommentReplyThreadPresentationPolicy.treeStateSnapshot(
+            replyCount: current.replies.count, hasMoreReplies: current.hasMoreReplies,
+            hasFoldCard: current.foldCard != nil, state: current.state)
     }
+
     var body: some View {
-        let pad = standardHorizontalInset
-        let snapshot = store.repliesSnapshot(for: rootComment)
-        let totalReplyCount = max(rootComment.replyCount ?? 0, snapshot.replies.count)
-        let blockedAuthorMIDs = Set(moderationContext?.api.libraryStore.blockedCommentAuthorMIDs.map(Int.init) ?? [])
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    CommentReplyRootView(comment: rootComment).padding(.horizontal, pad).padding(.vertical, 8)
-                    CommentSheetSectionBand()
-                    CommentRepliesHeaderBar(
-                        totalCount: totalReplyCount, selectedSort: store.replySort(for: rootComment),
-                        isInteractive: !snapshot.state.isLoading,
-                        isTreeMode: treeCoordinator.isTreeMode,
-                        isLoadingAllForTree: treeCoordinator.isLoadingAllForTree,
-                        treeProgress: treeCoordinator.loadProgress,
-                        selectSort: { sort in Task { await selectReplySort(sort, rootComment) } }
-                    ).padding(.horizontal, pad).padding(.vertical, 10)
-                    repliesContentBody(snapshot: snapshot, blockedAuthorMIDs: blockedAuthorMIDs, pad: pad)
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .defersRemoteImageLoadsDuringFastScroll().nativeTopScrollEdgeEffect().task(
-                id: "\(store.contentRevision)-\(isActiveScreen)"
-            ) {
-                guard isActiveScreen else { return }
-                await loadReplies(rootComment)
-            }.task(id: "\(isActiveScreen)-\(highlightedReplyID ?? -1)-\(snapshot.state)-\(snapshot.replies.count)") {
-                guard isActiveScreen, let targetID = highlightedReplyID, !didCompleteLoadedAnchorScroll,
-                    snapshot.replies.contains(where: { $0.id == targetID })
-                else { return }
-                let isLoaded = snapshot.state == .loaded
-                if treeCoordinator.isTreeMode {
-                    treeCoordinator.expandAncestors(of: targetID, in: snapshot.replies, rootID: rootComment.rpid)
-                }
-                try? await Task.sleep(for: .milliseconds(isLoaded ? 180 : 120))
-                guard !Task.isCancelled else { return }
-                if isLoaded { didCompleteLoadedAnchorScroll = true }
-                if reduceMotion {
-                    proxy.scrollTo(targetID, anchor: .center)
-                } else {
-                    withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(targetID, anchor: .center) }
-                }
-                if isLoaded {
-                    anchorHighlightTrigger &+= 1
-                    try? await Task.sleep(for: .milliseconds(220))
-                    guard !Task.isCancelled else { return }
-                    proxy.scrollTo(targetID, anchor: .center)
-                }
-            }.onChange(of: treeCoordinator.focusScrollRevision) { _, _ in
-                guard let targetID = treeCoordinator.focusedNodeID else { return }
-                DispatchQueue.main.async {
-                    if reduceMotion {
-                        proxy.scrollTo(targetID, anchor: .center)
-                    } else {
-                        withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(targetID, anchor: .center) }
-                    }
-                }
-            }
-        }.commentTreeLoadConfirmation(coordinator: treeCoordinator) {
-            treeCoordinator.startLoadingAllAndEnableTree(
-                totalCount: totalReplyCount, stateProvider: treeStateSnapshot,
-                loadMore: { await loadMoreReplies(rootComment) }, loadFolded: { await loadFoldedReplies(rootComment) })
+        let blockedAuthorMIDs = CommentReplyThreadPresentationPolicy.blockedMIDs(
+            from: moderationContext?.api.libraryStore.blockedCommentAuthorMIDs ?? [])
+        CommentRepliesThreadTableHostView(
+            rootComment: rootComment,
+            snapshot: store.repliesSnapshot(for: rootComment),
+            selectedSort: store.replySort(for: rootComment),
+            blockedAuthorMIDs: blockedAuthorMIDs,
+            horizontalPadding: standardHorizontalInset,
+            highlightedReplyID: highlightedReplyID,
+            isActiveScreen: isActiveScreen,
+            defaultViewMode: defaultViewMode,
+            replyComposerSource: .environment,
+            treeStateProvider: treeStateSnapshot,
+            selectSort: { sort in Task { await selectReplySort(sort, rootComment) } },
+            showDialog: showDialog,
+            reload: { Task { await reloadReplies(rootComment) } },
+            loadMore: { Task { await loadMoreReplies(rootComment) } },
+            loadMoreAsync: { await loadMoreReplies(rootComment) },
+            loadFolded: { Task { await loadFoldedReplies(rootComment) } },
+            loadFoldedAsync: { await loadFoldedReplies(rootComment) }
+        )
+        .task(id: "\(store.contentRevision)-\(isActiveScreen)") {
+            guard isActiveScreen else { return }
+            await loadReplies(rootComment)
         }
-    }
-    @ViewBuilder private func repliesContentBody(
-        snapshot: VideoDetailCommentThreadRepliesSnapshot, blockedAuthorMIDs: Set<Int>, pad: CGFloat
-    ) -> some View {
-        if snapshot.replies.isEmpty && snapshot.state.isLoading {
-            CommentLoadingSkeletonList().padding(.horizontal, pad).padding(.vertical, 6)
-        } else if snapshot.replies.isEmpty, case .failed(let message) = snapshot.state {
-            CommentErrorView(message: message) { Task { await reloadReplies(rootComment) } }.padding(.horizontal, pad)
-                .padding(.vertical, 16)
-        } else if snapshot.replies.isEmpty {
-            EmptyStateView(title: "暂无回复", systemImage: "bubble.left.and.bubble.right", message: "还没有回复，来写第一条吧。")
-                .padding(.horizontal, pad).padding(.vertical, 16)
-        } else {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                if treeCoordinator.isTreeMode {
-                    let displaysByID = Dictionary(uniqueKeysWithValues: snapshot.replyDisplays.map { ($0.id, $0) })
-                    let nodes = treeCoordinator.visibleNodes(
-                        replies: snapshot.replies, rootID: rootComment.rpid, blockedMIDs: blockedAuthorMIDs)
-                    if !nodes.isEmpty && nodes.allSatisfy({ $0.depth == 0 && !$0.hasChildren }) {
-                        Text("树状视图（目前均为直接回复主评论）").font(.caption2).foregroundStyle(.secondary).padding(
-                            .horizontal, pad
-                        ).padding(.vertical, 6)
-                    }
-                    ForEach(nodes) { node in
-                        let item =
-                            displaysByID[node.id]
-                            ?? VideoDetailCommentReplyDisplayItem(
-                                id: node.comment.id, reply: node.comment,
-                                display: VideoDetailCommentDisplayModel(comment: node.comment), canShowDialog: false)
-                        CommentThreadedNodeRow(
-                            node: node, isCollapsed: treeCoordinator.collapsedNodeIDs.contains(node.id),
-                            isHighlighted: node.id == highlightedReplyID || node.id == treeCoordinator.focusedNodeID,
-                            highlightTrigger: node.id == highlightedReplyID ? anchorHighlightTrigger : treeCoordinator.focusScrollRevision,
-                            onToggleCollapse: node.hasChildren
-                                ? { treeCoordinator.toggleCollapse(nodeID: node.id) } : nil,
-                            onFocusParent: node.parentID != nil ? { treeCoordinator.focusParent(of: node) } : nil
-                        ) {
-                            CommentReplyDetailRow(
-                                item: item, isHighlighted: false,
-                                avatarSize: node.depth > 0
-                                    ? CommentRowMetrics.nestedSubReplyAvatarSize : CommentRowMetrics.subReplyAvatarSize,
-                                showDialog: nil)
-                        }.padding(.horizontal, pad).id(node.id)
-                        Divider().padding(
-                            .leading,
-                            pad
-                                + (node.depth > 0
-                                    ? CommentRowMetrics.nestedSubReplyContentLeadingOffset
-                                    : CommentRowMetrics.subReplyContentLeadingOffset)
-                                + CommentThreadedLayout.indentWidth(for: node.depth)
-                        ).padding(.trailing, pad)
-                    }
-                } else {
-                    ForEach(snapshot.replyDisplays) { replyDisplay in
-                        CommentReplyDetailRow(
-                            item: replyDisplay, isHighlighted: replyDisplay.id == highlightedReplyID,
-                            highlightTrigger: replyDisplay.id == highlightedReplyID ? anchorHighlightTrigger : 0,
-                            showDialog: replyDisplay.canShowDialog ? { showDialog(replyDisplay.reply) } : nil
-                        ).padding(.horizontal, pad).id(replyDisplay.id)
-                        Divider().padding(.leading, pad + CommentRowMetrics.subReplyContentLeadingOffset).padding(
-                            .trailing, pad)
-                    }
-                }
-                repliesFooter(snapshot: snapshot).padding(.horizontal, pad).padding(.vertical, 12)
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-    private func repliesFooter(snapshot: VideoDetailCommentThreadRepliesSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if snapshot.hasLoadedReplies, snapshot.state.isLoading {
-                InlineLoadingStateView(title: "加载更多回复")
-            } else if case .failed(let message) = snapshot.state {
-                CommentErrorView(message: message) { Task { await loadMoreReplies(rootComment) } }
-            } else if snapshot.hasMoreReplies {
-                footerExpandButton("查看更多回复") { await loadMoreReplies(rootComment) }
-            } else if let foldCard = snapshot.foldCard {
-                if snapshot.isLoadingFoldedReplies {
-                    InlineLoadingStateView(title: "正在展开折叠回复")
-                } else {
-                    footerExpandButton(foldCard.bottomText) { await loadFoldedReplies(rootComment) }
-                }
-            }
-        }
-    }
-    private func footerExpandButton(_ title: String, action: @escaping () async -> Void) -> some View {
-        Button {
-            Task { await action() }
-        } label: {
-            Label(title, systemImage: "chevron.down")
-                .font(.caption.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).foregroundStyle(CommentPalette.replyAction)
     }
 }

@@ -3,14 +3,15 @@ import Foundation
 import SwiftUI
 
 enum VideoDetailRelatedStyle {
-    static let sectionSpacing: CGFloat = 6
-    static let sectionTopPadding: CGFloat = 12
+    static let sectionSpacing: CGFloat = 2
+    static let sectionTopPadding: CGFloat = 20
     static let sectionBottomPadding: CGFloat = 7
     static let horizontalPadding: CGFloat = 12
+    static let headerTopPadding: CGFloat = 14
     static let headerSpacing: CGFloat = 8
     static let retryVerticalPadding: CGFloat = 16
     static let retrySpacing: CGFloat = 10
-    static let rowVerticalPadding: CGFloat = 10
+    static let rowVerticalPadding: CGFloat = 6
     static let gridColumnSpacing: CGFloat = 16
     static let gridRowSpacing: CGFloat = 4
     static let placeholderCount = 6
@@ -25,6 +26,9 @@ enum VideoDetailRelatedStyle {
     static let rowTitleMinHeight: CGFloat = 36
     static let standardCoverMaximumPixelLength = 480
     static let conservativeCoverMaximumPixelLength = 360
+    static let initialSyncPrepareRowLimit = 6
+    static let standardPrefetchArtworkLimit = 6
+    static let compactPrefetchArtworkLimit = 3
 }
 
 struct VideoDetailRelatedListLayout {
@@ -127,7 +131,7 @@ struct VideoDetailRelatedRenderSnapshot: Equatable {
 }
 
 @MainActor final class VideoDetailRelatedRenderStore: ObservableObject {
-    @Published private var snapshot = VideoDetailRelatedRenderSnapshot()
+    @Published private(set) var snapshot = VideoDetailRelatedRenderSnapshot()
     private var deferredSnapshot = VideoDetailDeferredValue<VideoDetailRelatedRenderSnapshot>()
     var related: [VideoItem] { snapshot.related }
     var relatedItems: [VideoDetailRelatedDisplayItem] { snapshot.relatedItems }
@@ -211,7 +215,7 @@ nonisolated enum VideoDetailRelatedSelectionPolicy {
 struct VideoDetailRelatedHeader: View {
     let isLoading: Bool
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: VideoDetailRelatedStyle.headerTopPadding) {
             Divider()
             HStack(spacing: VideoDetailRelatedStyle.headerSpacing) {
                 Text("相关推荐").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
@@ -248,7 +252,6 @@ struct VideoDetailRelatedPlaceholderList: View {
                         titleMinHeight: VideoDetailRelatedStyle.rowTitleMinHeight, authorStyle: .plain,
                         metadataStyle: .related
                     ).padding(.vertical, VideoDetailRelatedStyle.rowVerticalPadding)
-                    Divider().padding(.leading, layout.dividerLeadingPadding)
                 }
             }
         }
@@ -266,7 +269,7 @@ extension EnvironmentValues {
     }
 }
 
-private struct VideoDetailRelatedRow: View, Equatable {
+struct VideoDetailRelatedRow: View, Equatable {
     let item: VideoDetailRelatedDisplayItem
     let coverSize: CGSize
     static func == (lhs: VideoDetailRelatedRow, rhs: VideoDetailRelatedRow) -> Bool {
@@ -285,7 +288,7 @@ private struct VideoDetailRelatedRow: View, Equatable {
     }
 }
 
-@MainActor private struct VideoDetailRelatedPreloadActions {
+@MainActor struct VideoDetailRelatedPreloadActions {
     @Binding var preloadedVideoIDs: Set<String>
     let api: BiliAPIClient
     let runtimeSettings: VideoDetailRuntimeSettingsSnapshot
@@ -380,7 +383,7 @@ private struct VideoDetailRelatedRow: View, Equatable {
     }
 }
 
-private struct VideoDetailRelatedRowContextMenu: ViewModifier {
+struct VideoDetailRelatedRowContextMenu: ViewModifier {
     @EnvironmentObject private var dependencies: AppDependencies
     @Environment(\.openVideoOwnerRouteAction) private var openVideoOwnerRoute
     let video: VideoItem
@@ -595,7 +598,10 @@ extension VideoDetailViewModel {
     func prefetchRelatedArtwork(_ videos: [VideoItem]) {
         let bvid = detail.bvid
         let usesCompactArtwork = shouldUseCompactRelatedArtwork
-        let prefetchLimit = usesCompactArtwork ? 2 : 3
+        let prefetchLimit =
+            usesCompactArtwork
+            ? VideoDetailRelatedStyle.compactPrefetchArtworkLimit
+            : VideoDetailRelatedStyle.standardPrefetchArtworkLimit
         let activeScene =
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first {
                 $0.activationState == .foregroundActive

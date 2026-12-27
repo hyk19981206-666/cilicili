@@ -12,7 +12,7 @@ import XCTest
         defer { deps.libraryStore.resetVisibleRootTabs() }
         let rootView = RootTabView().nativeBottomScrollEdgeBlur().environmentObject(deps).environmentObject(
             deps.sessionStore
-        ).environmentObject(deps.libraryStore).environmentObject(deps.homeRecommendDiagnosticsStore)
+        ).environmentObject(deps.libraryStore).environment(deps.libraryStore).environmentObject(deps.homeRecommendDiagnosticsStore)
         let window = try makeHostedWindow(rootView: rootView)
         defer { tearDownWindow(window) }
         try await Task.sleep(for: .milliseconds(600))
@@ -227,7 +227,7 @@ import XCTest
         let driver = Driver()
         let view = Host(driver: driver, holder: holder)
             .environmentObject(deps).environmentObject(deps.sessionStore)
-            .environmentObject(deps.libraryStore).environmentObject(deps.homeRecommendDiagnosticsStore)
+            .environmentObject(deps.libraryStore).environment(deps.libraryStore).environmentObject(deps.homeRecommendDiagnosticsStore)
         let window = try makeHostedWindow(rootView: view)
         defer { tearDownWindow(window) }
         await waitUntil(timeout: 2.0) { self.findTabBarController(in: window.rootViewController) != nil }
@@ -301,7 +301,7 @@ import XCTest
         let driver = Driver()
         let view = Host(driver: driver)
             .environmentObject(deps).environmentObject(deps.sessionStore)
-            .environmentObject(deps.libraryStore).environmentObject(deps.homeRecommendDiagnosticsStore)
+            .environmentObject(deps.libraryStore).environment(deps.libraryStore).environmentObject(deps.homeRecommendDiagnosticsStore)
         let window = try makeHostedWindow(rootView: view)
         defer { tearDownWindow(window) }
         await waitUntil(timeout: 2.0) { self.findTabBarController(in: window.rootViewController) != nil }
@@ -346,7 +346,7 @@ import XCTest
             .nativeBottomScrollEdgeBlur()
             .environmentObject(deps)
             .environmentObject(deps.sessionStore)
-            .environmentObject(deps.libraryStore)
+            .environmentObject(deps.libraryStore).environment(deps.libraryStore)
             .environmentObject(deps.homeRecommendDiagnosticsStore)
 
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -596,7 +596,7 @@ import XCTest
                             }
                         }
                         .environmentObject(deps)
-                        .environmentObject(deps.libraryStore)
+                        .environmentObject(deps.libraryStore).environment(deps.libraryStore)
                         .environmentObject(deps.sessionStore)
                     }
             }
@@ -707,7 +707,7 @@ import XCTest
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 .environmentObject(deps)
-                .environmentObject(deps.libraryStore)
+                .environmentObject(deps.libraryStore).environment(deps.libraryStore)
                 .environmentObject(deps.sessionStore)
             }
         }
@@ -812,13 +812,13 @@ import XCTest
                                         submitReply: { _, _, _ in }
                                     )
                                     .environmentObject(deps)
-                                    .environmentObject(deps.libraryStore)
+                                    .environmentObject(deps.libraryStore).environment(deps.libraryStore)
                                     .environmentObject(deps.sessionStore)
                                 }
                         }
                 }
                 .environmentObject(deps)
-                .environmentObject(deps.libraryStore)
+                .environmentObject(deps.libraryStore).environment(deps.libraryStore)
                 .environmentObject(deps.sessionStore)
             }
         }
@@ -1651,7 +1651,7 @@ import XCTest
             .nativeBottomScrollEdgeBlur()
             .environmentObject(deps)
             .environmentObject(deps.sessionStore)
-            .environmentObject(deps.libraryStore)
+            .environmentObject(deps.libraryStore).environment(deps.libraryStore)
             .environmentObject(deps.homeRecommendDiagnosticsStore)
 
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -2748,7 +2748,7 @@ import XCTest
             .nativeBottomScrollEdgeBlur()
             .environmentObject(deps)
             .environmentObject(deps.sessionStore)
-            .environmentObject(deps.libraryStore)
+            .environmentObject(deps.libraryStore).environment(deps.libraryStore)
             .environmentObject(deps.homeRecommendDiagnosticsStore)
 
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -2964,7 +2964,7 @@ import XCTest
         defer { deps.libraryStore.resetVisibleRootTabs() }
         let rootView = RootTabView().nativeBottomScrollEdgeBlur().environmentObject(deps).environmentObject(
             deps.sessionStore
-        ).environmentObject(deps.libraryStore).environmentObject(deps.homeRecommendDiagnosticsStore)
+        ).environmentObject(deps.libraryStore).environment(deps.libraryStore).environmentObject(deps.homeRecommendDiagnosticsStore)
         let window = try makeHostedWindow(rootView: rootView)
         defer { tearDownWindow(window) }
         await waitUntil(timeout: 3.0) { self.findTabBarController(in: window.rootViewController) != nil }
@@ -3078,7 +3078,7 @@ import XCTest
         }
         let rootView = RootTabView().nativeBottomScrollEdgeBlur().environmentObject(deps).environmentObject(
             deps.sessionStore
-        ).environmentObject(deps.libraryStore).environmentObject(deps.homeRecommendDiagnosticsStore)
+        ).environmentObject(deps.libraryStore).environment(deps.libraryStore).environmentObject(deps.homeRecommendDiagnosticsStore)
         let window = try makeHostedWindow(rootView: rootView)
         defer { tearDownWindow(window) }
         await waitUntil(timeout: 3.0) { self.findTabBarController(in: window.rootViewController) != nil }

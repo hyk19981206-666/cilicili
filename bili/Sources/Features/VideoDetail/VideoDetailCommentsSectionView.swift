@@ -34,7 +34,7 @@ struct CommentImageButton: View {
     }
 }
 
-struct CommentSkeletonColumnMetrics: Equatable {
+nonisolated struct CommentSkeletonColumnMetrics: Equatable {
     let nameWidth: CGFloat
     let metaWidth: CGFloat
     let likeWidth: CGFloat
@@ -204,27 +204,6 @@ struct CommentUnavailableStateView: View {
                 }
             }
         }
-    }
-}
-
-struct CommentErrorView: View {
-    @Environment(\.appThemeTintColor) private var appTintColor
-    let message: String
-    let retry: () -> Void
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
-                Text("评论加载失败").font(.subheadline.weight(.semibold))
-            }
-            Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            Button(action: retry) { Label("重试", systemImage: "arrow.clockwise").font(.caption.weight(.semibold)) }
-                .buttonStyle(.bordered).buttonBorderShape(.capsule).tint(appTintColor)
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(13).background(VideoDetailTheme.secondarySurface)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous)).overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(
-                    Color(.separator).opacity(0.08), lineWidth: 0.6)
-            }
     }
 }
 
@@ -541,7 +520,10 @@ struct VideoDetailLoadedCommentsContentPage: View {
     var trailingHorizontalInset: CGFloat? = nil
     let isActive: Bool
     var showsInlineHeader: Bool = true
+    var usesAutomaticSheetSafeArea: Bool = false
+    var tableAccessibilityIdentifier: String = "comments.list"
     let tabSwipeDriver: VideoDetailTabSwipeDriver?
+    var contentTapGuard: VideoDetailContentTapGuard? = nil
     let sheetDriver: VideoDetailContentSheetDriver?
     let showsBottomEdgeEffect: Bool
     let scrollAdjustment: VideoDetailScrollAdjustment?
@@ -560,6 +542,8 @@ struct VideoDetailLoadedCommentsContentPage: View {
     @Environment(\.commentModerationContext) private var commentModerationContext
     @Environment(\.commentActionCoordinator) private var commentActionCoordinator
     @Environment(\.openAppURLAction) private var openAppURL
+    @Environment(\.openVideoOwnerRouteAction) private var openVideoOwnerRoute
+    @Environment(\.shouldAllowVideoRouteTap) private var shouldAllowVideoRouteTap
     let viewModel: VideoDetailViewModel
     let onReply: (Comment) -> Void
     var onReplyInThread: ((Comment, Comment) -> Void)? = nil
@@ -581,7 +565,8 @@ struct VideoDetailLoadedCommentsContentPage: View {
                 commentInlineReplyExpandThreshold: commentInlineReplyExpandThreshold,
                 commentLikeTarget: commentLikeTarget, commentTimestampJumpContext: commentTimestampJumpContext,
                 commentModerationContext: commentModerationContext, commentActionCoordinator: commentActionCoordinator,
-                openAppURL: openAppURL), context: context
+                openAppURL: openAppURL?.closure, openVideoOwnerRoute: openVideoOwnerRoute?.closure,
+                shouldAllowVideoRouteTap: shouldAllowVideoRouteTap?.action), context: context
         ).background {
             Color.clear.allowsHitTesting(false).accessibilityHidden(true).task(
                 id: store.commentsLoadTaskID(autoLoads: true)

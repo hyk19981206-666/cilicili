@@ -497,7 +497,7 @@ private struct DynamicUPHubSplitView: View {
                 if let liveRoom = item.liveRoom {
                     DynamicUPLiveRoomPill(
                         liveRoom: liveRoom, label: "直播", compact: true,
-                        onOpen: openLiveRoom, onPrewarm: prewarmLiveRoom)
+                        onOpen: openLiveRoom?.closure, onPrewarm: prewarmLiveRoom?.closure)
                 }
             }
             .padding(.horizontal, 8)
@@ -523,7 +523,7 @@ private struct DynamicUPHubSplitView: View {
         .contextMenu {
             DynamicUPContextMenuItems(
                 item: item, onSelectUP: onSelectUP,
-                onOpenLiveRoom: openLiveRoom, onOpenSpace: openVideoOwnerRoute)
+                onOpenLiveRoom: openLiveRoom?.closure, onOpenSpace: openVideoOwnerRoute?.closure)
         }
     }
 
@@ -668,8 +668,8 @@ struct DynamicUPSelectedHeaderCard: View {
                     liveRoom: liveRoom,
                     label: stacksActions ? "直播间" : "进入直播间",
                     compact: false,
-                    onOpen: openLiveRoom,
-                    onPrewarm: prewarmLiveRoom)
+                    onOpen: openLiveRoom?.closure,
+                    onPrewarm: prewarmLiveRoom?.closure)
             }
             if stacksActions {
                 Spacer(minLength: 8)
@@ -769,8 +769,9 @@ private struct DynamicUPHubWorkbenchView: View {
     var body: some View {
         let sections = hubModel.sections
         GeometryReader { proxy in
-            let safeSize = AdaptiveLayoutPolicy.safeContentSize(for: proxy)
-            let trailingChromeClearance = AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy)
+            let viewport = AdaptiveLayoutPolicy.viewport(for: proxy, kind: .content)
+            let safeSize = viewport.safeSize
+            let trailingChromeClearance = viewport.trailingChromeClearance
             let horizontalInset = AdaptiveLayoutPolicy.horizontalInset(
                 for: safeSize.width, horizontalSizeClass: horizontalSizeClass,
                 containerHeight: safeSize.height, adaptiveEnabled: true)
@@ -930,7 +931,7 @@ private struct DynamicUPHubWorkbenchView: View {
                     if let liveRoom = item.liveRoom {
                         DynamicUPLiveRoomPill(
                             liveRoom: liveRoom, label: "看直播", compact: true,
-                            onOpen: openLiveRoom, onPrewarm: prewarmLiveRoom)
+                            onOpen: openLiveRoom?.closure, onPrewarm: prewarmLiveRoom?.closure)
                         .padding(.top, 2)
                     }
                 }
@@ -964,7 +965,7 @@ private struct DynamicUPHubWorkbenchView: View {
         .contextMenu {
             DynamicUPContextMenuItems(
                 item: item, onSelectUP: onSelectUP,
-                onOpenLiveRoom: openLiveRoom, onOpenSpace: openVideoOwnerRoute)
+                onOpenLiveRoom: openLiveRoom?.closure, onOpenSpace: openVideoOwnerRoute?.closure)
         }
     }
 
@@ -1065,7 +1066,7 @@ private struct DynamicUPHubWorkbenchView: View {
         .contextMenu {
             DynamicUPContextMenuItems(
                 item: item, onSelectUP: onSelectUP,
-                onOpenLiveRoom: openLiveRoom, onOpenSpace: openVideoOwnerRoute)
+                onOpenLiveRoom: openLiveRoom?.closure, onOpenSpace: openVideoOwnerRoute?.closure)
         }
     }
 
@@ -1115,7 +1116,7 @@ private struct DynamicUPHubWorkbenchView: View {
         .contextMenu {
             DynamicUPContextMenuItems(
                 item: item, onSelectUP: onSelectUP,
-                onOpenLiveRoom: openLiveRoom, onOpenSpace: openVideoOwnerRoute)
+                onOpenLiveRoom: openLiveRoom?.closure, onOpenSpace: openVideoOwnerRoute?.closure)
         }
     }
 

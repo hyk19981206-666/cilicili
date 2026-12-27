@@ -108,22 +108,15 @@ private enum LoginSheet: Identifiable, Hashable {
     @Published var viewModel: MineViewModel?
     @Published var accountMessageViewModel: AccountMessageCenterViewModel?
     @Published private(set) var totalUnreadMessageCount = 0
-    private var cancellable: AnyCancellable?
     private var messageUnreadCancellable: AnyCancellable?
-    private var lastSnapshot: MineRenderSnapshot?
+    private var observation: RenderSnapshotObserver<MineRenderSnapshot>?
     func configure(api: BiliAPIClient, sessionStore: SessionStore, accountMessageService: AccountMessageService) {
         if viewModel == nil {
             let viewModel = MineViewModel(api: api, sessionStore: sessionStore)
             self.viewModel = viewModel
-            lastSnapshot = MineRenderSnapshot(viewModel)
-            cancellable = viewModel.objectWillChange.sink { [weak self] _ in
-                Task { @MainActor [weak self, weak viewModel] in
-                    guard let self, let viewModel else { return }
-                    let snapshot = MineRenderSnapshot(viewModel)
-                    guard snapshot != self.lastSnapshot else { return }
-                    self.lastSnapshot = snapshot
-                    self.objectWillChange.send()
-                }
+            observation = RenderSnapshotObserver(viewModel, snapshot: MineRenderSnapshot.init) { [weak self] source in
+                guard let self, self.viewModel === source else { return }
+                self.objectWillChange.send()
             }
         }
         if accountMessageViewModel == nil {
@@ -688,7 +681,7 @@ private struct MineAccountLibrarySection: View {
 
 private struct MineSettingsSection: View {
     @Environment(\.restrictsHomeFeedLayoutToAdaptiveGrid) private var restrictsHomeFeedLayoutToAdaptiveGrid
-    @ObservedObject var libraryStore: LibraryStore
+    let libraryStore: LibraryStore
     let onOpenRoute: (MineOverlayRoute) -> Void
     var body: some View {
         Section("体验与浏览") {
@@ -1072,6 +1065,8 @@ enum MineSearchCatalog {
             keywords: [
                 "震动强度", "振动强度", "触觉反馈",
                 "外观", "深色模式", "浅色模式", "应用图标", "主色调", "主题色", "使用系统字号", "固定 App 字号", "固定字号", "图片质量", "图片清晰度",
+                "显示底部 Tab 文字", "底部 Tab 文字", "TabBar 文字", "仅显示图标", "底部栏文字",
+                "底部边缘模糊", "底部渐进模糊", "底部雾化", "液态玻璃透明度", "Soft",
                 "滚动时最小化 TabBar", "底部栏 Liquid Glass 材质", "液态玻璃", "强制 120Hz 滚动", "高刷新率",
                 "TabBar 与工具栏方向", "外屏 TabBar 与工具栏方向", "内屏 TabBar 与工具栏方向",
                 "隐藏视频页工具栏发弹幕按钮", "右侧竖栏发弹幕", "视频控件发送弹幕",
@@ -1102,7 +1097,7 @@ enum MineSearchCatalog {
             section: .settings, route: .playbackSettings,
             keywords: [
                 "播放偏好", "进入详情自动播放", "播放顺序", "播完暂停", "顺序播放", "单个循环", "列表循环", "自动连播", "竖屏转横屏自动全屏", "横屏自动全屏", "自动全屏", "画中画播放",
-                "观看记录同步门槛", "默认画质", "视频默认画质", "视频默认画质（Wi-Fi）", "视频默认画质（蜂窝网络）", "Wi-Fi视频画质", "蜂窝视频画质", "蜂窝网络画质", "直播默认画质", "直播画质", "直播默认画质（Wi-Fi）", "直播默认画质（蜂窝网络）", "Wi-Fi直播画质", "蜂窝直播画质", "视频编码", "硬解优先", "视频三分手势", "双指缩放全屏", "双指放大", "双指缩小", "缩放全屏", "默认倍速",
+                "观看记录同步门槛", "默认画质", "视频默认画质", "视频默认画质（Wi-Fi）", "视频默认画质（蜂窝网络）", "Wi-Fi视频画质", "蜂窝视频画质", "蜂窝网络画质", "直播默认画质", "直播画质", "直播默认画质（Wi-Fi）", "直播默认画质（蜂窝网络）", "Wi-Fi直播画质", "蜂窝直播画质", "视频编码", "硬解优先", "视频三分手势", "双指缩放全屏", "双指放大", "双指缩小", "缩放全屏", "锁定倍速时隐藏倍速提醒", "隐藏倍速提醒", "锁定倍速", "长按倍速", "倍速提醒", "默认倍速",
                 "空降助手", "视频窗口底部进度条", "听视频列表排序", "播放", "画质", "解码", "自动播放", "画中画", "弹幕",
             ]),
         MineSearchItem(
