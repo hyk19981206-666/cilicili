@@ -33,8 +33,36 @@ struct PortraitFeedLegibilityScrim: View {
     }
 }
 
+private struct PortraitUploaderPill: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var session: PortraitFeedSession
+    let name: String
+    let maxWidth: CGFloat
+    let action: () -> Void
+
+    var body: some View {
+        let title = session.submissionTitle(name: name)
+        let font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        Button(action: action) {
+            Text(verbatim: title.text(fitting: maxWidth - 26, font: font))
+                .font(.system(size: font.pointSize, weight: .semibold)).foregroundStyle(.white)
+                .lineLimit(1).minimumScaleFactor(0.5).allowsTightening(true)
+                .contentTransition(.opacity)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: title.suffix)
+                .padding(.horizontal, 12).frame(height: 38)
+                .frame(maxWidth: maxWidth)
+                .biliPlayerLegibleClearGlass(interactive: true, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title.name + title.suffix)
+        .accessibilityHint("打开更多投稿列表")
+        .accessibilityIdentifier("ui.player.portraitFeed.uploaderTitle")
+    }
+}
+
 /// Observable state bridging portrait player top & bottom `.toolbar` visibility, mode, and actions to SwiftUI.
 struct PortraitFeedTopToolbarModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.visibleHomePageOptions) private var visibleHomePageOptions
     @Environment(\.defaultHomePageOption) private var defaultHomePageOption
     @Environment(\.visibleRootTabs) private var visibleRootTabs
@@ -113,6 +141,8 @@ struct PortraitFeedTopToolbarModifier: ViewModifier {
             if abs(toolbarContainerWidth - nextValue.containerWidth) > 0.5 {
                 toolbarContainerWidth = nextValue.containerWidth
             }
+        }.onChange(of: reduceMotion, initial: true) { _, enabled in
+            model.reduceMotion = enabled
         }.onChange(of: envUsesDuoVerticalBar) { _, nextValue in
             detectedVerticalRightRail = nextValue
         }.onChange(of: disablesDuoVerticalBar) { _, isDisabled in
@@ -122,28 +152,21 @@ struct PortraitFeedTopToolbarModifier: ViewModifier {
             DispatchQueue.main.async { [weak targetModel] in
                 targetModel?.updateVerticalRailTrailingInset(nextInset)
             }
-        }.toolbar {
+        }.modifier(PortraitUploaderSheetModifier(model: model, interactionStore: interactionStore))
+        .toolbar {
             if model.isVisible {
-                if let name = model.uploaderName {
-                    ToolbarItem(placement: .topBarLeading) {
-                        HStack(spacing: 4) {
-                            Text(name).truncationMode(.tail)
-                            Text("的作品").fixedSize()
+                if let uploader = model.uploader {
+                    ToolbarItem(placement: .principal) {
+                        PortraitUploaderPill(
+                            session: uploader.session, name: uploader.name,
+                            maxWidth: min(340, max(1, toolbarContainerWidth - 148))
+                        ) {
+                            guard uploader.session.canSwitchStream else { return }
+                            Haptics.light()
+                            model.uploaderSheet = uploader
                         }
-                        .font(.system(size: 16, weight: .semibold))
-                        .lineLimit(1)
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: min(208, toolbarContainerWidth * 0.45))
-                        .padding(.horizontal, 14)
-                        .frame(height: PortraitFeedSwipeBottomActionPillLayout.clearGlassButtonDiameter)
-                        .biliPlayerClearGlass(interactive: false, in: Capsule())
-                        .environment(\.colorScheme, .dark)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("\(name) 的作品")
-                        .accessibilityIdentifier("ui.player.portraitFeed.uploaderTitle")
                     }
                     .sharedBackgroundVisibility(.hidden)
-                    ToolbarSpacer(.fixed, placement: .topBarLeading)
                 } else if showsTopBarHomeSwitcherPill {
                     ToolbarItem(placement: .topBarLeading) {
                         PortraitFeedHomeSwitcherMenu(

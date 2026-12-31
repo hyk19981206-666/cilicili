@@ -84,9 +84,9 @@ extension VideoDetailViewModel {
         portraitFeedStack.saved = PortraitFeedStack.ReturnPoint(
             session: outer, video: detail, cid: selectedCID, time: currentPlaybackResumeTime(),
             wasPlaying: currentPlaybackIntent())
+        outer.pagingPresenter?.portraitFeedTransition(.enterUploader)
         switchPortraitSession(from: outer, to: submissions)
-        portraitFeedTopToolbarModel.uploaderName = owner.name.trimmedNil.flatMap { $0 == "Unknown" ? nil : $0 }
-            ?? "UP 主 \(owner.mid)"
+        portraitFeedTopToolbarModel.uploader = PortraitUploaderContext(owner: owner, session: submissions)
         submissions.activate(owner: self)
         return true
     }
@@ -109,9 +109,10 @@ extension VideoDetailViewModel {
             submissions.isUploaderSubmissions, submissions.isPresentationActive
         else { return false }
         guard allowsPortraitFeedPaging, !submissions.deferUploaderReturnIfPaging() else { return true }
+        submissions.pagingPresenter?.portraitFeedTransition(.returnToFeed)
         switchPortraitSession(from: submissions, to: saved.session)
         portraitFeedStack.saved = nil
-        portraitFeedTopToolbarModel.uploaderName = nil
+        portraitFeedTopToolbarModel.uploader = nil
         saved.session.resumePresentation(showing: saved.video)
         guard detail.bvid != saved.video.bvid else { return true }
         saved.session.pagingPresenter?.portraitFeedPrepareReturn(to: saved.video, frame: saved.frame)
@@ -226,13 +227,21 @@ extension VideoDetailViewModel {
         switchToPortraitFeedVideo(video, startsPlayback: startsPlayback, restoring: nil)
     }
 
+    /// Retain the anchor only when leaving it. The grid can also use this frame until its target renders.
+    func capturePortraitFeedDepartureFrame() -> UIImage? {
+        let frame = stablePlayerViewModel?.makePlaybackTransitionSnapshot()?.image
+        if portraitFeedStack.saved?.video.bvid == detail.bvid, portraitFeedStack.saved?.frame == nil {
+            portraitFeedStack.saved?.frame = frame
+        }
+        return frame
+    }
+
     private func switchToPortraitFeedVideo(
         _ video: VideoItem, startsPlayback: Bool, restoring saved: PortraitFeedStack.ReturnPoint?
     ) {
         guard allowsPortraitFeedPaging, !VideoListenQueueBuilder.representsSameVideo(video, detail) else { return }
         if portraitFeedStack.saved?.video.bvid == detail.bvid, portraitFeedStack.saved?.frame == nil {
-            // Delay frame capture until the user actually leaves the anchor.
-            portraitFeedStack.saved?.frame = stablePlayerViewModel?.makePlaybackTransitionSnapshot()?.image
+            _ = capturePortraitFeedDepartureFrame()
         }
         playbackCompletionTask?.cancel()
         playbackCompletionTask = nil
@@ -524,7 +533,7 @@ extension VideoDetailViewModel {
             portraitFeed.pagingPresenter = nil
             self.portraitFeed = saved.session
             portraitFeedStack.saved = nil
-            portraitFeedTopToolbarModel.uploaderName = nil
+            portraitFeedTopToolbarModel.uploader = nil
         }
         guard portraitFeedNeedsInlineContentReload, !isPlaybackInvalidatedForNavigation else { return }
         portraitFeedNeedsInlineContentReload = false

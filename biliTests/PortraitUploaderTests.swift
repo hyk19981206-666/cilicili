@@ -58,6 +58,8 @@ import XCTest
             XCTAssertTrue(model.stablePlayerViewModel === player)
             XCTAssertEqual(feed.currentIndex, 0)
             XCTAssertTrue(feed.isLoadingMore)
+            XCTAssertNil(feed.totalCount)
+            XCTAssertEqual(model.portraitFeedTopToolbarModel.uploader?.title.suffix, "的更多投稿")
             XCTAssertEqual(model.portraitFeedTopToolbarModel.uploaderName, owner.name)
             XCTAssertFalse(model.portraitFeedTopToolbarModel.showsHomePageSwitcher)
             VideoDetailViewModelHolder.applyPortraitFeedIfNeeded(
@@ -66,6 +68,8 @@ import XCTest
             await waitForLoad(feed)
             XCTAssertEqual(feed.items.map(\.bvid), ["BV1", "BV2", "BV3"])
             XCTAssertEqual(feed.currentIndex, 1)
+            XCTAssertEqual(feed.totalCount, 3)
+            XCTAssertEqual(model.portraitFeedTopToolbarModel.uploader?.title.suffix, "的更多投稿 (2/3)")
             XCTAssertEqual(feed.currentVideo, start)
             XCTAssertEqual(feed.neighbor(.previous)?.bvid, "BV1")
             XCTAssertEqual(feed.neighbor(.next)?.bvid, "BV3")
@@ -124,6 +128,8 @@ import XCTest
         XCTAssertTrue(feed.items.allSatisfy { $0.owner == owner })
         XCTAssertFalse(feed.verticalOnlyFilter)
         XCTAssertEqual(feed.activeStreamSource, .uploaderSubmissions)
+        XCTAssertEqual(feed.totalCount, 4)
+        XCTAssertEqual(model.portraitFeedTopToolbarModel.uploader?.title.suffix, "的更多投稿 (1/4)")
         XCTAssertFalse(feed.canLoadMore)
         XCTAssertTrue(PortraitFeedSession.defaultProviders(
             startBVID: seed.bvid, opensFromSourceList: false, streamKind: .uploaderSubmissions,
@@ -233,6 +239,7 @@ import XCTest
             feed.loadMoreIfNeeded(force: true)
             await waitForLoad(feed)
             XCTAssertEqual(pages, [1, 1, 2])
+            XCTAssertNil(feed.totalCount, "游标停滞或重复页不能当作真实末页")
             XCTAssertEqual(feed.currentIndex, 1)
             XCTAssertEqual(feed.currentVideo, seed)
             XCTAssertEqual(feed.neighbor(.previous)?.owner, owner)
@@ -267,6 +274,178 @@ import XCTest
         XCTAssertTrue(model.portraitFeed === outer)
         XCTAssertEqual(outer.neighbor(.next)?.bvid, "BVAfter")
         XCTAssertEqual(feed.items.map(\.bvid), ["BVStart"])
+    }
+
+    func testToolbarTracksServerTotalAndVerticalPaging() async throws {
+        let author = VideoOwner(mid: 42, name: "冬冰", face: nil)
+        let seed = video("BV3", owner: author)
+        let model = makeModel(seed)
+        defer { model.stopPlaybackForDeallocation() }
+        let batch = (1...9).map { video("BV\($0)") }
+        XCTAssertTrue(model.enterUploaderFeed { _, _ in
+            UploaderVideoPageResult(videos: batch, totalCount: 93, hasMore: true, nextCursor: nil)
+        })
+        let uploader = try XCTUnwrap(model.portraitFeedTopToolbarModel.uploader)
+        let feed = uploader.session
+        XCTAssertTrue(feed === model.portraitFeed)
+        XCTAssertNil(uploader.title.position)
+        XCTAssertEqual(uploader.title.name + uploader.title.suffix, "冬冰的更多投稿")
+        await waitForLoad(feed)
+        XCTAssertEqual(feed.totalCount, 93)
+        XCTAssertEqual(uploader.title.totalCount, 93)
+        XCTAssertEqual(uploader.title.name + uploader.title.suffix, "冬冰的更多投稿 (3/93)")
+        feed.pageWithoutPlayer(.next)
+        XCTAssertEqual(uploader.title.suffix, "的更多投稿 (4/93)")
+        feed.pageWithoutPlayer(.previous)
+        XCTAssertEqual(uploader.title.suffix, "的更多投稿 (3/93)")
+    }
+
+    func testCountWithoutRealListKeepsPinnedSeedUnnumbered() async throws {
+        let model = makeModel(video("BVSeed", owner: owner))
+        defer { model.stopPlaybackForDeallocation() }
+        XCTAssertTrue(model.enterUploaderFeed { _, _ in
+            UploaderVideoPageResult(videos: [], totalCount: 93, hasMore: true, nextCursor: nil)
+        })
+        let uploader = try XCTUnwrap(model.portraitFeedTopToolbarModel.uploader)
+        await waitForLoad(uploader.session)
+        XCTAssertEqual(uploader.title.totalCount, 93)
+        XCTAssertNil(uploader.title.position)
+        XCTAssertEqual(uploader.title.suffix, "的更多投稿")
+        XCTAssertFalse(uploader.session.canLoadMore)
+    }
+
+    func testTitleKeepsSuffixAndAtLeastOneGraphemeOnNarrowScreens() {
+        let longName = String(repeating: "冬冰👩‍💻", count: 30)
+        let font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        let title = PortraitUploaderTitle(name: longName, position: 3, totalCount: 93)
+        for width: CGFloat in [146, 200, 310] {
+            let label = title.text(fitting: width, font: font)
+            XCTAssertTrue(label.hasPrefix("冬"))
+            XCTAssertTrue(label.hasSuffix("…的更多投稿 (3/93)"))
+        }
+        XCTAssertEqual(PortraitUploaderTitle(name: "冬冰", position: nil, totalCount: 93).suffix, "的更多投稿")
+        XCTAssertEqual(PortraitUploaderTitle(name: "冬冰", position: 3, totalCount: nil).suffix, "的更多投稿")
+    }
+
+    func testSheetLoadsDeduplicatedPagesAndJumpsWithinPlayingSession() async throws {
+        let seed = video("BVPinned", owner: owner)
+        let model = makeModel(seed)
+        defer { model.stopPlaybackForDeallocation() }
+        let engine = attachPlayer(to: model, playing: true)
+        let player = try XCTUnwrap(model.stablePlayerViewModel)
+        let first = (1...8).map { video("BV\($0)") }
+        let second = [video("BV8"), seed, video("BV9"), video("BV9"), video("BV10")]
+        var requests: [Int] = []
+        XCTAssertTrue(model.enterUploaderFeed { page, _ in
+            requests.append(page)
+            return UploaderVideoPageResult(
+                videos: page == 1 ? first : second, totalCount: page == 1 ? 93 : nil,
+                hasMore: page == 1, nextCursor: nil)
+        })
+        let toolbar = model.portraitFeedTopToolbarModel
+        toolbar.uploaderSheet = toolbar.uploader
+        let sheet = try XCTUnwrap(toolbar.uploaderSheet)
+        let feed = try XCTUnwrap(model.portraitFeed)
+        await waitForLoad(feed)
+        XCTAssertEqual(requests, [1])
+        XCTAssertEqual(sheet.title.suffix, "的更多投稿 (1/93)")
+        XCTAssertTrue(sheet.session === feed)
+        sheet.session.loadMore()
+        sheet.session.loadMore()
+        await waitForLoad(feed)
+        XCTAssertEqual(requests, [1, 2])
+        XCTAssertEqual(feed.items.map(\.bvid), [seed.bvid] + (1...10).map { "BV\($0)" })
+        XCTAssertEqual(feed.totalCount, 93)
+        XCTAssertFalse(feed.canLoadMore)
+        XCTAssertFalse(sheet.session.selectSubmission(bvid: "BVUnknown"))
+        XCTAssertFalse(sheet.session.selectSubmission(bvid: seed.bvid))
+        XCTAssertTrue(model.stablePlayerViewModel === player)
+        XCTAssertEqual(engine.seekCallCount, 0)
+        XCTAssertEqual(engine.stopCallCount, 0)
+        XCTAssertEqual(engine.pauseCallCount, 0)
+        XCTAssertEqual(engine.prepareCallCount, 0)
+        toolbar.uploaderSheet = nil
+        XCTAssertTrue(sheet.session.selectSubmission(bvid: "BV9"))
+        XCTAssertTrue(model.portraitFeed === feed)
+        XCTAssertEqual(feed.currentIndex, 9)
+        XCTAssertEqual(feed.currentVideo?.bvid, "BV9")
+        XCTAssertEqual(model.detail.bvid, "BV9")
+        XCTAssertEqual(toolbar.uploader?.title.suffix, "的更多投稿 (10/93)")
+        feed.pageWithoutPlayer(.next)
+        XCTAssertEqual(model.detail.bvid, "BV10")
+        XCTAssertEqual(toolbar.uploader?.title.suffix, "的更多投稿 (11/93)")
+        XCTAssertTrue(model.handleUploaderFeedBack())
+        XCTAssertFalse(sheet.session.selectSubmission(bvid: "BV8"))
+        XCTAssertEqual(model.detail.bvid, seed.bvid)
+    }
+
+    func testSheetSelectionWinsOverAutoAdvanceAlreadyAnimating() async throws {
+        let seed = video("BVSeed", owner: owner)
+        let model = makeModel(seed)
+        defer { model.stopPlaybackForDeallocation() }
+        let presenter = FakePagingPresenter()
+        presenter.completesImmediately = false
+        model.portraitFeed?.pagingPresenter = presenter
+        let batch = [seed, video("BVAutomatic"), video("BVChosen")]
+        XCTAssertTrue(model.enterUploaderFeed { _, _ in
+            UploaderVideoPageResult(videos: batch, totalCount: 2, hasMore: false, nextCursor: nil)
+        })
+        let feed = try XCTUnwrap(model.portraitFeed)
+        await waitForLoad(feed)
+        feed.advanceAfterPlaybackEnded(bvid: seed.bvid)
+        XCTAssertTrue(feed.selectSubmission(bvid: "BVChosen"))
+        XCTAssertEqual(model.detail.bvid, seed.bvid)
+        presenter.finishPending()
+        XCTAssertEqual(model.detail.bvid, "BVChosen")
+        XCTAssertEqual(feed.currentIndex, 2)
+        XCTAssertEqual(model.portraitFeedTopToolbarModel.uploader?.title.suffix, "的更多投稿 (3/3)")
+    }
+
+    func testUnknownCountWaitsForLastPageAndNeverCountsOnlyAnEmptySeed() async throws {
+        let seed = video("BVSeed", owner: owner)
+        let first = (1...6).map { video("BV\($0)") }
+        for empty in [true, false] {
+            let model = makeModel(seed)
+            defer { model.stopPlaybackForDeallocation() }
+            XCTAssertTrue(model.enterUploaderFeed { page, _ in
+                UploaderVideoPageResult(
+                    videos: empty || page == 2 ? [] : first, totalCount: nil,
+                    hasMore: !empty && page == 1, nextCursor: nil)
+            })
+            let feed = try XCTUnwrap(model.portraitFeed)
+            await waitForLoad(feed)
+            XCTAssertNil(feed.totalCount)
+            XCTAssertEqual(model.portraitFeedTopToolbarModel.uploader?.title.suffix, "的更多投稿")
+            feed.loadMore()
+            await waitForLoad(feed)
+            XCTAssertFalse(feed.canLoadMore)
+            XCTAssertEqual(feed.totalCount, empty ? nil : 7)
+        }
+    }
+
+    func testStreamTransitionOnlyOnCommittedChangesAndNoTranslationWithReduceMotion() throws {
+        let model = makeModel(video("BV1", owner: owner))
+        defer { model.stopPlaybackForDeallocation() }
+        let presenter = FakePagingPresenter()
+        let outer = try XCTUnwrap(model.portraitFeed)
+        outer.pagingPresenter = presenter
+        XCTAssertTrue(model.enterUploaderFeed { _, _ in nil })
+        XCTAssertFalse(model.enterUploaderFeed())
+        XCTAssertEqual(presenter.streamTransitions, [.enterUploader])
+        XCTAssertTrue(model.handleUploaderFeedBack())
+        XCTAssertFalse(model.handleUploaderFeedBack())
+        XCTAssertEqual(presenter.streamTransitions, [.enterUploader, .returnToFeed])
+        let entry = PortraitFeedStreamTransition.enterUploader.offsets(width: 390, reduceMotion: false)
+        let back = PortraitFeedStreamTransition.returnToFeed.offsets(width: 390, reduceMotion: false)
+        XCTAssertEqual(entry.incoming, 390)
+        XCTAssertLessThan(entry.outgoing, 0)
+        XCTAssertEqual(entry.incoming, back.outgoing)
+        XCTAssertEqual(entry.outgoing, back.incoming)
+        for transition in presenter.streamTransitions {
+            let reduced = transition.offsets(width: 390, reduceMotion: true)
+            XCTAssertEqual(reduced.incoming, 0)
+            XCTAssertEqual(reduced.outgoing, 0)
+        }
     }
 
     private func waitForLoad(_ session: PortraitFeedSession) async {

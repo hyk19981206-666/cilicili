@@ -120,7 +120,7 @@ struct SurfaceOnlyPlayerOverlayRoot: View {
     @State private var isVideoListenQueuePresented = false
     @State private var isQualitySelectionPresented = false
     @State private var isPortraitCastPresented = false
-    @State private var isPortraitCommentsPresented = false
+    @State private var isPortraitSheetPresented = false
     @State private var pendingPortraitCastAfterFullscreenExit = false
     @State private var pendingPortraitCastTask: Task<Void, Never>?
     @State private var hasSelectableSubtitleTracks = false
@@ -655,8 +655,12 @@ struct SurfaceOnlyPlayerOverlayRoot: View {
         }.onReceive(viewModel.$isFullscreenScreenLocked.removeDuplicates()) { locked in
             if isScreenLocked != locked { isScreenLocked = locked }
             if !locked { screenLockModel.reset() }
-        }.onReceive(detailViewModel.portraitComments.$subject.map { $0 != nil }.removeDuplicates()) { isShowing in
-            if isPortraitCommentsPresented != isShowing { isPortraitCommentsPresented = isShowing }
+        }.onReceive(
+            detailViewModel.portraitComments.$subject
+                .combineLatest(detailViewModel.portraitFeedTopToolbarModel.$uploaderSheet)
+                .map { $0 != nil || $1 != nil }.removeDuplicates()
+        ) { isShowing in
+            if isPortraitSheetPresented != isShowing { isPortraitSheetPresented = isShowing }
         }.onReceive(detailViewModel.$isShowingQualitySelection.removeDuplicates()) { isShowing in
             guard isQualitySelectionPresented != isShowing else { return }
             isQualitySelectionPresented = isShowing
@@ -862,7 +866,7 @@ struct SurfaceOnlyPlayerOverlayRoot: View {
             onShowDanmakuSettings: isAudioOnlyPlayback ? nil : onShowDanmakuSettings,
             isSecondaryControlsPresented: keepsChromeMounted
                 && (isMoreControlsPresented || portraitMoreControlsRequestID != nil || isVideoListenQueuePresented
-                    || isQualitySelectionPresented || isPortraitCastPresented || isPortraitCommentsPresented),
+                    || isQualitySelectionPresented || isPortraitCastPresented || isPortraitSheetPresented),
             ignoresContainerSafeArea: true, keepsPlayerSurfaceStable: true, fullscreenMode: fullscreenMode,
             isLayoutTransitioning: isBareSurfaceTransitionActive || rotationCoordinator.isSystemRotationTransitioning,
             usesLiveSurfaceDuringLayoutTransition: true,

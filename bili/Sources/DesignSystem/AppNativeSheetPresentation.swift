@@ -863,6 +863,7 @@ private struct AppFullWidthVideoSheetItemModifier<Item: Identifiable, SheetConte
 }
 
 private struct AppFullWidthCommentSheetItemModifier<Item: Identifiable, SheetContent: View>: ViewModifier {
+    let onDismiss: (() -> Void)?
     @Environment(\.appContentColorScheme) private var appContentColorScheme
     @Environment(\.colorScheme) private var inheritedColorScheme
     @Binding var item: Item?
@@ -874,7 +875,7 @@ private struct AppFullWidthCommentSheetItemModifier<Item: Identifiable, SheetCon
             inheritedColorScheme: inheritedColorScheme
         )
         content
-            .sheet(item: $item) { current in
+            .sheet(item: $item, onDismiss: onDismiss) { current in
                 sheetContent(current)
                     .appSynchronizedSheetAppearance(colorScheme: resolvedSheetColorScheme)
                     .environment(\.videoDetailSplitColumnOverlay, nil)
@@ -1071,10 +1072,10 @@ extension View {
     }
 
     func appFullWidthCommentSheet<Item: Identifiable, SheetContent: View>(
-        item: Binding<Item?>,
+        item: Binding<Item?>, onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: @escaping (Item) -> SheetContent
     ) -> some View {
-        modifier(AppFullWidthCommentSheetItemModifier(item: item, sheetContent: content))
+        modifier(AppFullWidthCommentSheetItemModifier(onDismiss: onDismiss, item: item, sheetContent: content))
     }
 
     func appAdaptiveVideoSheet<SheetContent: View>(

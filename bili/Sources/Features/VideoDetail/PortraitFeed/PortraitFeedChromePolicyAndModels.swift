@@ -227,12 +227,63 @@ nonisolated enum PortraitFeedChromePolicy {
     }
 }
 
-/// Progressive top and bottom legibility scrims for the portrait player (Apple HIG `accessibility.md › Vision`
-/// and `liquid-glass.md › Which variant`). Fades out cleanly with controls so pure playback stays untouched.
+/// One visit to an uploader. Re-entering the same space gets a different sheet identity.
+struct PortraitUploaderContext: Identifiable {
+    let id = UUID()
+    let owner: VideoOwner
+    let session: PortraitFeedSession
+
+    var name: String {
+        owner.name.trimmedNil.flatMap { $0 == "Unknown" ? nil : $0 } ?? "UP 主 \(owner.mid)"
+    }
+    var title: PortraitUploaderTitle { session.submissionTitle(name: name) }
+}
+
+extension PortraitFeedSession {
+    func submissionTitle(name: String) -> PortraitUploaderTitle {
+        PortraitUploaderTitle(name: name, position: submissionPosition, totalCount: totalCount)
+    }
+}
+
+struct PortraitUploaderTitle {
+    let name: String
+    let position: Int?
+    let totalCount: Int?
+
+    var suffix: String {
+        guard let position, let totalCount, position > 0, position <= totalCount else { return "的更多投稿" }
+        return "的更多投稿 (\(position)/\(totalCount))"
+    }
+
+    // Measure a single line before offering it to the navigation bar. Keep at least one whole
+    // grapheme and scale the complete line on narrow screens instead of allocating a zero-width name.
+    func text(fitting width: CGFloat, font: UIFont) -> String {
+        func fits(_ text: String) -> Bool {
+            (text as NSString).size(withAttributes: [.font: font]).width.rounded(.up) <= width
+        }
+        let suffix = self.suffix
+        if fits(name + suffix) { return name + suffix }
+        var prefix = ""
+        for character in name {
+            let candidate = prefix + String(character)
+            if !prefix.isEmpty && !fits(candidate + "…" + suffix) { break }
+            prefix = candidate
+        }
+        return prefix + (prefix == name ? "" : "…") + suffix
+    }
+}
+
 @MainActor final class PortraitFeedTopToolbarModel: ObservableObject {
     @Published private(set) var isPortraitFeedActive = false
     @Published private(set) var isSwipeFeedMode = false
-    @Published var uploaderName: String?
+    @Published var uploader: PortraitUploaderContext? {
+        didSet {
+            if let sheet = uploaderSheet, sheet.id != uploader?.id { uploaderSheet = nil }
+        }
+    }
+    @Published var uploaderSheet: PortraitUploaderContext?
+    var reduceMotion = false
+    var uploaderName: String? { uploader?.name }
     @Published private var homeSwitcherEnabled = false
     var showsHomePageSwitcher: Bool { homeSwitcherEnabled && uploaderName == nil }
     @Published private(set) var isVisible = false
@@ -283,6 +334,7 @@ nonisolated enum PortraitFeedChromePolicy {
     }
 
     func reset() {
+        uploader = nil
         update(
             isPortraitFeedActive: false, isSwipeFeedMode: false, showsHomePageSwitcher: false, isVisible: false,
             interactionCounts: nil)

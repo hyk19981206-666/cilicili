@@ -15,7 +15,7 @@ import UIKit
 nonisolated enum PortraitFeedPage: Equatable, Sendable {
     /// Already filtered by the user's rules, in display order. It can be empty or repeat videos the feed has.
     case videos([VideoItem])
-    case submissions([VideoItem], firstPage: Bool, hasMore: Bool)
+    case submissions([VideoItem], firstPage: Bool, hasMore: Bool, totalCount: Int?, reachedLastPage: Bool)
     /// The provider has nothing more; the next provider takes over.
     case exhausted
 }
@@ -138,9 +138,19 @@ nonisolated enum PortraitFeedDirection: Equatable, Sendable {
     var offset: Int { self == .next ? 1 : -1 }
 }
 
+nonisolated enum PortraitFeedStreamTransition: Equatable, Sendable {
+    case enterUploader, returnToFeed
+
+    func offsets(width: CGFloat, reduceMotion: Bool) -> (incoming: CGFloat, outgoing: CGFloat) {
+        guard !reduceMotion else { return (0, 0) }
+        return self == .enterUploader ? (width, -width * 0.28) : (-width * 0.28, width)
+    }
+}
+
 /// Draws the paging transition. The player surface host adopts it while the portrait feed is active.
 @MainActor protocol PortraitFeedPagingPresenting: AnyObject {
     var portraitFeedPagingContainerHeight: CGFloat { get }
+    func portraitFeedTransition(_ transition: PortraitFeedStreamTransition)
     func portraitFeedPagingDidBegin(previous: VideoItem?, next: VideoItem?)
     func portraitFeedPagingUpdate(offset: CGFloat, direction: PortraitFeedDirection?, neighbor: VideoItem?)
     /// Animates to the neighbor when `direction` is set, otherwise back to rest; then calls `completion`.
@@ -267,6 +277,20 @@ nonisolated enum PortraitFeedPagingPolicy {
     private let streamKind: PortraitFeedStreamKind
     var isUploaderSubmissions: Bool { streamKind == .uploaderSubmissions }
 
+    // A pinned seed alone is not a page. A stopped cursor or account change is not a verified last page.
+    @Published private var reportedTotal: Int?
+    @Published private(set) var reachedLastPage = false
+    @Published private var hasSubmissionList = false
+    var totalCount: Int? {
+        guard isUploaderSubmissions else { return nil }
+        if let reportedTotal { return max(reportedTotal, items.count) }
+        return reachedLastPage && hasSubmissionList ? items.count : nil
+    }
+    var submissionPosition: Int? {
+        guard hasSubmissionList, currentVideo != nil else { return nil }
+        return currentIndex + 1
+    }
+
     var canSwitchStream: Bool {
         allowsVerticalPaging && isPresentationActive && !isPagingGestureActive && !isPagingAnimationInFlight
     }
@@ -294,6 +318,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     private var isPagingGestureActive = false
     private var isPagingAnimationInFlight = false
     private var pendingUploaderReturn = false
+    private var pendingSubmissionBVID: String?
     private var lastEndOfFeedNoticeAt: Date?
     var clock: () -> Date = { Date() }
     init(
@@ -472,6 +497,7 @@ nonisolated enum PortraitFeedPagingPolicy {
         guard isPresentationActive else { return }
         isPresentationActive = false
         pendingUploaderReturn = false
+        pendingSubmissionBVID = nil
         isPagingGestureActive = false
         pendingAutoAdvanceBVID = nil
         autoAdvanceTargetBVID = nil
@@ -494,6 +520,14 @@ nonisolated enum PortraitFeedPagingPolicy {
             pendingUploaderReturn = false
             pagingPresenter?.portraitFeedPagingDidSettle(switchedTo: nil)
             _ = owner?.handleUploaderFeedBack()
+            return
+        }
+        if let bvid = pendingSubmissionBVID {
+            pendingSubmissionBVID = nil
+            autoAdvanceTargetBVID = nil
+            if !selectSubmission(bvid: bvid) {
+                pagingPresenter?.portraitFeedPagingDidSettle(switchedTo: nil)
+            }
             return
         }
         if let direction, let target { commit(direction, to: target) }
@@ -582,7 +616,33 @@ nonisolated enum PortraitFeedPagingPolicy {
             pagingPresenter?.portraitFeedPagingDidSettle(switchedTo: nil)
             return
         }
-        let startsPlayback = autoAdvanceTargetBVID == video.bvid
+        commitVideo(video, at: index, host: host, startsPlayback: autoAdvanceTargetBVID == video.bvid)
+    }
+
+    @discardableResult
+    func selectSubmission(bvid: String) -> Bool {
+        guard isUploaderSubmissions, isPresentationActive, !pendingUploaderReturn,
+            let host, host.allowsPortraitFeedPaging, let currentVideo,
+            let index = items.firstIndex(where: { $0.bvid == bvid }), index != currentIndex,
+            !VideoListenQueueBuilder.representsSameVideo(currentVideo, items[index])
+        else { return false }
+        // Playback continues behind the sheet. A natural end may have started a vertical spring
+        // while the sheet was dismissing. Let it settle, then prefer the explicit choice.
+        if isPagingAnimationInFlight || isPagingGestureActive {
+            pendingSubmissionBVID = bvid
+            return true
+        }
+        let video = items[index]
+        host.preparePortraitFeedCommit(to: video)
+        let frame = owner?.capturePortraitFeedDepartureFrame()
+        pagingPresenter?.portraitFeedPrepareReturn(to: video, frame: frame)
+        commitVideo(video, at: index, host: host, startsPlayback: true)
+        return true
+    }
+
+    private func commitVideo(
+        _ video: VideoItem, at index: Int, host: any PortraitFeedSessionHost, startsPlayback: Bool
+    ) {
         autoAdvanceTargetBVID = nil
         pendingAutoAdvanceBVID = nil
         position.index = index
@@ -689,6 +749,14 @@ nonisolated enum PortraitFeedPagingPolicy {
         }
         startLoad(isManual: force, at: now)
     }
+    /// The grid may scroll much farther than the playing video. Keep the same provider and in-flight task.
+    func loadMore() {
+        guard isUploaderSubmissions, loadMoreErrorMessage == nil,
+            automaticEmptyLoads < PortraitFeedLoadPolicy.maximumAutomaticEmptyLoads
+        else { return }
+        startLoad(isManual: false, at: clock())
+    }
+
     private func startLoad(isManual: Bool, at now: Date) {
         guard isPresentationActive, loadMoreTask == nil, canLoadMore else { return }
         if isManual {
@@ -752,7 +820,9 @@ nonisolated enum PortraitFeedPagingPolicy {
             switch page {
             case .exhausted:
                 providerIndex += 1
-            case .submissions(let videos, let firstPage, let hasMore):
+            case .submissions(let videos, let firstPage, let hasMore, let total, let isLastPage):
+                if let total, total > 0 { reportedTotal = total }
+                if isLastPage { reachedLastPage = true }
                 requests += 1
                 if !hasMore { providerIndex += 1 }
                 if firstPage { return .anchored(videos) }
@@ -777,10 +847,12 @@ nonisolated enum PortraitFeedPagingPolicy {
         case .anchored(let videos):
             guard let anchor = currentVideo else { return }
             position = PortraitFeedPagingPolicy.initialItems(start: anchor, candidates: videos)
+            hasSubmissionList = !videos.isEmpty
             finishSuccessfulLoad(preload: true)
         case .appended(let videos):
             let hadNext = neighbor(.next) != nil
             position.items.append(contentsOf: videos)
+            if isUploaderSubmissions && !hasSubmissionList { hasSubmissionList = true }
             finishSuccessfulLoad(preload: !hadNext)
         case .empty:
             automaticEmptyLoads += 1

@@ -32,9 +32,16 @@ import Foundation
         let nextPage = page + 1
         let result = try await fetch(nextPage, cursor)
         try Task.checkCancellation()
-        guard let result, !result.videos.isEmpty else {
+        guard let result else {
             hasMore = false
             return .exhausted
+        }
+        if result.videos.isEmpty {
+            hasMore = false
+            if result.hasMore && result.totalCount == nil { return .exhausted }
+            return .submissions(
+                [], firstPage: nextPage == 1, hasMore: false, totalCount: result.totalCount,
+                reachedLastPage: !result.hasMore)
         }
         let pageBVIDs = result.videos.map(\.bvid)
         let stalledCursor = cursor != nil && cursor == result.nextCursor
@@ -52,6 +59,8 @@ import Foundation
         let videos = PortraitFeedPagingPolicy.freshItems(
             submissions, knownBVIDs: page == 1 ? [] : knownBVIDs, watchedBVIDs: []
         ).map { $0.fillingMissingOwner(owner) }
-        return .submissions(videos, firstPage: page == 1, hasMore: hasMore)
+        return .submissions(
+            videos, firstPage: page == 1, hasMore: hasMore, totalCount: result.totalCount,
+            reachedLastPage: !result.hasMore)
     }
 }

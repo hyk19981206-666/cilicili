@@ -2828,7 +2828,7 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         let api = try makeAPI(cookieHeader: "SESSDATA=test; DedeUserID=1001")
         let provider = UploaderSubmissionPageProvider(owner: VideoOwner(mid: 321, name: "UP", face: nil), api: api)
         let first = try await provider.nextPortraitFeedPage(excluding: ["BVstart"])
-        guard case .submissions(let videos, true, true) = first else { return XCTFail("首批必须保留当前作品") }
+        guard case .submissions(let videos, true, true, 61, false) = first else { return XCTFail("首批必须保留当前作品") }
         XCTAssertEqual(videos.map(\.bvid), ["BVstart"])
         let request = try XCTUnwrap(recorder.requests.last)
         XCTAssertEqual(request.url?.path, "/x/space/wbi/arc/search")

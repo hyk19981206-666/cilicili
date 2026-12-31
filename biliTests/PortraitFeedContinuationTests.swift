@@ -1146,6 +1146,10 @@ final class PortraitFeedContinuationTests: XCTestCase {
 
 @MainActor final class FakePagingPresenter: PortraitFeedPagingPresenting {
     var portraitFeedPagingContainerHeight: CGFloat = 800
+    private(set) var streamTransitions: [PortraitFeedStreamTransition] = []
+    func portraitFeedTransition(_ transition: PortraitFeedStreamTransition) {
+        streamTransitions.append(transition)
+    }
     var completesImmediately = true
     private var pendingCompletion: (@MainActor () -> Void)?
     func portraitFeedPagingDidBegin(previous: VideoItem?, next: VideoItem?) {}

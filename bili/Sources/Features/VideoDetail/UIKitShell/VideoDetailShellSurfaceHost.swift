@@ -45,6 +45,7 @@ import UIKit
     private let onShowDanmakuSettings: () -> Void
     private let onOpenDanmakuComposer: () -> Void
     private let playerClipContainerView = UIView()
+    private weak var outgoingPortraitPage: UIView?
     private let playerContentContainerView = UIView()
     private let playerFadeCoverView = UIView()
     private var pageColorScheme: ColorScheme?
@@ -1854,6 +1855,63 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
         neighborView.transform = CGAffineTransform(
             translationX: 0, y: cachedNeighborBaseY + targetTy - cachedNeighborLift)
     }
+    // Only the outgoing page is a still. The incoming page is the original live surface.
+    // Animate layer position additively so vertical paging and layout keep their own transforms.
+    func portraitFeedTransition(_ transition: PortraitFeedStreamTransition) {
+        guard !isTornDown, !isContentLoanedToFullscreenStage, bounds.width > 0,
+            let chrome = overlayHostingController.view
+        else { return }
+        let key = "portraitStreamTransition"
+        outgoingPortraitPage?.removeFromSuperview()
+        playerContentContainerView.layer.removeAnimation(forKey: key)
+        chrome.layer.removeAnimation(forKey: key)
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+            || detailViewModel?.portraitFeedTopToolbarModel.reduceMotion == true
+        let offsets = transition.offsets(width: bounds.width, reduceMotion: reduceMotion)
+        guard !reduceMotion else {
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = 0.15
+            chrome.layer.add(fade, forKey: key)
+            return
+        }
+
+        let frame = state.playerViewModel.makePlaybackTransitionSnapshot()?.image
+        let page = PortraitFeedAlignedCoverView(frame: playerClipContainerView.bounds)
+        page.video = detailViewModel?.detail
+        page.image = frame
+        // A first frame may not exist yet. Slide just the controls over the playing surface in that case.
+        if frame == nil { page.backgroundColor = UIColor.black.withAlphaComponent(0.24) }
+        if let controls = chrome.snapshotView(afterScreenUpdates: false) {
+            controls.frame = page.bounds
+            page.addSubview(controls)
+        }
+        let incoming = frame == nil ? chrome : playerContentContainerView
+        if transition == .enterUploader {
+            if frame == nil {
+                chrome.superview?.insertSubview(page, belowSubview: chrome)
+            } else {
+                playerClipContainerView.insertSubview(page, belowSubview: playerContentContainerView)
+            }
+        } else {
+            playerClipContainerView.addSubview(page)
+        }
+        outgoingPortraitPage = page
+        let slide = CABasicAnimation(keyPath: "position.x")
+        slide.isAdditive = true
+        slide.fromValue = offsets.incoming
+        slide.toValue = 0
+        slide.duration = 0.30
+        slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.78, 0.24, 1)
+        incoming.layer.add(slide, forKey: key)
+        UIView.animate(withDuration: slide.duration, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+            page.transform = CGAffineTransform(translationX: offsets.outgoing, y: 0)
+            if transition == .enterUploader { page.alpha = 0.65 }
+        } completion: { _ in
+            page.removeFromSuperview()
+        }
+    }
+
     var portraitFeedPagingContainerHeight: CGFloat { bounds.height }
     func portraitFeedPagingDidBegin(previous: VideoItem?, next: VideoItem?) {
         guard let views = portraitFeedPagingViews, !isTornDown else { return }
@@ -1981,7 +2039,9 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
         nativeDanmakuController.resetForContentSwitch()
         guard let views = portraitFeedPagingViews else { return }
         views.showPlaceholder(for: video)
-        views.placeholderImageView.video = video
+        // A grid jump holds the departing frame. A return uses the saved destination frame.
+        let isGridJump = detailViewModel?.portraitFeed?.isUploaderSubmissions == true
+        views.placeholderImageView.video = isGridJump ? detailViewModel?.detail : video
         views.placeholderImageView.image = frame
     }
     func portraitFeedPagingDidSettle(switchedTo video: VideoItem?) {
