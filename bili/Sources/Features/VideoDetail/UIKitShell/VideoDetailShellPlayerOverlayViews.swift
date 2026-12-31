@@ -427,7 +427,7 @@ struct SurfaceOnlyPlayerOverlayRoot: View {
             isFullscreenActiveOverride: isPortraitFullscreen ? true : nil
         ).actions
         let shouldKeepChromeMounted = keepsChromeMounted && !isCollapsedChromeActive
-        GeometryReader { proxy in
+        let baseOverlay = GeometryReader { proxy in
             let videoInsets = visibleVideoInsets(in: proxy.size)
             let usesPortraitPictureInsets = isPortraitFullscreen && !isPortraitFeedChromeActive
                 && videoAspectRatio <= PortraitFeedChromePolicy.landscapeAspectRatioThreshold
@@ -630,7 +630,8 @@ struct SurfaceOnlyPlayerOverlayRoot: View {
             isLayoutTransitioning: configuration.isLayoutTransitioning,
             isSecondaryControlsPresented: configuration.isSecondaryControlsPresented,
             isPictureInPictureEnabled: effectivePictureInPictureEnabled, actions: context.lifecycleActions
-        ).onAppear {
+        )
+        let lifecycleOverlay = baseOverlay.onAppear {
             if !isAudioOnlyPlayback { detailViewModel.scheduleDanmakuLoadIfNeeded() }
             syncPortraitFeedTopToolbar(portraitFeedTopToolbarSyncState)
         }.onDisappear {
@@ -655,11 +656,7 @@ struct SurfaceOnlyPlayerOverlayRoot: View {
         }.onReceive(viewModel.$isFullscreenScreenLocked.removeDuplicates()) { locked in
             if isScreenLocked != locked { isScreenLocked = locked }
             if !locked { screenLockModel.reset() }
-        }.onReceive(
-            detailViewModel.portraitComments.$subject
-                .combineLatest(detailViewModel.portraitFeedTopToolbarModel.$uploaderSheet)
-                .map { $0 != nil || $1 != nil }.removeDuplicates()
-        ) { isShowing in
+        }.onReceive(portraitSheetPresentedPublisher) { isShowing in
             if isPortraitSheetPresented != isShowing { isPortraitSheetPresented = isShowing }
         }.onReceive(detailViewModel.$isShowingQualitySelection.removeDuplicates()) { isShowing in
             guard isQualitySelectionPresented != isShowing else { return }
@@ -685,7 +682,8 @@ struct SurfaceOnlyPlayerOverlayRoot: View {
         }.onChange(of: ObjectIdentifier(viewModel)) { _, _ in
             context.lifecycleActions.onPlayerChanged()
             experimentState.recordPlayerRebind()
-        }.onChange(of: isLandscape) { _, isLandscape in
+        }
+        lifecycleOverlay.onChange(of: isLandscape) { _, isLandscape in
             guard !isBareSurfaceTransitionActive, rotationCoordinator.prewarmLandscape == nil else { return }
             setQualitySelectionPresented(false)
             playbackControlsVisibility.hideForRotation()
@@ -783,6 +781,13 @@ struct SurfaceOnlyPlayerOverlayRoot: View {
             }.videoDetailBelowPlayerSheetDetents(fallback: [.medium, .large]).presentationDragIndicator(.visible)
                 .appSynchronizedSheetAppearance(colorScheme: resolvedScheme)
         }
+    }
+    private var portraitSheetPresentedPublisher: AnyPublisher<Bool, Never> {
+        detailViewModel.portraitComments.$subject
+            .combineLatest(detailViewModel.portraitFeedTopToolbarModel.$uploaderSheet)
+            .map { $0 != nil || $1 != nil }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
     }
     private var fullscreenMode: PlayerFullscreenMode? {
         guard !isAudioOnlyPlayback else { return nil }
