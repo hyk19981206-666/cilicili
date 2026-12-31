@@ -218,6 +218,18 @@ extension VideoDetailViewModel {
                 guard !Task.isCancelled, self.isCurrentVideoContext(bvid: switchedBVID) else { return }
                 if Self.hasCompletePortraitFeedMetadata(video) {
                     await self.loadInteractionState(aid: video.aid, bvid: switchedBVID)
+                    if self.detail.isCoAuthored {
+                        await self.loadStaffFollowRelations(for: self.detail.effectiveStaffMembers, bvid: switchedBVID, aid: video.aid)
+                    } else if Self.shouldProbeCoAuthoredDetail(for: video) {
+                        if let resolved = try? await self.api.fetchVideoDetail(bvid: switchedBVID),
+                            !Task.isCancelled, self.isCurrentVideoContext(bvid: switchedBVID),
+                            resolved.isCoAuthored
+                        {
+                            self.detail = self.detail.mergingFilledValues(from: resolved)
+                            await self.loadStaffFollowRelations(
+                                for: self.detail.effectiveStaffMembers, bvid: switchedBVID, aid: self.detail.aid)
+                        }
+                    }
                 } else {
                     await self.refreshDetailMetadata()
                 }
@@ -236,6 +248,11 @@ extension VideoDetailViewModel {
     nonisolated static func portraitPlaybackCID(for video: VideoItem) -> Int? {
         if let cid = video.cid, cid > 0 { return cid }
         return video.pages?.first(where: { $0.cid > 0 })?.cid
+    }
+    /// Only probe `fetchVideoDetail` for co-author staff when the feed item explicitly left `staff == nil`
+    /// (e.g. `rights.is_cooperation == 1` without embedded staff). Normal single-author items set `staff = []`.
+    nonisolated static func shouldProbeCoAuthoredDetail(for video: VideoItem) -> Bool {
+        !video.isCoAuthored && video.staff == nil && !video.bvid.isEmpty
     }
     /// Official Story feed items already include `aid`, `cid`, `owner`, `stat`, and `dimension`, so swiping
     /// can skip `fetchVideoDetail` (avoiding a second full-tree `detail` overwrite) and only load interaction state.
@@ -347,19 +364,23 @@ extension VideoDetailViewModel {
             ownerFace: detail.owner?.face, referer: "https://www.bilibili.com/video/\(detail.bvid)")
     }
     /// Follow button on the portrait player's uploader row: toggles between following and unfollowing.
-    func followFromPortraitFeed() {
-        guard !isPlaybackInvalidatedForNavigation, !isMutatingFollow else { return }
+    func followFromPortraitFeed(mid targetMID: Int? = nil) {
+        let resolvedMID = targetMID ?? detail.owner?.mid ?? 0
+        guard !isPlaybackInvalidatedForNavigation, resolvedMID > 0, !mutatingFollowMIDs.contains(resolvedMID) else {
+            return
+        }
         guard sessionStore.isLoggedIn else {
             transientFeedbackToast = VideoDetailTransientToast(message: "登录后才能关注")
             return
         }
         let bvid = detail.bvid
-        let wasFollowing = interactionState.isFollowing
+        let primaryOwnerMID = detail.owner?.mid
+        let isPrimaryOwner = (resolvedMID == primaryOwnerMID)
+        let wasFollowing = interactionState.isFollowing(mid: resolvedMID, primaryOwnerMID: primaryOwnerMID)
         Task { @MainActor [weak self] in
-            guard let self, self.isCurrentVideoContext(bvid: bvid), !self.isMutatingInteraction,
-                self.sessionStore.isLoggedIn
-            else { return }
-            if await self.toggleFollow() {
+            guard let self, self.isCurrentVideoContext(bvid: bvid), self.sessionStore.isLoggedIn else { return }
+            if isPrimaryOwner, self.isMutatingInteraction { return }
+            if await self.toggleFollow(mid: resolvedMID) {
                 if !wasFollowing { Haptics.success() } else { Haptics.light() }
             } else if self.detail.bvid == bvid, let message = self.interactionMessage, !message.isEmpty {
                 self.transientFeedbackToast = VideoDetailTransientToast(message: message)

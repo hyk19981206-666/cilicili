@@ -13,6 +13,7 @@ extension AVPlayerHLSBridgeEngine {
         pendingSurfaceDetachTask?.cancel()
         pendingSurfaceDetachTask = nil
         isVideoSurfaceSuspendedForBackgroundPlayback = false
+        videoSurfaceSuspendedAt = nil
         surfaceView = surface
         PlaybackDiagnosticsExperiment.onDisplayPolicyChange = { [weak self] in self?.refreshDisplayDynamicRangePolicy()
         }
@@ -50,6 +51,7 @@ extension AVPlayerHLSBridgeEngine {
     func recoverSurface(forcingControllerRebind: Bool) {
         guard !isStopped else { return }
         isVideoSurfaceSuspendedForBackgroundPlayback = false
+        videoSurfaceSuspendedAt = nil
         #if DEBUG
             debugRecoveryEvent("recoverSurfaceStart", fields: [:])
             debugAudioPhase = "recoverSurface"
@@ -66,13 +68,20 @@ extension AVPlayerHLSBridgeEngine {
                 // AVPlayerViewController owns the active video layer for normal video
                 // playback. Reassigning its player forces a fresh drawable after a
                 // long screen lock, where the item can remain ready but its layer is
-                // no longer rendering frames.
-                if playerViewController.player != nil { playerViewController.player = nil }
-                playerViewController.player = player
-                configureNativePlaybackController(playerViewController)
-                playerViewController.view.setNeedsLayout()
-                playerViewController.view.setNeedsDisplay()
-                playerViewController.view.layer.setNeedsDisplay()
+                // no longer rendering frames. Disable implicit CA actions so the
+                // player layer cannot visually slide into place on foreground return.
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                UIView.performWithoutAnimation {
+                    if playerViewController.player != nil { playerViewController.player = nil }
+                    playerViewController.player = player
+                    configureNativePlaybackController(playerViewController)
+                    playerViewController.view.setNeedsLayout()
+                    playerViewController.view.layoutIfNeeded()
+                    playerViewController.view.setNeedsDisplay()
+                    playerViewController.view.layer.setNeedsDisplay()
+                }
+                CATransaction.commit()
             }
             return }
         guard let surfaceView else { return }
@@ -95,6 +104,7 @@ extension AVPlayerHLSBridgeEngine {
         didAttemptInitialRecoveryFrameSeed = false
     }
     func resetSeekProtectionAndWatchdogs() {
+        seekWarmups.cancelAll()
         seekProtectionReleaseTask?.cancel()
         seekProtectionReleaseTask = nil
         seekProtectionTargetTime = nil
@@ -249,6 +259,7 @@ extension AVPlayerHLSBridgeEngine {
     }
     func attachNativePlaybackController(_ controller: AVPlayerViewController) {
         isVideoSurfaceSuspendedForBackgroundPlayback = false
+        videoSurfaceSuspendedAt = nil
         if playerViewController !== controller { releaseNativePlaybackController() }
         playerViewController = controller
         configureNativePlaybackController(controller)
@@ -273,13 +284,20 @@ extension AVPlayerHLSBridgeEngine {
     func suspendVideoSurfaceForBackgroundPlayback() {
         // Disconnect visual sinks before AVKit/WindowServer tears down foreground
         // video surfaces so AVPlayer continues audio-only playback without stalling.
+        let shouldContinuePlayback = wantsPlayback && !isStopped && player.currentItem != nil
         isVideoSurfaceSuspendedForBackgroundPlayback = true
+        videoSurfaceSuspendedAt = CACurrentMediaTime()
         if let playerViewController, playerViewController.player != nil { playerViewController.player = nil }
         if let playerLayer, playerLayer.player != nil { playerLayer.player = nil }
+        if shouldContinuePlayback, player.rate == 0 || player.timeControlStatus == .paused {
+            PlayerMetricsLog.logger.info("avPlayerBackgroundSurfaceSuspend resuming paused player")
+            beginPlayback()
+        }
     }
     func restoreVideoSurfaceAfterBackgroundPlayback() {
         guard isVideoSurfaceSuspendedForBackgroundPlayback else { return }
         isVideoSurfaceSuspendedForBackgroundPlayback = false
+        videoSurfaceSuspendedAt = nil
         if let playerViewController {
             if playerViewController.player !== player { playerViewController.player = player }
             configureNativePlaybackController(playerViewController)

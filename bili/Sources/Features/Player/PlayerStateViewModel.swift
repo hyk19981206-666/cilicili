@@ -100,7 +100,7 @@ import UIKit
         var debugManualPauseStartedAt: Double?
     #endif
     let metricsID: String
-    let metricsStartTime = CACurrentMediaTime()
+    private(set) var metricsStartTime = CACurrentMediaTime()
     let streamSource: PlayerStreamSource
     var surfaceHostWindowScene: UIWindowScene? { surfaceView?.window?.windowScene }
     let durationHint: TimeInterval?
@@ -141,6 +141,7 @@ import UIKit
     var shouldResumePlaybackAfterAppBackground = false
     var isPlaybackStoppedForAppBackground = false
     var didPrepareStoppedAppBackgroundPlayback = false
+    private(set) var resumesPlaybackOnAppReturnEnabled = false
     var appBackgroundPlaybackRestoreTime, appBackgroundSurfaceRecoveryBaselineTime: TimeInterval?
     var appBackgroundSurfaceRecoveryLastRenderedTime: TimeInterval?
     var appBackgroundSurfaceRecoveryStableSampleCount = 0
@@ -164,6 +165,7 @@ import UIKit
     var audioSessionCancellables = Set<AnyCancellable>()
     var appLifecycleCancellables = Set<AnyCancellable>()
     var isAppInBackgroundForNowPlaying = false
+    var allowsForegroundNowPlayingPrepublication: Bool = PlayerAppIdentitySignaturePolicy.allowsForegroundNowPlayingPrepublication
     var hasPublishedNowPlayingInCurrentBackgroundSession = false
     var airPlayRouteCancellable: AnyCancellable?
     var airPlayDirectSwitchTask: Task<String?, Never>?
@@ -273,12 +275,13 @@ import UIKit
         self.resumeTime = resumeTime
         self.startupResumePolicy = startupResumePolicy
         self.engine = engine ?? DefaultPlayerRenderingEngine.make()
-        self.isAppInBackgroundForNowPlaying = UIApplication.shared.applicationState == .background
+        self.isAppInBackgroundForNowPlaying = UIApplication.shared.applicationState != .active
         super.init()
         bindEngine(self.engine, restoreVolumeState: false)
         configureAudioSessionNotificationsIfNeeded()
         configureAppLifecycleNowPlayingNotifications()
         configureAirPlayRouteObservation()
+        if continuesPlaybackInBackground { prewarmNowPlayingArtworkIfNeeded() }
         PlayerMetricsLog.logger.info(
             "created id=\(self.metricsID, privacy: .public) title=\(PlayerMetricsLog.shortTitle(title), privacy: .public) hasAudio=\((audioURL != nil), privacy: .public) resume=\(resumeTime, privacy: .public)"
         )
@@ -366,7 +369,6 @@ import UIKit
         playbackRecoveryWatchdogTask = nil
     }
     private func configureAudioSessionNotificationsIfNeeded() {
-        guard playbackContentMode == .audioOnly else { return }
         func observe(_ name: Notification.Name, _ action: @escaping (PlayerStateViewModel, Notification) -> Void) {
             NotificationCenter.default.publisher(for: name).receive(on: RunLoop.main)
                 .sink { [weak self] notification in if let self { action(self, notification) } }
@@ -387,9 +389,31 @@ import UIKit
                 }
                 .store(in: &appLifecycleCancellables)
         }
+        observe(UIApplication.willResignActiveNotification) { $0.prepareForAppResignActiveNowPlaying() }
         observe(UIApplication.didEnterBackgroundNotification) { $0.setAppInBackgroundForNowPlaying(true) }
         observe(UIApplication.willEnterForegroundNotification) { $0.setAppInBackgroundForNowPlaying(false) }
         observe(UIApplication.didBecomeActiveNotification) { $0.setAppInBackgroundForNowPlaying(false) }
+    }
+    func prepareForAppResignActiveNowPlaying() {
+        guard !isTerminated, !isNativeFullScreenPresented else { return }
+        guard ActivePlaybackCoordinator.shared.isActive(self) else { return }
+        guard continuesPlaybackInBackground, wantsAutoplay || isPlaying else { return }
+        prewarmNowPlayingArtworkIfNeeded()
+        engine.setBackgroundPlaybackEnabled(true)
+        PlaybackAudioSession.shared.activate(when: { [weak self] in
+            guard let self, !self.isTerminated else { return false }
+            return ActivePlaybackCoordinator.shared.isActive(self) && self.continuesPlaybackInBackground
+                && (self.wantsAutoplay || self.isPlaying)
+        }, completion: { _ in })
+        let wasInBackground = isAppInBackgroundForNowPlaying
+        setAppInBackgroundForNowPlaying(true)
+        if wasInBackground {
+            syncRemotePlaybackControls(forceNowPlayingTimeUpdate: true)
+        }
+    }
+    func prewarmNowPlayingArtworkIfNeeded() {
+        guard continuesPlaybackInBackground else { return }
+        PlayerRemoteControlSession.shared.prewarmArtworkIfNeeded(for: artworkURL)
     }
     func setAppInBackgroundForNowPlaying(_ isInBackground: Bool) {
         guard !isTerminated else { return }
@@ -403,7 +427,7 @@ import UIKit
         }
     }
     private func handleAudioSessionInterruption(_ notification: Notification) {
-        guard playbackContentMode == .audioOnly,
+        guard continuesPlaybackInBackground, ActivePlaybackCoordinator.shared.isActive(self),
             let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
             let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
         switch type {
@@ -425,7 +449,7 @@ import UIKit
         }
     }
     private func handleAudioRouteChange(_ notification: Notification) {
-        guard playbackContentMode == .audioOnly,
+        guard continuesPlaybackInBackground, ActivePlaybackCoordinator.shared.isActive(self),
             let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
             AVAudioSession.RouteChangeReason(rawValue: rawReason) == .oldDeviceUnavailable,
             let previousRoute = notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey]
@@ -436,7 +460,9 @@ import UIKit
         pause()
     }
     private func handleAudioMediaServicesReset() {
-        guard playbackContentMode == .audioOnly, !isTerminated else { return }
+        guard continuesPlaybackInBackground, !isTerminated, ActivePlaybackCoordinator.shared.isActive(self) else {
+            return
+        }
         let shouldResume =
             wantsAutoplay || isPlaying || playbackSnapshot().isPlaying || audioInterruptionState.shouldResume
         audioInterruptionState.reset()
@@ -491,6 +517,15 @@ import UIKit
         default: return (wantsAutoplay || isPlaying) ? .playing : .paused
         }
     }
+    var allowsAutoInlineSystemPictureInPicture: Bool {
+        playbackContentMode != .audioOnly && isPictureInPictureEnabled && allowsAutomaticPictureInPictureFromInline
+            && AVPictureInPictureController.isPictureInPictureSupported()
+    }
+    var usesBackgroundAudioDirectHandoffForNowPlaying: Bool {
+        continuesPlaybackInBackground && !isPictureInPictureActive
+            && (isAppInBackgroundForNowPlaying
+                || (allowsForegroundNowPlayingPrepublication && !allowsAutoInlineSystemPictureInPicture))
+    }
     var shouldPublishNowPlayingMetadata: Bool {
         PlayerNowPlayingPublicationPolicy.shouldPublish(
             isActive: ActivePlaybackCoordinator.shared.isActive(self), wantsAutoplay: wantsAutoplay,
@@ -499,7 +534,10 @@ import UIKit
             backgroundPlaybackEnabled: isBackgroundPlaybackEnabled,
             isAppInBackground: isAppInBackgroundForNowPlaying,
             retainsPausedSessionInBackground: hasPublishedNowPlayingInCurrentBackgroundSession
-                && playbackPhase != .ended)
+                && playbackPhase != .ended,
+            allowsAutoInlinePictureInPicture: allowsAutoInlineSystemPictureInPicture,
+            isPictureInPictureActive: isPictureInPictureActive,
+            allowsForegroundPrepublication: allowsForegroundNowPlayingPrepublication)
     }
     func setTrackNavigationAvailability(hasPrevious: Bool, hasNext: Bool) {
         guard canRequestPreviousTrack != hasPrevious || canRequestNextTrack != hasNext else { return }
@@ -510,7 +548,11 @@ import UIKit
     func setBackgroundPlaybackEnabled(_ isEnabled: Bool) {
         isBackgroundPlaybackEnabled = isEnabled
         engine.setBackgroundPlaybackEnabled(continuesPlaybackInBackground)
-        syncRemotePlaybackControls()
+        if continuesPlaybackInBackground { prewarmNowPlayingArtworkIfNeeded() }
+        syncRemotePlaybackControls(forceNowPlayingTimeUpdate: true)
+    }
+    func setResumesPlaybackOnAppReturnEnabled(_ isEnabled: Bool) {
+        resumesPlaybackOnAppReturnEnabled = isEnabled
     }
     var continuesPlaybackInBackground: Bool {
         PlayerSystemMediaPresentationPolicy.continuesPlaybackInBackground(
@@ -1327,6 +1369,9 @@ import UIKit
                             self.playbackPhase = .waitingForFirstFrame
                             self.loadingProgressStore.setLoadingProgress(max(self.loadingProgress, 0.78))
                             self.engine.setTemporaryAudioSuppressed(self.surfaceView == nil)
+                            PlayerMetricsLog.record(
+                                .playRequested, metricsID: self.metricsID, title: self.title,
+                                message: self.elapsedMessage())
                             self.engine.play()
                             self.engine.setPlaybackRate(self.playbackRate.rawValue)
                             self.refreshPlaybackState()
@@ -1417,6 +1462,7 @@ import UIKit
     /// Promotes a standby pre-decoded player to the active foreground video and restores audio/playback cleanly.
     func promoteFromStandbyPrewarm(shouldAutoplay: Bool, playbackRate: BiliPlaybackRate) {
         guard !isTerminated else { return }
+        metricsStartTime = CACurrentMediaTime()
         isStandbyPrewarm = false
         engine.setStandbyPrewarmMode(false)
         setPlaybackRate(playbackRate)
@@ -1441,7 +1487,9 @@ import UIKit
                     isPlaying = true
                     playbackPhase = .waitingForFirstFrame
                     loadingProgressStore.setLoadingProgress(max(loadingProgress, 0.78))
-                    engine.setTemporaryAudioSuppressed(false)
+                    engine.setTemporaryAudioSuppressed(true)
+                    PlayerMetricsLog.record(
+                        .playRequested, metricsID: metricsID, title: title, message: elapsedMessage())
                     engine.play()
                     engine.setPlaybackRate(playbackRate.rawValue)
                     refreshPlaybackState()
@@ -1705,6 +1753,7 @@ import UIKit
         loadingProgressStore.setLoadingProgress(max(loadingProgress, 0.78))
         isPlaying = true
         if !hasPresentedPlayback && !isStandbyReady { engine.setTemporaryAudioSuppressed(true) }
+        if continuesPlaybackInBackground { prewarmNowPlayingArtworkIfNeeded() }
         PlayerMetricsLog.signpostEvent(
             "PlayerPlayback", message: "id=\(metricsID) start hasPresented=\(hasPresentedPlayback)")
         PlayerMetricsLog.logger.info(

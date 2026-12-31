@@ -26,7 +26,7 @@ nonisolated enum DynamicTextSegment: Hashable {
     var displayText: String {
         switch self {
         case .text(let text), .emoji(let text, _), .mention(let text, _, _): text
-        case .link: "查看链接"
+        case .link(let title, _): title.isEmpty ? "查看链接" : title
         }
     }
     static func displayText(from segments: [DynamicTextSegment]) -> String? {
@@ -116,9 +116,23 @@ nonisolated private func normalizedOpenDynamicURL(_ raw: String?) -> String? {
 
 nonisolated private func shouldRenderDynamicLinkNode(type: String?, url: String?) -> Bool {
     let upper = (type ?? "").uppercased()
-    if ["AT", "TOPIC", "EMOJI"].contains(where: upper.contains) { return false }
+    if ["AT", "EMOJI"].contains(where: upper.contains) { return false }
     if ["WEB", "LINK", "URL", "ARTICLE", "GOODS", "VOTE", "LOTTERY"].contains(where: upper.contains) { return true }
     return normalizedOpenDynamicURL(url) != nil
+}
+
+nonisolated private func topicDetailFallbackURL(object: [String: DynamicJSONValue], text: String?) -> String? {
+    guard let rawRID = object["rid"]?.textValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+        let rid = Int64(rawRID), rid > 0,
+        var components = URLComponents(string: "https://m.bilibili.com/topic-detail")
+    else { return nil }
+    var queryItems = [URLQueryItem(name: "topic_id", value: String(rid))]
+    let topicName = text?.trimmingCharacters(in: CharacterSet(charactersIn: "#").union(.whitespacesAndNewlines))
+    if let topicName, !topicName.isEmpty {
+        queryItems.append(URLQueryItem(name: "topic_name", value: topicName))
+    }
+    components.queryItems = queryItems
+    return components.url?.absoluteString
 }
 
 nonisolated private func uniqueDynamicImages(_ groups: [[DynamicImageItem]]) -> [DynamicImageItem] {
@@ -292,6 +306,13 @@ nonisolated enum DynamicJSONValue: Codable, Hashable, Sendable {
                 return [.mention(text: mention.text, mid: mention.mid, url: mention.url)]
             }
             let linkCandidate = object.firstText("jump_url", "url", "uri", "link")
+            if (type ?? "").uppercased().contains("TOPIC") {
+                let topicURL = normalizedOpenDynamicURL(linkCandidate) ?? topicDetailFallbackURL(object: object, text: text)
+                if let topicURL {
+                    return [.link(title: text ?? "话题", url: topicURL)]
+                }
+                return dynamicPlainTextSegments(text)
+            }
             if shouldRenderDynamicLinkNode(type: type, url: linkCandidate),
                 let url = normalizedOpenDynamicURL(linkCandidate ?? text)
             { return [.link(title: "查看链接", url: url)] }
@@ -348,13 +369,39 @@ nonisolated enum DynamicJSONValue: Codable, Hashable, Sendable {
         switch self {
         case .object(let object):
             for key in ["live", "live_rcmd", "common", "additional"] {
-                if let value = object[key], let data = try? JSONEncoder.bili.encode(value),
-                    let live = try? JSONDecoder.bili.decode(DynamicLive.self, from: data), live.hasLiveIdentity
-                { return live }
+                guard let value = object[key] else { continue }
+                let isExplicitLiveKey = (key == "live" || key == "live_rcmd")
+                guard isExplicitLiveKey || Self.hasLiveCandidateFields(value) else { continue }
+                if let live = DynamicLive(jsonValue: value), live.hasLiveIdentity {
+                    return live
+                }
             }
             return nil
         case .array(let values): return values.lazy.compactMap(\.dynamicMajorFallbackLive).first
         case .string, .number, .bool, .null: return nil
+        }
+    }
+    private static func hasLiveCandidateFields(_ value: DynamicJSONValue) -> Bool {
+        switch value {
+        case .object(let obj):
+            if obj["live_play_info"] != nil || obj["room_id"] != nil || obj["roomid"] != nil
+                || obj["live_status"] != nil || obj["live_cover"] != nil || obj["room_cover"] != nil
+                || obj["watched_show"] != nil
+            { return true }
+            if let link = obj.firstText("link", "jump_url", "url"),
+                link.localizedCaseInsensitiveContains("live.bilibili.com")
+            { return true }
+            for key in ["content", "card"] {
+                if let nested = obj[key], hasLiveCandidateFields(nested) { return true }
+            }
+            return false
+        case .string(let text):
+            return text.contains("live_play_info") || text.contains("room_id") || text.contains("roomid")
+                || text.localizedCaseInsensitiveContains("live.bilibili.com")
+        case .array(let values):
+            return values.contains(where: hasLiveCandidateFields)
+        case .number, .bool, .null:
+            return false
         }
     }
     var containsGoodsMetadata: Bool {
@@ -919,22 +966,51 @@ nonisolated struct DynamicMajor: Decodable, Hashable {
             || BiliContentFilter.isDynamicAdText(fallbackDisplayText)
             || BiliContentFilter.isDynamicAdText(DynamicTextSegment.displayText(from: fallbackSegments))
     }
-    enum CodingKeys: String, CodingKey { case archive, opus, draw, live, pgc, common, liveRcmd = "live_rcmd" }
+    private static let pureStructuredMajorKeys: Set<String> = [
+        "type", "archive", "opus", "draw", "pgc", "live", "live_rcmd",
+    ]
+    enum CodingKeys: String, CodingKey { case type, archive, opus, draw, live, pgc, common, liveRcmd = "live_rcmd" }
     init(from decoder: Decoder) throws {
+        let allContainer = try decoder.container(keyedBy: DynamicCodingKey.self)
+        let topKeys = allContainer.allKeys.map(\.stringValue)
+        diagnosticKeys = topKeys.sorted()
+        let keySet = Set(topKeys)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let majorType = c.lossyStr(.type)?.lowercased() ?? ""
+        pgc = keySet.contains("pgc") ? c.soft(.pgc) : nil
+        archive = keySet.contains("archive") ? c.soft(.archive) : nil
+        opus = keySet.contains("opus") ? c.soft(.opus) : nil
+        draw = keySet.contains("draw") ? c.soft(.draw) : nil
+        let decodedLive: DynamicLive? =
+            (keySet.contains("live") || keySet.contains("live_rcmd")) ? c.soft(.live, .liveRcmd) : nil
+        let hasStructuredPrimary = pgc != nil || archive != nil || opus != nil || draw != nil || decodedLive != nil
+        let hasExtraKeys = keySet.contains { !Self.pureStructuredMajorKeys.contains($0) }
+        let needsPaidOrLotteryInspection = (archive?.isChargingExclusive == true)
+            || majorType.contains("upower") || majorType.contains("charge")
+            || majorType.contains("paid") || majorType.contains("blocked")
+            || majorType.contains("lottery") || majorType.contains("live")
+        if hasStructuredPrimary && !hasExtraKeys && !needsPaidOrLotteryInspection {
+            article = nil
+            live = decodedLive
+            paidContent = nil
+            fallbackArchive = nil
+            fallbackDisplayText = nil
+            fallbackSegments = []
+            fallbackImageItems = []
+            containsLotteryMetadata = (opus?.containsLotteryMetadata == true)
+                || (draw?.containsLotteryMetadata == true)
+                || (archive?.title.map(BiliContentFilter.isLotteryMetadataText) == true)
+                || (archive?.desc.map(BiliContentFilter.isLotteryMetadataText) == true)
+            return
+        }
         let raw = try DynamicJSONValue(from: decoder)
         article = DynamicArticle(raw: raw.objectValueForDynamicParsing?["article"])
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        pgc = c.soft(.pgc)
-        archive = c.soft(.archive)
-        opus = c.soft(.opus)
-        draw = c.soft(.draw)
-        live = c.soft(.live, .liveRcmd, .common) ?? raw.dynamicMajorFallbackLive
+        live = decodedLive ?? raw.dynamicMajorFallbackLive
         paidContent = DynamicPaidContent(raw: raw, sourceKey: nil, preferredKind: nil)
         fallbackArchive = raw.dynamicMajorFallbackArchive
         fallbackDisplayText = raw.dynamicMajorFallbackDisplayText
         fallbackSegments = raw.dynamicMajorFallbackTextSegments
         fallbackImageItems = raw.dynamicMajorFallbackImageItems
-        diagnosticKeys = raw.objectValueForDynamicParsing?.keys.sorted() ?? []
         containsLotteryMetadata = raw.containsLotteryMetadata
     }
 }
@@ -1173,6 +1249,19 @@ nonisolated struct DynamicLive: Decodable, Hashable {
     let areaName, watchedText: String?
     let liveStatus: Int?
     let badgeText: String?
+    init?(jsonValue: DynamicJSONValue) {
+        switch jsonValue {
+        case .string(let value):
+            guard Self.looksLikeJSONContainer(value), let data = value.data(using: .utf8),
+                let decoded = try? JSONDecoder.bili.decode(DynamicLive.self, from: data)
+            else { return nil }
+            self = decoded
+        case .object(let rawObject):
+            self.init(rawObject: rawObject)
+        case .array, .number, .bool, .null:
+            return nil
+        }
+    }
     init(from decoder: Decoder) throws {
         if let value = try? decoder.singleValueContainer().decode(String.self),
             Self.looksLikeJSONContainer(value), let data = value.data(using: .utf8),
@@ -1181,6 +1270,9 @@ nonisolated struct DynamicLive: Decodable, Hashable {
             return
         }
         let rawObject = try DynamicJSONValue(from: decoder).objectValueForDynamicParsing ?? [:]
+        self.init(rawObject: rawObject)
+    }
+    private init(rawObject: [String: DynamicJSONValue]) {
         let embeddedObject = Self.embeddedContentObject(from: rawObject) ?? [:]
         let object = rawObject.merging(embeddedObject) { current, _ in current }
         let source = embeddedObject["live_play_info"]?.objectValueForDynamicParsing
@@ -1324,6 +1416,11 @@ nonisolated struct DynamicOpus: Decodable, Hashable {
         summary?.containsGoodsPromotion == true || content?.containsGoodsPromotion == true
             || desc?.containsGoodsPromotion == true
     }
+    var containsLotteryMetadata: Bool {
+        summary?.containsLotteryMetadata == true || content?.containsLotteryMetadata == true
+            || desc?.containsLotteryMetadata == true
+            || title.map(BiliContentFilter.isLotteryMetadataText) == true
+    }
     var containsDynamicAdPromotion: Bool {
         summary?.containsDynamicAdPromotion == true || content?.containsDynamicAdPromotion == true
             || desc?.containsDynamicAdPromotion == true || BiliContentFilter.isDynamicAdText(title)
@@ -1347,6 +1444,10 @@ nonisolated struct DynamicDraw: Decodable, Hashable {
         desc = c.soft(.desc)
     }
     var containsGoodsPromotion: Bool { summary?.containsGoodsPromotion == true || desc?.containsGoodsPromotion == true }
+    var containsLotteryMetadata: Bool {
+        summary?.containsLotteryMetadata == true || desc?.containsLotteryMetadata == true
+            || title.map(BiliContentFilter.isLotteryMetadataText) == true
+    }
     var containsDynamicAdPromotion: Bool {
         summary?.containsDynamicAdPromotion == true || desc?.containsDynamicAdPromotion == true
             || BiliContentFilter.isDynamicAdText(title)

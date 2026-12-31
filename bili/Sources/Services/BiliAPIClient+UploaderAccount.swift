@@ -44,7 +44,7 @@ extension BiliAPIClient {
         let response: BiliResponse<UploaderVideoData> = try await get(
             base: baseURL, path: "/x/space/wbi/arc/search", query: signed, referer: "https://space.bilibili.com/\(mid)",
             userAgent: Self.webUserAgent, cookieHeader: await uploaderProfileRequestContext().anonymousCookieHeader,
-            additionalHeaders: ["Origin": "https://space.bilibili.com"], cachePolicy: .reloadIgnoringLocalCacheData,
+            additionalHeaders: ["Origin": "https://space.bilibili.com"], cachePolicy: .useProtocolCachePolicy,
             responseCachePolicy: .short)
         try response.checkCode()
         let videos =
@@ -112,7 +112,7 @@ extension BiliAPIClient {
             referer: "https://space.bilibili.com/\(mid)/video",
             userAgent: Self.webUserAgent, cookieHeader: cookie,
             additionalHeaders: ["Origin": "https://space.bilibili.com"],
-            cachePolicy: .reloadIgnoringLocalCacheData,
+            cachePolicy: .useProtocolCachePolicy,
             responseCachePolicy: .short)
         try response.checkCode()
         let rawVideos =
@@ -146,7 +146,7 @@ extension BiliAPIClient {
             referer: "https://space.bilibili.com/\(mid)/lists",
             userAgent: Self.webUserAgent, cookieHeader: cookie,
             additionalHeaders: ["Origin": "https://space.bilibili.com"],
-            cachePolicy: .reloadIgnoringLocalCacheData,
+            cachePolicy: .useProtocolCachePolicy,
             responseCachePolicy: .short)
         return try response.unwrap().collections
     }
@@ -178,7 +178,7 @@ extension BiliAPIClient {
                 referer: "https://space.bilibili.com/\(mid)/lists/\(collection.collectionID)?type=season",
                 userAgent: Self.webUserAgent, cookieHeader: cookie,
                 additionalHeaders: ["Origin": "https://space.bilibili.com"],
-                cachePolicy: .reloadIgnoringLocalCacheData,
+                cachePolicy: .useProtocolCachePolicy,
                 responseCachePolicy: .short)
         case .series:
             response = try await get(
@@ -194,7 +194,7 @@ extension BiliAPIClient {
                 referer: "https://space.bilibili.com/\(mid)/lists/\(collection.collectionID)?type=series",
                 userAgent: Self.webUserAgent, cookieHeader: cookie,
                 additionalHeaders: ["Origin": "https://space.bilibili.com"],
-                cachePolicy: .reloadIgnoringLocalCacheData,
+                cachePolicy: .useProtocolCachePolicy,
                 responseCachePolicy: .short)
         }
         return try response.unwrap().asVideoPageResult(
@@ -228,7 +228,7 @@ extension BiliAPIClient {
             referer: "https://space.bilibili.com/\(mid)/article",
             userAgent: Self.webUserAgent, cookieHeader: cookie,
             additionalHeaders: ["Origin": "https://space.bilibili.com"],
-            cachePolicy: .reloadIgnoringLocalCacheData,
+            cachePolicy: .useProtocolCachePolicy,
             responseCachePolicy: .short)
         return try response.unwrap().asPageResult()
     }
@@ -427,6 +427,59 @@ extension BiliAPIClient {
                 userAgent: profile.userAgent, cookieHeader: snapshot.cookieHeader,
                 additionalHeaders: Self.uploaderAppHeaders(cookieHeader: snapshot.cookieHeader, profile: profile),
                 cachePolicy: .reloadIgnoringLocalCacheData)
+        }
+        throw BiliAPIError.missingSESSDATA
+    }
+    func fetchUploaderViewerRelations(mids: [Int]) async throws -> [Int: Bool] {
+        var seen = Set<Int>()
+        let validMIDs = mids.filter { $0 > 0 && seen.insert($0).inserted }
+        guard !validMIDs.isEmpty else { return [:] }
+        let snapshot = await uploaderProfileRequestContext()
+        let fids = validMIDs.map(String.init).joined(separator: ",")
+        let refererMID = validMIDs[0]
+        if snapshot.isLoggedIn, !snapshot.cookieHeader.isEmpty {
+            do {
+                let raw: [String: UploaderViewerRelation] = try await getPayload(
+                    path: "/x/relation/relations",
+                    query: ["fids": fids],
+                    referer: "https://space.bilibili.com/\(refererMID)",
+                    userAgent: Self.webUserAgent,
+                    cookieHeader: snapshot.cookieHeader,
+                    cachePolicy: .reloadIgnoringLocalCacheData)
+                var resolved: [Int: Bool] = Dictionary(uniqueKeysWithValues: validMIDs.map { ($0, false) })
+                for (key, relation) in raw {
+                    if let mid = Int(key), mid > 0 {
+                        resolved[mid] = relation.following == true
+                    }
+                }
+                return resolved
+            } catch {
+                if snapshot.appAccessKey?.isEmpty != false { throw error }
+            }
+        }
+        if let accessKey = snapshot.appAccessKey, !accessKey.isEmpty {
+            let profile = BiliAppSigner.Profile.androidLogin
+            let query = BiliAppSigner.sign(
+                [
+                    "access_key": accessKey, "build": profile.build, "c_locale": "zh_CN", "channel": profile.channel,
+                    "fids": fids, "mobi_app": profile.mobiApp, "platform": profile.platform, "s_locale": "zh_CN",
+                    "statistics": profile.statistics,
+                ], profile: profile)
+            let raw: [String: UploaderViewerRelation] = try await getPayload(
+                path: "/x/relation/relations",
+                query: query,
+                referer: "https://space.bilibili.com/\(refererMID)",
+                userAgent: profile.userAgent,
+                cookieHeader: snapshot.cookieHeader,
+                additionalHeaders: Self.uploaderAppHeaders(cookieHeader: snapshot.cookieHeader, profile: profile),
+                cachePolicy: .reloadIgnoringLocalCacheData)
+            var resolved: [Int: Bool] = Dictionary(uniqueKeysWithValues: validMIDs.map { ($0, false) })
+            for (key, relation) in raw {
+                if let mid = Int(key), mid > 0 {
+                    resolved[mid] = relation.following == true
+                }
+            }
+            return resolved
         }
         throw BiliAPIError.missingSESSDATA
     }

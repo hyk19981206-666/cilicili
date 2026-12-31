@@ -130,15 +130,28 @@ struct LocalHLSBridge: Sendable {
     nonisolated func alignedSeekTime(near playbackTime: TimeInterval) -> TimeInterval? {
         seekPlanner?.alignedSeekTime(near: playbackTime)
     }
+    nonisolated func seekTargets(around playbackTime: TimeInterval) -> [HLSSeekTarget] {
+        guard let seekPlanner else { return [] }
+        let session = ObjectIdentifier(server)
+        var targets = [HLSSeekTarget]()
+        if let video = seekPlanner.video {
+            targets.append(HLSSeekTarget(session: session, isVideo: true, ranges: video.warmRanges(around: playbackTime)))
+        }
+        targets.append(HLSSeekTarget(session: session, isVideo: false,
+            ranges: seekPlanner.audio.warmRanges(around: playbackTime)))
+        return targets
+    }
     nonisolated func warmSeekTarget(
-        around playbackTime: TimeInterval, metricsID: String?, recoveryTraceID: String? = nil) async {
-        guard let seekPlanner else { return }
+        _ target: HLSSeekTarget, around playbackTime: TimeInterval, metricsID: String?, recoveryTraceID: String?
+    ) async {
+        guard let seekPlanner, target.session == ObjectIdentifier(server) else { return }
         #if DEBUG
-            await seekPlanner.warm(around: playbackTime, metricsID: metricsID, recoveryScope: server.recoveryScope,
-                recoveryTraceID: recoveryTraceID)
+            let scope = server.recoveryScope
         #else
-            await seekPlanner.warm(around: playbackTime, metricsID: metricsID)
+            let scope: RecoveryRangeScope? = nil
         #endif
+        await seekPlanner.warm(target, around: playbackTime, metricsID: metricsID, recoveryScope: scope,
+            recoveryTraceID: recoveryTraceID)
     }
     nonisolated static func prewarmSharedProxyListener() {
         LocalHLSSharedListenerHub.shared.prewarm()
@@ -261,7 +274,7 @@ struct LocalHLSBridge: Sendable {
         }
         let elapsedMilliseconds = PlayerMetricsLog.elapsedMilliseconds(since: start)
         PlayerMetricsLog.logger.info(
-            "audioOnlyHLSReady elapsedMs=\(elapsedMilliseconds, format: .fixed(precision: 1), privacy: .public) routes=\(renderedPlaylists.routes.count, privacy: .public) codec=\(rendition.codec, privacy: .public)"
+            "audioOnlyHLSReady elapsedMs=\(elapsedMilliseconds, format: .fixed(precision: 1), privacy: .public) routes=\(renderedPlaylists.totalRouteCount, privacy: .public) codec=\(rendition.codec, privacy: .public)"
         )
         await recordManifestStage(metricsID: metricsID,
             "audioOnly=ready \(formatMilliseconds(elapsedMilliseconds)) refs=\(rendition.references.count)")
@@ -440,10 +453,10 @@ struct LocalHLSBridge: Sendable {
             headers: headers, metricsID: metricsID, onRemoteFailure: onRemoteFailure)
         let renderedPlaylists = try await server.start { baseURL in renderPlaylists(from: plan, baseURL: baseURL) }
         let masterPlaylistURL = renderedPlaylists.masterPlaylistURL
-        let routes = renderedPlaylists.routes
+        let totalRouteCount = renderedPlaylists.totalRouteCount
         let serverMilliseconds = PlayerMetricsLog.elapsedMilliseconds(since: start)
         PlayerMetricsLog.logger.info(
-            "hlsBridgeServerReady elapsedMs=\(serverMilliseconds, format: .fixed(precision: 1), privacy: .public) dynamicRange=\(videoRendition.dynamicRange.rawValue, privacy: .public) codec=\(videoRendition.codec, privacy: .public) version=\(plan.masterPlaylistVersion, privacy: .public) variants=\(videoRenditions.count, privacy: .public) routes=\(routes.count, privacy: .public)"
+            "hlsBridgeServerReady elapsedMs=\(serverMilliseconds, format: .fixed(precision: 1), privacy: .public) dynamicRange=\(videoRendition.dynamicRange.rawValue, privacy: .public) codec=\(videoRendition.codec, privacy: .public) version=\(plan.masterPlaylistVersion, privacy: .public) variants=\(videoRenditions.count, privacy: .public) routes=\(totalRouteCount, privacy: .public)"
         )
         let dolbyVisionManifestSummary = videoRenditions.filter { $0.dynamicRange == .dolbyVision }.map { rendition in
             "q\(rendition.quality ?? -1) source=\(rendition.codec) hls=\(rendition.hlsAdvertisedCodec) range=\(rendition.hlsVideoRangeValue ?? "-")"
@@ -455,7 +468,7 @@ struct LocalHLSBridge: Sendable {
             "q\(rendition.quality ?? -1) range=\(rendition.hlsVideoRangeValue ?? "-") color=\(rendition.videoColorInformation?.diagnosticSummary ?? "-") codec=\(rendition.hlsAdvertisedCodec)"
         }.joined(separator: ";")
         await recordManifestStage(metricsID: metricsID,
-            "server=\(formatMilliseconds(serverMilliseconds)) routes=\(routes.count) variants=\(videoRenditions.count) codec=\(videoRendition.codec) version=\(plan.masterPlaylistVersion)\(hdrManifestSummary.isEmpty ? "" : " hdr=\(hdrManifestSummary)")"
+            "server=\(formatMilliseconds(serverMilliseconds)) routes=\(totalRouteCount) variants=\(videoRenditions.count) codec=\(videoRendition.codec) version=\(plan.masterPlaylistVersion)\(hdrManifestSummary.isEmpty ? "" : " hdr=\(hdrManifestSummary)")"
         )
         let originalMediaTimeOffset =
             [videoRendition.mediaTimeOffset, audioRendition.mediaTimeOffset].filter { $0.isFinite && $0 > 0 }.min() ?? 0
@@ -507,14 +520,19 @@ struct LocalHLSBridge: Sendable {
         var routes: [String: HLSProxyRoute] = [
             "/master.m3u8": .data(Data(masterPlaylist.utf8), contentType: "application/vnd.apple.mpegurl"),
             "/audio.m3u8": .data(Data(audioPlaylist.utf8), contentType: "application/vnd.apple.mpegurl"), ]
+        var dynamicSegmentTracks: [String: HLSDynamicSegmentTrack] = [:]
+        dynamicSegmentTracks.reserveCapacity(plan.videoRenditions.count + 1)
         for (index, rendition) in plan.videoRenditions.enumerated() {
             let routePrefix = videoRoutePrefix(for: index)
             let playlist = rendition.playlist(baseURL: baseURL, routePrefix: routePrefix)
             routes["/\(routePrefix).m3u8"] = .data(Data(playlist.utf8), contentType: "application/vnd.apple.mpegurl")
-            rendition.registerRoutes(routePrefix: routePrefix, into: &routes)
+            rendition.registerStaticAndDynamicRoutes(
+                routePrefix: routePrefix, into: &routes, dynamicTracks: &dynamicSegmentTracks)
         }
-        audioRendition.registerRoutes(routePrefix: "audio", into: &routes)
-        return HLSBridgeRenderedPlaylists(masterPlaylistURL: masterPlaylistURL, routes: routes)
+        audioRendition.registerStaticAndDynamicRoutes(
+            routePrefix: "audio", into: &routes, dynamicTracks: &dynamicSegmentTracks)
+        return HLSBridgeRenderedPlaylists(
+            masterPlaylistURL: masterPlaylistURL, routes: routes, dynamicSegmentTracks: dynamicSegmentTracks)
     }
     nonisolated static func renderAudioOnlyPlaylists(rendition: HLSRendition, baseURL: URL)
         -> HLSBridgeRenderedPlaylists {
@@ -531,8 +549,11 @@ struct LocalHLSBridge: Sendable {
             "/master.m3u8": .data(Data(masterPlaylist.utf8), contentType: "application/vnd.apple.mpegurl"),
             "/audio.m3u8": .data(Data(rendition.playlist(baseURL: baseURL, routePrefix: "audio").utf8),
                 contentType: "application/vnd.apple.mpegurl"), ]
-        rendition.registerRoutes(routePrefix: "audio", into: &routes)
-        return HLSBridgeRenderedPlaylists(masterPlaylistURL: masterPlaylistURL, routes: routes)
+        var dynamicSegmentTracks: [String: HLSDynamicSegmentTrack] = [:]
+        rendition.registerStaticAndDynamicRoutes(
+            routePrefix: "audio", into: &routes, dynamicTracks: &dynamicSegmentTracks)
+        return HLSBridgeRenderedPlaylists(
+            masterPlaylistURL: masterPlaylistURL, routes: routes, dynamicSegmentTracks: dynamicSegmentTracks)
     }
     private nonisolated static func normalizedVideoClockDelay(audioStart: TimeInterval, videoStart: TimeInterval)
         -> TimeInterval {
@@ -698,6 +719,17 @@ struct LocalHLSBridge: Sendable {
         else { return }
         let canonicalURLs = ([primaryVideo.sourceURL] + primaryVideo.fallbackSourceURLs).removingDuplicates()
         guard let primaryURL = canonicalURLs.first else { return }
+        if HLSParallelChunkPolicy.plan(
+            range: firstVideo.range,
+            sourceURLCount: canonicalURLs.count,
+            trackBitrateBps: primaryVideo.bandwidth,
+            paceState: HLSTransferPaceMeter.shared.snapshot(),
+            snapshot: server.playbackTransferSnapshot(),
+            environment: environment,
+            isAudio: false
+        ) != nil {
+            return
+        }
         if await VideoRangeCache.shared.data(url: primaryURL, range: firstVideo.range) != nil {
             return
         }
@@ -818,8 +850,10 @@ struct LocalHLSBridge: Sendable {
                 await recordManifestStage(
                     metricsID: metricsID, "\(mediaType)SIDXParseStart bytes=\(bootstrapPayload.indexData.count)")
             #endif
-            let references = try SIDXParser.parseReferences(
-                from: bootstrapPayload.indexData, sidxStartOffset: indexRange.start)
+            let references = try await SIDXParser.resolveReferences(
+                from: bootstrapPayload.indexData, indexRange: indexRange) { window in
+                    try await fetchByteRange(window, from: sourceURLs, headers: headers, strategy: .fastFallback)
+                }
             let parseMilliseconds = PlayerMetricsLog.elapsedMilliseconds(since: parseStart)
             #if DEBUG
                 await recordManifestStage(metricsID: metricsID,
@@ -1283,8 +1317,10 @@ struct LocalHLSBridge: Sendable {
                 let initializationData = try await resolvedInitializationData(
                     bootstrapPayload.initializationData, for: track, initialization: initialization, from: sourceURLs,
                     headers: headers)
-                let references = try SIDXParser.parseReferences(
-                    from: bootstrapPayload.indexData, sidxStartOffset: indexRange.start)
+                let references = try await SIDXParser.resolveReferences(
+                    from: bootstrapPayload.indexData, indexRange: indexRange) { window in
+                        try await fetchByteRange(window, from: sourceURLs, headers: headers, strategy: .fastFallback)
+                    }
                 guard !references.isEmpty else { throw PlayerEngineError.unsupportedMedia }
                 let resolvedTimelineOffset = await startupTimelineOffset(
                     for: track, references: references, headers: headers, metricsID: nil)
@@ -1642,6 +1678,33 @@ nonisolated struct HLSRendition: Codable, Sendable {
         output += "#EXT-X-ENDLIST"
         return output
     }
+    nonisolated func registerStaticAndDynamicRoutes(
+        routePrefix: String,
+        into routes: inout [String: HLSProxyRoute],
+        dynamicTracks: inout [String: HLSDynamicSegmentTrack]
+    ) {
+        let contentType = switch mediaType {
+            case .audio: "audio/mp4"
+            case .video: "video/mp4"
+            }
+        let routeBase = "/media/\(routePrefix)/"
+        if let initializationData {
+            routes["\(routeBase)init.mp4"] = .data(initializationData, contentType: contentType)
+        } else {
+            routes["\(routeBase)init.mp4"] = .remoteByteRange(
+                url: sourceURL, fallbackURLs: fallbackSourceURLs, range: initialization, contentType: contentType,
+                transform: nil)
+        }
+        let segmentTransform = baseMediaDecodeTimeOffsetTicks > 0
+            ? HLSMediaSegmentTransform(baseMediaDecodeTimeOffset: baseMediaDecodeTimeOffsetTicks) : nil
+        dynamicTracks[routePrefix] = HLSDynamicSegmentTrack(
+            sourceURL: sourceURL,
+            fallbackSourceURLs: fallbackSourceURLs,
+            contentType: contentType,
+            transform: segmentTransform,
+            bandwidth: bandwidth,
+            segmentRanges: references.map(\.range))
+    }
     nonisolated func registerRoutes(routePrefix: String, into routes: inout [String: HLSProxyRoute]) {
         let contentType = switch mediaType {
             case .audio: "audio/mp4"
@@ -1694,9 +1757,70 @@ nonisolated struct HLSBridgeRoutePlan: Sendable {
     }
 }
 
-struct HLSBridgeRenderedPlaylists: Sendable {
+nonisolated struct HLSDynamicSegmentTrack: Sendable {
+    let sourceURL: URL
+    let fallbackSourceURLs: [URL]
+    let contentType: String
+    let transform: HLSMediaSegmentTransform?
+    let bandwidth: Int
+    let segmentRanges: [HTTPByteRange]
+
+    var segmentCount: Int { segmentRanges.count }
+
+    nonisolated func route(forSegmentIndex index: Int) -> HLSProxyRoute? {
+        guard segmentRanges.indices.contains(index) else { return nil }
+        return .remoteByteRange(
+            url: sourceURL, fallbackURLs: fallbackSourceURLs, range: segmentRanges[index],
+            contentType: contentType, transform: transform, bandwidth: bandwidth)
+    }
+}
+
+nonisolated enum HLSDynamicSegmentRouteParser {
+    /// O(1) parser for `/media/<track>/segment-<idx>.m4s` without regex or array allocations.
+    static func parse(_ relativePath: String) -> (trackPrefix: String, segmentIndex: Int)? {
+        let prefix = "/media/"
+        let suffix = ".m4s"
+        let segmentMarker = "/segment-"
+        guard relativePath.hasPrefix(prefix), relativePath.hasSuffix(suffix) else { return nil }
+        let bodyStart = relativePath.index(relativePath.startIndex, offsetBy: prefix.count)
+        let bodyEnd = relativePath.index(relativePath.endIndex, offsetBy: -suffix.count)
+        guard bodyStart < bodyEnd else { return nil }
+        let body = relativePath[bodyStart..<bodyEnd]
+        guard let markerRange = body.range(of: segmentMarker) else { return nil }
+        let trackPrefix = body[..<markerRange.lowerBound]
+        let indexSlice = body[markerRange.upperBound...]
+        guard !trackPrefix.isEmpty, !trackPrefix.contains("/"), !indexSlice.isEmpty else { return nil }
+        var indexValue = 0
+        for byte in indexSlice.utf8 {
+            guard byte >= 0x30 && byte <= 0x39 else { return nil }
+            let digit = Int(byte - 0x30)
+            let (multiplied, overflow1) = indexValue.multipliedReportingOverflow(by: 10)
+            let (added, overflow2) = multiplied.addingReportingOverflow(digit)
+            guard !overflow1, !overflow2 else { return nil }
+            indexValue = added
+        }
+        return (String(trackPrefix), indexValue)
+    }
+}
+
+nonisolated struct HLSBridgeRenderedPlaylists: Sendable {
     let masterPlaylistURL: URL
     let routes: [String: HLSProxyRoute]
+    let dynamicSegmentTracks: [String: HLSDynamicSegmentTrack]
+
+    init(
+        masterPlaylistURL: URL,
+        routes: [String: HLSProxyRoute],
+        dynamicSegmentTracks: [String: HLSDynamicSegmentTrack] = [:]
+    ) {
+        self.masterPlaylistURL = masterPlaylistURL
+        self.routes = routes
+        self.dynamicSegmentTracks = dynamicSegmentTracks
+    }
+
+    var totalRouteCount: Int {
+        routes.count + dynamicSegmentTracks.values.reduce(0) { $0 + $1.segmentCount }
+    }
 }
 
 nonisolated private final class HLSContinuationResumeGate: Sendable {
@@ -1710,6 +1834,12 @@ nonisolated private final class HLSContinuationResumeGate: Sendable {
     }
 }
 
+nonisolated struct HLSSeekTarget: Hashable, Sendable {
+    let session: ObjectIdentifier
+    let isVideo: Bool
+    let ranges: [HTTPByteRange]
+}
+
 private struct HLSBridgeSeekPlanner: Sendable {
     let video: HLSBridgeSeekMap?
     let audio: HLSBridgeSeekMap
@@ -1718,41 +1848,19 @@ private struct HLSBridgeSeekPlanner: Sendable {
         (video ?? audio).alignedSeekTime(near: playbackTime)
     }
     nonisolated func warm(
-        around playbackTime: TimeInterval, metricsID: String?, recoveryScope: RecoveryRangeScope? = nil,
-        recoveryTraceID: String? = nil) async {
-        guard !Task.isCancelled else { return }
+        _ target: HLSSeekTarget, around playbackTime: TimeInterval, metricsID: String?,
+        recoveryScope: RecoveryRangeScope?, recoveryTraceID: String?
+    ) async {
+        guard !Task.isCancelled, let map = target.isVideo ? video : audio else { return }
         let start = CACurrentMediaTime()
-        let videoRanges = video?.warmRanges(around: playbackTime) ?? []
-        let audioRanges = audio.warmRanges(around: playbackTime)
-        guard !videoRanges.isEmpty || !audioRanges.isEmpty else { return }
-        await withTaskGroup(of: Bool.self) { group in
-            if !videoRanges.isEmpty, !Task.isCancelled {
-                group.addTask(priority: .utility) {
-                    guard let video else { return false }
-                    return await Self.warm(
-                        ranges: videoRanges, map: video, headers: headers, track: "video", recoveryScope: recoveryScope,
-                        recoveryTraceID: recoveryTraceID)
-                }
-            }
-            if !audioRanges.isEmpty, !Task.isCancelled {
-                group.addTask(priority: .utility) {
-                    await Self.warm(
-                        ranges: audioRanges, map: audio, headers: headers, track: "audio", recoveryScope: recoveryScope,
-                        recoveryTraceID: recoveryTraceID)
-                }
-            }
-            var didWarm = false
-            for await result in group where result {
-                guard !Task.isCancelled else { return }
-                didWarm = true
-            }
-            guard didWarm else { return }
-            let elapsed = PlayerMetricsLog.elapsedMilliseconds(since: start)
-            await MainActor.run {
-                PlayerMetricsLog.record(.mediaCache, metricsID: metricsID ?? "hls-seek-warm", message:
-                        "seekWarm target=\(String(format: "%.2fs", playbackTime)) elapsed=\(String(format: "%.0fms", elapsed))"
-                )
-            }
+        let track = target.isVideo ? "video" : "audio"
+        let didWarm = await Self.warm(ranges: target.ranges, map: map, headers: headers, track: track,
+            recoveryScope: recoveryScope, recoveryTraceID: recoveryTraceID)
+        guard didWarm, !Task.isCancelled else { return }
+        let elapsed = PlayerMetricsLog.elapsedMilliseconds(since: start)
+        await MainActor.run {
+            PlayerMetricsLog.record(.mediaCache, metricsID: metricsID ?? "hls-seek-warm", message:
+                "seekWarm target=\(String(format: "%.2fs", playbackTime)) elapsed=\(String(format: "%.0fms", elapsed)) track=\(track)")
         }
     }
     private nonisolated static func warm(

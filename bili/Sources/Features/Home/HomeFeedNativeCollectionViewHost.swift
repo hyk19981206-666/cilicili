@@ -21,8 +21,9 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
     @Environment(\.appThemeSoftBadgeTextColor) private var softBadgeTextColor
     @Environment(\.rootTabScrollRequest) private var rootTabScrollRequest
     @Environment(\.feedChromeTitleState) private var chromeTitleState
+    @Environment(\.nativePullRefreshSensitivity) private var nativePullRefreshSensitivity
 
-    @ObservedObject var viewModel: HomeViewModel
+    let viewModel: HomeViewModel
     @ObservedObject var scrollActions: HomeFeedScrollActions
     let layout: HomeFeedLayout
     let coverAspectRatio: VideoCoverAspectRatio
@@ -39,7 +40,7 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
     }
 
     private func makeProps() -> HomeFeedNativeCollectionViewController.Props {
-        let style = HomeFeedNativeStyleSnapshot(
+        let style = HomeFeedNativeStyleSnapshot.cached(
             contentSizeCategory: dynamicTypeSize.uiContentSizeCategory,
             displayScale: displayScale,
             reduceMotion: reduceMotion,
@@ -61,6 +62,7 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
             prefersSoftTopScrollEdgeEffect: prefersSoftTopScrollEdgeEffect,
             bottomScrollEdgeBlurEnabled: bottomScrollEdgeBlurEnabled,
             usesBottomFloatingTabBar: usesBottomFloatingTabBar,
+            nativePullRefreshSensitivity: nativePullRefreshSensitivity,
             rootTabScrollRequest: rootTabScrollRequest,
             chromeTitleState: chromeTitleState,
             style: style,
@@ -89,6 +91,7 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
         let prefersSoftTopScrollEdgeEffect: Bool
         let bottomScrollEdgeBlurEnabled: Bool
         let usesBottomFloatingTabBar: Bool
+        var nativePullRefreshSensitivity: NativePullRefreshSensitivity = .defaultValue
         let rootTabScrollRequest: RootTabScrollRequest?
         let chromeTitleState: FeedChromeTitleState?
         let style: HomeFeedNativeStyleSnapshot
@@ -142,10 +145,12 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
     private var currentCoverProfile: HomeFeedCoverPrefetchProfile
     private var lastGeometryKey: LayoutGeometryKey?
     private var lastSnapshotSignature: SnapshotSignature?
+    private var lastAppliedFeedMutationRevision: Int = -1
     private var lastAppliedVideoIDs: [String] = []
     private var cellLookup: [String: HomeVideoCellModel] = [:]
     private var lastAppliedCellSignatures: [String: HomeVideoCellSignature] = [:]
     private var lastReportedPrefetchProfileIdentity: String?
+    private var accessibilityCancellables: Set<AnyCancellable> = []
 
     private var lastTopScrollRequestID: Int
     private var lastProgrammaticRefreshRequestID: Int
@@ -160,9 +165,13 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
     private let suppressionScopeID = UUID()
 
     private var refreshTask: Task<Void, Never>?
+    private var pullRefreshTriggerState = NativePullRefreshTriggerState()
     private var prefetchTask: Task<Void, Never>?
     private var lastLoadMoreCursorKey: String?
     private var selectedVideoIDDuringHighlight: String?
+    private var pendingHighlightPrewarmTask: Task<Void, Never>?
+    private var triggeredHighlightPrewarmBVID: String?
+    private static let highlightPrewarmDebounceNanoseconds: UInt64 = 45_000_000
 
     private var viewModelCancellables: Set<AnyCancellable> = []
 
@@ -198,6 +207,7 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
         refreshTask?.cancel()
         prefetchTask?.cancel()
         fastScrollResumeTask?.cancel()
+        pendingHighlightPrewarmTask?.cancel()
         let scopeID = suppressionScopeID
         Task { await RemoteImageLoadSuppressionGate.shared.setSuppressed(false, for: scopeID) }
     }
@@ -256,9 +266,34 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
 
         applyContainerAppearanceAndEdgeEffects()
         updateContentInsets()
+        observeAccessibilityChanges()
         bindViewModel()
         recomputeGeometryIfNeeded(force: true)
         applySnapshotIfNeeded(forceReload: true)
+    }
+
+    private func observeAccessibilityChanges() {
+        guard accessibilityCancellables.isEmpty else { return }
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            UIAccessibility.voiceOverStatusDidChangeNotification,
+            UIAccessibility.switchControlStatusDidChangeNotification,
+        ]
+        for name in names {
+            center.publisher(for: name)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    guard let self, self.isViewLoaded else { return }
+                    self.reconfigureVisibleCells()
+                }
+                .store(in: &accessibilityCancellables)
+        }
+    }
+
+    private static var needsCustomCellAccessibilityActions: Bool {
+        UIAccessibility.isVoiceOverRunning
+            || UIAccessibility.isSwitchControlRunning
+            || UIAccessibility.isAssistiveTouchRunning
     }
 
     override func viewDidLayoutSubviews() {
@@ -291,10 +326,14 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
             || oldProps.horizontalSizeClass != newProps.horizontalSizeClass
 
         self.props = newProps
+        if oldProps.nativePullRefreshSensitivity != newProps.nativePullRefreshSensitivity {
+            pullRefreshTriggerState.reset()
+        }
 
         guard isViewLoaded else { return }
 
         if viewModelChanged {
+            lastAppliedFeedMutationRevision = -1
             bindViewModel()
         }
 
@@ -350,28 +389,19 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
         viewModelCancellables.removeAll()
         let vm = props.viewModel
         Publishers.CombineLatest4(
-            vm.$videos.map(\.count),
+            vm.$videos,
             vm.$lastSeenMarkerIndex,
             vm.$state,
             vm.$loadMoreErrorMessage
         )
         .combineLatest(Publishers.CombineLatest3(vm.$mode, vm.$isRefreshing, vm.$isUserRefreshing))
+        .dropFirst()
         .receive(on: DispatchQueue.main)
         .sink { [weak self] _, _ in
             guard let self, self.isViewLoaded else { return }
             self.applySnapshotIfNeeded(forceReload: false)
         }
         .store(in: &viewModelCancellables)
-
-        // Also listen to exact video list mutations (e.g., metadata hydration or same-count replacements)
-        vm.$videos
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self, self.isViewLoaded else { return }
-                self.applySnapshotIfNeeded(forceReload: false)
-            }
-            .store(in: &viewModelCancellables)
     }
 
     // MARK: - Appearance, Edge Effects & Insets
@@ -479,10 +509,8 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
 
     private func resolvedInteritemSpacing() -> CGFloat {
         switch currentMetrics.mode {
-        case .doubleColumn: return 14
-        case .borderedDoubleColumn: return 12
-        case .singleColumn: return currentMetrics.singleColumnGridSpacing
-        case .borderedSingleColumn: return currentMetrics.singleColumnGridSpacing
+        case .doubleColumn, .borderedDoubleColumn: return currentMetrics.doubleColumnSpacing
+        case .singleColumn, .borderedSingleColumn: return currentMetrics.singleColumnGridSpacing
         }
     }
 
@@ -550,7 +578,15 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
             lastVideoID: cells.last?.id
         )
 
+        // Fast O(1) short-circuit when neither feed data nor structural signature has changed.
+        if !forceReload, signature == lastSnapshotSignature,
+            vm.feedMutationRevision == lastAppliedFeedMutationRevision
+        {
+            return
+        }
+
         // Update cell lookup and detect in-place content mutations (e.g., hydrated metadata)
+        // reusing precomputed cell.signature instead of re-hashing every VideoItem.
         var nextLookup = [String: HomeVideoCellModel](minimumCapacity: cells.count)
         var nextSignatures = [String: HomeVideoCellSignature](minimumCapacity: cells.count)
         var modifiedVideoIDs: [String] = []
@@ -560,7 +596,7 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
         for cell in cells {
             nextLookup[cell.id] = cell
             nextVideoIDs.append(cell.id)
-            let sig = HomeVideoCellSignature(video: cell.video)
+            let sig = cell.signature
             nextSignatures[cell.id] = sig
             if let oldSig = lastAppliedCellSignatures[cell.id], oldSig != sig {
                 modifiedVideoIDs.append(cell.id)
@@ -574,6 +610,7 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
 
         cellLookup = nextLookup
         lastAppliedCellSignatures = nextSignatures
+        lastAppliedFeedMutationRevision = vm.feedMutationRevision
 
         if sameOrderAndStructure {
             if !modifiedVideoIDs.isEmpty {
@@ -676,10 +713,13 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
                 return collectionView.dequeueReusableCell(
                     withReuseIdentifier: HomeFeedSkeletonNativeCell.reuseIdentifier, for: indexPath)
             }
-            let a11yActions = HomeFeedNativeContextMenuBuilder.makeAccessibilityActions(
-                for: cellModel.video,
-                cardMenuActions: props.actions.cardMenuActions,
-                recommendationFeedback: props.actions.recommendationFeedback)
+            let a11yActions: [UIAccessibilityCustomAction] =
+                Self.needsCustomCellAccessibilityActions
+                ? HomeFeedNativeContextMenuBuilder.makeAccessibilityActions(
+                    for: cellModel.video,
+                    cardMenuActions: props.actions.cardMenuActions,
+                    recommendationFeedback: props.actions.recommendationFeedback)
+                : []
             switch currentMetrics.mode {
             case .doubleColumn, .borderedDoubleColumn:
                 let cell =
@@ -909,7 +949,17 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
         case .video(let id):
             if let cellModel = cellLookup[id] {
                 selectedVideoIDDuringHighlight = nil
-                props.actions.onVideoPress(cellModel.video)
+                pendingHighlightPrewarmTask?.cancel()
+                triggeredHighlightPrewarmBVID = nil
+                let video = cellModel.video
+                pendingHighlightPrewarmTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: Self.highlightPrewarmDebounceNanoseconds)
+                    guard let self, !Task.isCancelled else { return }
+                    guard !self.collectionView.isDragging, !self.collectionView.isDecelerating else { return }
+                    self.pendingHighlightPrewarmTask = nil
+                    self.triggeredHighlightPrewarmBVID = video.bvid
+                    self.props.actions.onVideoPress(video)
+                }
             }
             if let cell = collectionView.cellForItem(at: indexPath) as? HomeFeedPressHighlightableCell {
                 cell.setPressedVisual(true, reduceMotion: props.style.reduceMotion)
@@ -930,7 +980,12 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
             if let cell = collectionView.cellForItem(at: indexPath) as? HomeFeedPressHighlightableCell {
                 cell.setPressedVisual(false, reduceMotion: props.style.reduceMotion)
             }
-            if selectedVideoIDDuringHighlight != id, let cellModel = cellLookup[id] {
+            pendingHighlightPrewarmTask?.cancel()
+            pendingHighlightPrewarmTask = nil
+            if selectedVideoIDDuringHighlight != id, let cellModel = cellLookup[id],
+                triggeredHighlightPrewarmBVID == cellModel.video.bvid
+            {
+                triggeredHighlightPrewarmBVID = nil
                 VideoPlaybackStandbyPool.shared.scheduleAbandonedPressCleanup(forBVID: cellModel.video.bvid)
             }
         case .lastSeenMarker:
@@ -949,6 +1004,12 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
         case .video(let id):
             guard let cellModel = cellLookup[id] else { return }
             selectedVideoIDDuringHighlight = id
+            pendingHighlightPrewarmTask?.cancel()
+            pendingHighlightPrewarmTask = nil
+            if triggeredHighlightPrewarmBVID != cellModel.video.bvid {
+                triggeredHighlightPrewarmBVID = cellModel.video.bvid
+                props.actions.onVideoPress(cellModel.video)
+            }
             (props.actions.onVideoSelect ?? props.actions.onVideoTap)(cellModel.video)
         case .lastSeenMarker:
             Haptics.light()
@@ -1104,6 +1165,14 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         let insetsTop = scrollView.adjustedContentInset.top
         let sum = scrollView.contentOffset.y + insetsTop
+        if pullRefreshTriggerState.evaluateDrag(
+            pullDistance: -sum,
+            isDragging: scrollView.isDragging,
+            isRefreshing: refreshControl.isRefreshing || refreshTask != nil,
+            sensitivity: props.nativePullRefreshSensitivity
+        ) == .armed {
+            Haptics.light()
+        }
         if let onScrollOffsetChange = props.onScrollOffsetChange,
             lastReportedRawScrollOffset.map({ abs($0 - sum) > 0.5 }) ?? true
         {
@@ -1140,6 +1209,13 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        pendingHighlightPrewarmTask?.cancel()
+        pendingHighlightPrewarmTask = nil
+        if let activeBVID = triggeredHighlightPrewarmBVID {
+            triggeredHighlightPrewarmBVID = nil
+            VideoPlaybackStandbyPool.shared.scheduleAbandonedPressCleanup(
+                forBVID: activeBVID, graceNanoseconds: 0)
+        }
         lastScrollY = scrollView.contentOffset.y
         lastScrollTime = CACurrentMediaTime()
         if isFastScrollSuppressed {
@@ -1152,6 +1228,19 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
         withVelocity velocity: CGPoint,
         targetContentOffset: UnsafeMutablePointer<CGPoint>
     ) {
+        let pullDistance = -(scrollView.contentOffset.y + scrollView.adjustedContentInset.top)
+        if pullRefreshTriggerState.consumeReleaseTrigger(
+            pullDistance: pullDistance,
+            isRefreshing: refreshControl.isRefreshing || refreshTask != nil,
+            sensitivity: props.nativePullRefreshSensitivity
+        ) {
+            // Run before UIKit creates its deceleration spring: `beginRefreshing()` synchronously adds
+            // +60pt to `adjustedContentInset.top` without shifting `contentOffset.y`, and handing UIKit
+            // the new `-adjustedContentInset.top` target lets a single native spring settle smoothly.
+            refreshControl.beginRefreshing()
+            targetContentOffset.pointee.y = -scrollView.adjustedContentInset.top
+            handlePullToRefresh()
+        }
         // velocity is in pt/ms -> 1.8 pt/ms == 1800 pt/s
         if abs(velocity.y) >= 1.8 {
             setFastScrollSuppressed(true, immediate: true)
@@ -1163,6 +1252,7 @@ struct HomeFeedNativeCollectionViewHost: UIViewControllerRepresentable {
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        pullRefreshTriggerState.reset()
         if !decelerate {
             setFastScrollSuppressed(false, immediate: true)
         }

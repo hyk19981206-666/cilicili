@@ -7,6 +7,7 @@ import Observation
     var playbackHistorySyncThresholdSeconds = LibraryStore.defaultPlaybackHistorySyncThresholdSeconds
     var preferredVideoQuality: Int? = LibraryStore.defaultPreferredVideoQuality
     var cellularPreferredVideoQuality: Int? = LibraryStore.defaultCellularPreferredVideoQuality
+    var anonymous1080PEnabled = true
     var preferredLiveQuality: Int? = LibraryStore.defaultPreferredLiveQuality
     var cellularPreferredLiveQuality: Int? = LibraryStore.defaultCellularPreferredLiveQuality
     var playbackStreamSourcePreference: PlaybackStreamSourcePreference =
@@ -15,6 +16,7 @@ import Observation
     var forceHardwareDecodeEnabled = PlaybackHardwareDecodePolicy.defaultValue
     var playerThreeZoneVerticalGestureEnabled = false
     var playerPinchFullscreenGestureEnabled = false
+    var portraitNativeSwipeBackEnabled = false
     var hidesLockedSpeedBoostIndicator = false
     var playbackCDNPreference: PlaybackCDNPreference = .automatic
     var playbackCustomCDNHost: String?
@@ -28,8 +30,10 @@ import Observation
 
     @ObservationIgnored let playbackStreamSourcePreferenceSubject =
         CurrentValueSubject<PlaybackStreamSourcePreference, Never>(LibraryStore.defaultPlaybackStreamSourcePreference)
+    @ObservationIgnored let anonymous1080PEnabledSubject = CurrentValueSubject<Bool, Never>(true)
     @ObservationIgnored let playerThreeZoneVerticalGestureEnabledSubject = CurrentValueSubject<Bool, Never>(false)
     @ObservationIgnored let playerPinchFullscreenGestureEnabledSubject = CurrentValueSubject<Bool, Never>(false)
+    @ObservationIgnored let portraitNativeSwipeBackEnabledSubject = CurrentValueSubject<Bool, Never>(false)
 }
 
 extension LibraryStore {
@@ -116,6 +120,11 @@ extension LibraryStore {
         updateValue(playbackState, \.cellularPreferredVideoQuality, normalized, syncsRequestSettings: true)
         userDefaults.set(normalized ?? 0, forKey: Self.cellularPreferredVideoQualityKey)
     }
+    func setAnonymous1080PEnabled(_ isEnabled: Bool) {
+        store(
+            playbackState, \.anonymous1080PEnabled, isEnabled, key: Self.anonymous1080PEnabledKey,
+            subject: playbackState.anonymous1080PEnabledSubject, syncsRequestSettings: true)
+    }
     func setPreferredLiveQuality(_ quality: Int?) {
         let normalized = Self.normalizedLiveQuality(quality)
         updateValue(playbackState, \.preferredLiveQuality, normalized, syncsRequestSettings: true)
@@ -136,10 +145,12 @@ extension LibraryStore {
         let resolved = preference.resolvedForCurrentDevice
         updateValue(playbackState, \.videoCodecPreference, resolved)
         userDefaults.set(resolved.rawValue, forKey: Self.videoCodecPreferenceKey)
+        if userDefaults === UserDefaults.standard { VideoCodecPreference.invalidateStandardCache() }
         PlayerSettings.shared.reload()
     }
     func setForceHardwareDecodeEnabled(_ isEnabled: Bool) {
         store(playbackState, \.forceHardwareDecodeEnabled, isEnabled, key: Self.forceHardwareDecodeKey)
+        if userDefaults === UserDefaults.standard { PlaybackHardwareDecodePolicy.invalidateStandardCache() }
         PlayerSettings.shared.reload()
     }
     func setPlayerThreeZoneVerticalGestureEnabled(_ isEnabled: Bool) {
@@ -153,6 +164,12 @@ extension LibraryStore {
             playbackState, \.playerPinchFullscreenGestureEnabled, isEnabled,
             key: Self.playerPinchFullscreenGestureKey,
             subject: playbackState.playerPinchFullscreenGestureEnabledSubject)
+    }
+    func setPortraitNativeSwipeBackEnabled(_ isEnabled: Bool) {
+        store(
+            playbackState, \.portraitNativeSwipeBackEnabled, isEnabled,
+            key: Self.portraitNativeSwipeBackEnabledKey,
+            subject: playbackState.portraitNativeSwipeBackEnabledSubject)
     }
     func setHidesLockedSpeedBoostIndicator(_ isEnabled: Bool) {
         store(
@@ -201,6 +218,7 @@ extension LibraryStore {
     }
     func setPrefersBackupAudioURL(_ isEnabled: Bool) {
         store(playbackState, \.prefersBackupAudioURL, isEnabled, key: Self.prefersBackupAudioURLKey)
+        if userDefaults === UserDefaults.standard { PlaybackAudioURLPolicy.invalidateStandardCache() }
     }
     func effectivePreferredVideoQuality(for networkClass: PlaybackEnvironment.NetworkClass) -> Int? {
         Self.effectivePreferredVideoQuality(

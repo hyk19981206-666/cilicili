@@ -55,7 +55,8 @@ struct MineView: View {
             viewModel: viewModel, accountMessageViewModel: accountMessageViewModel, sessionStore: sessionStore,
             libraryStore: dependencies.libraryStore, onQRCodeLogin: { loginSheet = .qrCode },
             onSMSLogin: { loginSheet = .sms }, onWebLogin: { loginSheet = .web }, onOpenRoute: onOpenRoute,
-            searchText: $searchText, isSearchFocused: isSearchFocused, titleState: titleState
+            searchText: $searchText, isSearchFocused: isSearchFocused,
+            titleState: isRootTabContent ? titleState : nil
         ).task(
             id: MineAccountRefreshTaskID(
                 mainCredentialVersion: sessionStore.playbackCredentialVersion,
@@ -104,12 +105,49 @@ private enum LoginSheet: Identifiable, Hashable {
     var id: Self { self }
 }
 
+@MainActor final class MineUnreadBadgeStore: ObservableObject {
+    @Published private(set) var totalUnreadMessageCount = 0
+
+    fileprivate func update(_ count: Int) {
+        guard totalUnreadMessageCount != count else { return }
+        totalUnreadMessageCount = count
+    }
+}
+
 @MainActor final class MineViewModelHolder: ObservableObject {
     @Published var viewModel: MineViewModel?
-    @Published var accountMessageViewModel: AccountMessageCenterViewModel?
+    var accountMessageViewModel: AccountMessageCenterViewModel? {
+        willSet {
+            guard newValue !== accountMessageViewModel, notifiesOnAccountMessageViewModelAssignment else { return }
+            objectWillChange.send()
+        }
+        didSet {
+            guard oldValue !== accountMessageViewModel else { return }
+            bindAccountMessageUnread(accountMessageViewModel)
+        }
+    }
     @Published private(set) var totalUnreadMessageCount = 0
+    let unreadBadgeStore = MineUnreadBadgeStore()
+    private var notifiesOnAccountMessageViewModelAssignment = true
     private var messageUnreadCancellable: AnyCancellable?
     private var observation: RenderSnapshotObserver<MineRenderSnapshot>?
+
+    @discardableResult
+    func ensureAccountMessageViewModel(
+        sessionStore: SessionStore,
+        accountMessageService: AccountMessageService,
+        notifyObservers: Bool = true
+    ) -> AccountMessageCenterViewModel {
+        if let existing = accountMessageViewModel { return existing }
+        let messageViewModel = AccountMessageCenterViewModel(
+            service: accountMessageService, sessionStore: sessionStore)
+        let previousNotify = notifiesOnAccountMessageViewModelAssignment
+        notifiesOnAccountMessageViewModelAssignment = notifyObservers
+        accountMessageViewModel = messageViewModel
+        notifiesOnAccountMessageViewModelAssignment = previousNotify
+        return messageViewModel
+    }
+
     func configure(api: BiliAPIClient, sessionStore: SessionStore, accountMessageService: AccountMessageService) {
         if viewModel == nil {
             let viewModel = MineViewModel(api: api, sessionStore: sessionStore)
@@ -119,16 +157,31 @@ private enum LoginSheet: Identifiable, Hashable {
                 self.objectWillChange.send()
             }
         }
-        if accountMessageViewModel == nil {
-            let messageViewModel = AccountMessageCenterViewModel(
-                service: accountMessageService, sessionStore: sessionStore)
-            accountMessageViewModel = messageViewModel
-            totalUnreadMessageCount = messageViewModel.unreadSummary.total + messageViewModel.privateMessageUnreadCount
-            messageUnreadCancellable = Publishers.CombineLatest(
-                messageViewModel.$unreadSummary, messageViewModel.$privateMessageUnreadCount
-            ).map { $0.total + $1 }.removeDuplicates().sink { [weak self] count in
-                self?.totalUnreadMessageCount = count
-            }
+        _ = ensureAccountMessageViewModel(
+            sessionStore: sessionStore, accountMessageService: accountMessageService)
+    }
+
+    private func bindAccountMessageUnread(_ messageViewModel: AccountMessageCenterViewModel?) {
+        messageUnreadCancellable?.cancel()
+        messageUnreadCancellable = nil
+        guard let messageViewModel else {
+            updateTotalUnreadCount(0, notifyHolder: notifiesOnAccountMessageViewModelAssignment)
+            return
+        }
+        let initialCount = messageViewModel.unreadSummary.total + messageViewModel.privateMessageUnreadCount
+        updateTotalUnreadCount(initialCount, notifyHolder: notifiesOnAccountMessageViewModelAssignment)
+        messageUnreadCancellable = Publishers.CombineLatest(
+            messageViewModel.$unreadSummary, messageViewModel.$privateMessageUnreadCount
+        ).map { $0.total + $1 }.removeDuplicates().sink { [weak self] count in
+            self?.updateTotalUnreadCount(count, notifyHolder: true)
+        }
+    }
+
+    private func updateTotalUnreadCount(_ count: Int, notifyHolder: Bool) {
+        unreadBadgeStore.update(count)
+        guard totalUnreadMessageCount != count else { return }
+        if notifyHolder {
+            totalUnreadMessageCount = count
         }
     }
 }
@@ -183,6 +236,7 @@ private struct MineLoginCardButtonStyle: ButtonStyle {
 
 struct MineContentView: View {
     @Environment(\.appThemeTintColor) private var appTintColor
+    @Environment(\.isRootTabContent) private var isRootTabContent
     let viewModel: MineViewModel
     let accountMessageViewModel: AccountMessageCenterViewModel
     @ObservedObject var sessionStore: SessionStore
@@ -207,9 +261,12 @@ struct MineContentView: View {
             .standardPageHorizontalContentMargins().formScrollsToTopOnRootTabReselection().onScrollGeometryChange(
                 for: MineTitleScrollSample.self
             ) { geometry in
-                MineTitleScrollSample(
-                    sum: geometry.contentOffset.y + geometry.contentInsets.top, insetsTop: geometry.contentInsets.top)
+                guard isRootTabContent, titleState != nil else { return .zero }
+                return MineTitleScrollSample.quantized(
+                    sum: geometry.contentOffset.y + geometry.contentInsets.top,
+                    insetsTop: geometry.contentInsets.top)
             } action: { _, sample in
+                guard isRootTabContent else { return }
                 titleState?.update(
                     scrollSum: sample.sum, insetsTop: sample.insetsTop, tracksRefreshInsetInflation: false)
             }.nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).scrollDismissesKeyboard(.interactively)
@@ -318,7 +375,16 @@ struct MineTabBottomSearchAccessory: View {
     }
 }
 
-private struct MineTitleScrollSample: Equatable { let sum, insetsTop: CGFloat }
+struct MineTitleScrollSample: Equatable {
+    let sum, insetsTop: CGFloat
+    static let zero = Self(sum: 0, insetsTop: 0)
+    static func quantized(sum: CGFloat, insetsTop: CGFloat) -> Self {
+        let clampedInsets = (insetsTop * 2).rounded() / 2
+        let saturation = FeedChromeTitleState.fadeDistance + 4
+        let clampedSum: CGFloat = sum > saturation ? saturation : (sum * 2).rounded() / 2
+        return Self(sum: clampedSum, insetsTop: clampedInsets)
+    }
+}
 
 enum MineOverlayRoute: Hashable {
     case accountMessages, accountManagement, history, favorites, watchLater
@@ -1077,7 +1143,7 @@ enum MineSearchCatalog {
             section: .settings, route: .homeAndSearchSettings,
             keywords: [
                 "首页自定义", "首页页面选项", "首页顶部选项", "默认打开页面", "默认首页", "每日必看", "每日推荐", "推荐风格", "破圈探索", "视频流", "刷视频",
-                "首页布局", "首页推荐内容来源", "推荐来源", "视频流推荐来源", "视频流来源", "Story流", "Story推荐流", "普通推荐", "首页视频播放模式", "竖屏播放", "竖屏模式", "视频封面比例", "封面比例", "16:9", "16:10", "4:3", "iPad 网格列数", "视频列数", "网格密度", "每行列数", "竖3横4", "竖4横5", "显示视频封面时长", "封面时长", "封面显示播放量", "封面播放量", "封面统计", "原生下拉刷新", "下拉刷新距离",
+                "首页布局", "首页推荐内容来源", "推荐来源", "视频流推荐来源", "视频流来源", "Story流", "Story推荐流", "普通推荐", "视频播放模式", "全局视频播放模式", "首页视频播放模式", "竖屏播放", "竖屏模式", "视频封面比例", "封面比例", "16:9", "16:10", "4:3", "iPad 网格列数", "视频列数", "网格密度", "每行列数", "竖3横4", "竖4横5", "显示视频封面时长", "封面时长", "封面显示播放量", "封面播放量", "封面统计", "下拉刷新灵敏度", "下拉刷新", "原生下拉刷新", "下拉刷新距离",
                 "动态页默认样式", "动态默认样式", "打开时默认样式", "信息流布局", "经典列表", "动态页顶部选项", "动态顶部分段", "动态选项显示", "动态大标题", "瀑布流", "等高网格",
                 "显示热门搜索", "热门搜索", "热搜", "搜索",
             ]),
@@ -1086,6 +1152,7 @@ enum MineSearchCatalog {
             systemImage: "bubble.left.and.bubble.right", section: .settings, route: .detailAndCommentSettings,
             keywords: [
                 "操作按钮样式", "详情页操作按钮样式", "普通按钮", "显示互动数量", "互动数量", "显示操作按钮数量", "操作按钮数量",
+                "显示视频标签", "视频标签", "标签", "话题标签", "BGM",
                 "默认展开视频页简介", "始终展开视频页简介", "展开视频页简介", "展开视频简介", "视频页简介", "视频简介",
                 "视频页简介不折叠", "不折叠", "左右滑切换简介和评论", "左右滑切换", "滑动切换评论", "全局右滑返回", "简介和评论",
                 "竖屏视频默认 16:9 窗口", "竖屏视频默认16:9", "竖屏视频", "竖屏直播默认 16:9 窗口", "竖屏直播默认16:9", "竖屏直播", "直播16:9", "下拉放大视频", "下拉放大直播", "顶部16:9",
@@ -1096,8 +1163,8 @@ enum MineSearchCatalog {
             id: "playback-settings", title: "播放设置", subtitle: "视频画质、解码、自动播放和播放工具", systemImage: "play.rectangle",
             section: .settings, route: .playbackSettings,
             keywords: [
-                "播放偏好", "进入详情自动播放", "播放顺序", "播完暂停", "顺序播放", "单个循环", "列表循环", "自动连播", "竖屏转横屏自动全屏", "横屏自动全屏", "自动全屏", "画中画播放",
-                "观看记录同步门槛", "默认画质", "视频默认画质", "视频默认画质（Wi-Fi）", "视频默认画质（蜂窝网络）", "Wi-Fi视频画质", "蜂窝视频画质", "蜂窝网络画质", "直播默认画质", "直播画质", "直播默认画质（Wi-Fi）", "直播默认画质（蜂窝网络）", "Wi-Fi直播画质", "蜂窝直播画质", "视频编码", "硬解优先", "视频三分手势", "双指缩放全屏", "双指放大", "双指缩小", "缩放全屏", "锁定倍速时隐藏倍速提醒", "隐藏倍速提醒", "锁定倍速", "长按倍速", "倍速提醒", "默认倍速",
+                "播放偏好", "进入详情自动播放", "播放顺序", "播完暂停", "顺序播放", "单个循环", "列表循环", "自动连播", "视频播放模式", "全局视频播放模式", "竖屏播放", "竖屏模式", "竖屏转横屏自动全屏", "横屏自动全屏", "自动全屏", "画中画播放", "返回应用自动继续播放", "返回应用自动续播", "回到应用继续播放", "离开应用自动续播",
+                "观看记录同步门槛", "默认画质", "视频默认画质", "视频默认画质（Wi-Fi）", "视频默认画质（蜂窝网络）", "Wi-Fi视频画质", "蜂窝视频画质", "蜂窝网络画质", "免登录 1080P", "免登录1080P", "未登录1080P", "游客画质", "直播默认画质", "直播画质", "直播默认画质（Wi-Fi）", "直播默认画质（蜂窝网络）", "Wi-Fi直播画质", "蜂窝直播画质", "视频编码", "硬解优先", "竖屏原生右滑返回", "视频流右滑返回", "原生右滑返回", "右滑返回", "屏蔽左右滑调进度", "左右滑调进度", "视频流手势", "竖屏返回手势", "视频三分手势", "双指缩放全屏", "双指放大", "双指缩小", "缩放全屏", "锁定倍速时隐藏倍速提醒", "隐藏倍速提醒", "锁定倍速", "长按倍速", "倍速提醒", "默认倍速",
                 "空降助手", "视频窗口底部进度条", "听视频列表排序", "播放", "画质", "解码", "自动播放", "画中画", "弹幕",
             ]),
         MineSearchItem(
@@ -1121,7 +1188,7 @@ enum MineSearchCatalog {
             id: "developer-diagnostics", title: "开发者诊断", subtitle: "诊断、实验和高级播放工具",
             systemImage: "wrench.and.screwdriver", section: .diagnostics, route: .developerDiagnostics,
             keywords: [
-                "开发者与诊断", "图片加载诊断", "播放性能诊断", "网络诊断", "页面导航耗时", "资源加载诊断", "首页推荐诊断", "主线程卡顿", "MetricKit", "崩溃诊断", "起播耗时", "P50", "P90", "命中率", "预解码池", "SWR",
+                "开发者与诊断", "图片加载诊断", "播放性能诊断", "网络诊断", "页面导航耗时", "资源加载诊断", "首页推荐诊断", "主线程卡顿", "MetricKit", "崩溃诊断", "闪退", "内存", "内存水位", "OOM", "Jetsam", "闪退与内存水位诊断", "后台静默监控", "导出诊断", "起播耗时", "P50", "P90", "命中率", "预解码池", "SWR",
                 "点击区域", "性能日志", "资源命中统计", "缓存上限", "实验开关",
                 "原生播放器控件", "speeds", "showsPlaybackControls", "allowsPictureInPicturePlayback",
             ]),

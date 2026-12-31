@@ -7,11 +7,13 @@ struct HomeVideoCellModel: Identifiable, Equatable {
     let index: Int
     let video: VideoItem
     let display: VideoCardDisplayModel
-    init(video: VideoItem, index: Int) {
+    let signature: HomeVideoCellSignature
+    init(video: VideoItem, index: Int, signature: HomeVideoCellSignature? = nil) {
         self.id = video.id
         self.index = index
         self.video = video
         self.display = VideoCardDisplayModel(video: video)
+        self.signature = signature ?? HomeVideoCellSignature(video: video)
     }
 }
 
@@ -64,8 +66,7 @@ struct HomeFeedCellStore {
             var prefixMatches = true
             for index in 0..<existingCount {
                 if lastCells[index].id != videos[index].id
-                    || HomeVideoCellSignature(video: lastCells[index].video)
-                        != HomeVideoCellSignature(video: videos[index])
+                    || lastCells[index].signature != HomeVideoCellSignature(video: videos[index])
                 {
                     prefixMatches = false
                     break
@@ -80,7 +81,7 @@ struct HomeFeedCellStore {
                 for index in existingCount..<videos.count {
                     let video = videos[index]
                     let signature = HomeVideoCellSignature(video: video)
-                    let cell = HomeVideoCellModel(video: video, index: index)
+                    let cell = HomeVideoCellModel(video: video, index: index, signature: signature)
                     cache[video.id] = HomeVideoCellCacheEntry(signature: signature, cell: cell)
                     extended.append(cell)
                 }
@@ -95,7 +96,7 @@ struct HomeFeedCellStore {
                 nextCache[video.id] = cached
                 return cached.cell
             }
-            let cell = HomeVideoCellModel(video: video, index: index)
+            let cell = HomeVideoCellModel(video: video, index: index, signature: signature)
             nextCache[video.id] = HomeVideoCellCacheEntry(signature: signature, cell: cell)
             return cell
         }
@@ -334,16 +335,19 @@ struct HomeFeedSkeletonSection: View {
     var viewportHeight: CGFloat? = nil
     var body: some View {
         let coverRatio = metrics.coverAspectRatio.ratio
+        let gridSkeletonStyle: VideoFeedSkeletonCard.Style =
+            metrics.mode == .borderedDoubleColumn ? .borderedGrid : .grid
         let singleStyle: VideoFeedSkeletonCard.Style =
             metrics.mode == .borderedSingleColumn
             ? .borderedSingleColumn(
-                coverSize: metrics.borderedSingleColumnCoverSize ?? metrics.coverAspectRatio.compactRowCoverSize)
+                coverSize: metrics.borderedSingleColumnCoverSize ?? metrics.coverAspectRatio.compactRowCoverSize,
+                includesVerticalPadding: metrics.singleColumnColumns.count <= 1)
             : .singleColumn
         SkeletonLoadingContainer {
             if metrics.mode.isDoubleColumn {
                 LazyVGrid(columns: metrics.feedColumns, spacing: metrics.feedSpacing) {
                     ForEach(0..<itemCount, id: \.self) { _ in
-                        VideoFeedSkeletonCard(style: .grid, coverAspectRatio: coverRatio)
+                        VideoFeedSkeletonCard(style: gridSkeletonStyle, coverAspectRatio: coverRatio)
                     }
                 }.adaptiveCenteredFeedContainer(
                     maxWidth: metrics.maxContentWidth, horizontalInset: metrics.feedHorizontalPadding)

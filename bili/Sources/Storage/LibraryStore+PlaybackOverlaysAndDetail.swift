@@ -17,9 +17,8 @@ import Observation
     var pictureInPictureEnabled = false
     var autoPictureInPictureOnExitEnabled = false
     var backgroundPlaybackEnabled = false
+    var resumesPlaybackOnAppReturnEnabled = false
     var playerPerformanceOverlayEnabled = false
-    var resourceLoadingResumePacketWarmupEnabled = true
-    var playbackPlayableFallbackDeadlineExperimentEnabled = PlayableFallbackDeadlineExperiment.defaultIsEnabled
     var videoRotationFrameReportOverlayEnabled = false
     var videoDetailNavigationLatencyDiagnosticsEnabled = false
     var playerControlEdgeScrimEnabled = true
@@ -32,6 +31,7 @@ import Observation
     var videoDetailLandscapeRotationAutoFullscreenEnabled =
         LibraryStore.defaultVideoDetailLandscapeRotationAutoFullscreenEnabled
     var videoDetailDefaultExpandDescriptionEnabled = LibraryStore.defaultVideoDetailDefaultExpandDescriptionEnabled
+    var showsVideoDetailTags = LibraryStore.defaultShowsVideoDetailTags
     var videoDetailSwipeTabSwitchEnabled = LibraryStore.defaultVideoDetailSwipeTabSwitchEnabled
     var videoDetailPortraitDefaultStandardAspectEnabled =
         LibraryStore.defaultVideoDetailPortraitDefaultStandardAspectEnabled
@@ -65,11 +65,8 @@ import Observation
 extension LibraryStore {
     var danmakuSendStyle: DanmakuSendStylePreference { overlayState.danmakuSendStyle }
     var backgroundPlaybackEnabled: Bool { overlayState.backgroundPlaybackEnabled }
+    var resumesPlaybackOnAppReturnEnabled: Bool { overlayState.resumesPlaybackOnAppReturnEnabled }
     var playerPerformanceOverlayEnabled: Bool { overlayState.playerPerformanceOverlayEnabled }
-    var resourceLoadingResumePacketWarmupEnabled: Bool { overlayState.resourceLoadingResumePacketWarmupEnabled }
-    var playbackPlayableFallbackDeadlineExperimentEnabled: Bool {
-        overlayState.playbackPlayableFallbackDeadlineExperimentEnabled
-    }
     var videoRotationFrameReportOverlayEnabled: Bool { overlayState.videoRotationFrameReportOverlayEnabled }
     var videoDetailNavigationLatencyDiagnosticsEnabled: Bool {
         overlayState.videoDetailNavigationLatencyDiagnosticsEnabled
@@ -85,6 +82,7 @@ extension LibraryStore {
         overlayState.videoDetailLandscapeRotationAutoFullscreenEnabled
     }
     var videoDetailDefaultExpandDescriptionEnabled: Bool { overlayState.videoDetailDefaultExpandDescriptionEnabled }
+    var showsVideoDetailTags: Bool { overlayState.showsVideoDetailTags }
     var videoDetailSwipeTabSwitchEnabled: Bool { overlayState.videoDetailSwipeTabSwitchEnabled }
     var videoDetailPortraitDefaultStandardAspectEnabled: Bool {
         overlayState.videoDetailPortraitDefaultStandardAspectEnabled
@@ -208,21 +206,16 @@ extension LibraryStore {
     func setBackgroundPlaybackEnabled(_ isEnabled: Bool) {
         store(overlayState, \.backgroundPlaybackEnabled, isEnabled, key: Self.backgroundPlaybackEnabledKey)
     }
+    func setResumesPlaybackOnAppReturnEnabled(_ isEnabled: Bool) {
+        store(
+            overlayState, \.resumesPlaybackOnAppReturnEnabled, isEnabled,
+            key: Self.resumesPlaybackOnAppReturnEnabledKey)
+    }
     func setPlayerPerformanceOverlayEnabled(_ isEnabled: Bool) {
         store(overlayState, \.playerPerformanceOverlayEnabled, isEnabled, key: Self.playerPerformanceOverlayEnabledKey)
         if !isEnabled, userDefaults === UserDefaults.standard {
             PlaybackHitchMonitor.shared.stopIfMonitoringDisabled(userDefaults: userDefaults)
         }
-    }
-    func setResourceLoadingResumePacketWarmupEnabled(_ isEnabled: Bool) {
-        store(
-            overlayState, \.resourceLoadingResumePacketWarmupEnabled, isEnabled,
-            key: Self.resourceLoadingResumePacketWarmupEnabledKey)
-    }
-    func setPlaybackPlayableFallbackDeadlineExperimentEnabled(_ isEnabled: Bool) {
-        store(
-            overlayState, \.playbackPlayableFallbackDeadlineExperimentEnabled, isEnabled,
-            key: Self.playbackPlayableFallbackDeadlineExperimentEnabledKey, syncsRequestSettings: true)
     }
     func setVideoRotationFrameReportOverlayEnabled(_ isEnabled: Bool) {
         store(
@@ -268,6 +261,9 @@ extension LibraryStore {
         store(
             overlayState, \.videoDetailDefaultExpandDescriptionEnabled, isEnabled,
             key: Self.videoDetailDefaultExpandDescriptionEnabledKey)
+    }
+    func setShowsVideoDetailTags(_ enabled: Bool) {
+        store(overlayState, \.showsVideoDetailTags, enabled, key: Self.showsVideoDetailTagsKey)
     }
     func setVideoDetailSwipeTabSwitchEnabled(_ isEnabled: Bool) {
         store(

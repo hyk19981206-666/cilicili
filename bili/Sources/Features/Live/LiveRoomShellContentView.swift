@@ -11,6 +11,7 @@ private let liveRoomGroupedBackground = Color(.systemGroupedBackground)
 
 struct LiveRoomChatTimelineSnapshot: Equatable {
     var items: [DanmakuItem]
+    var displayedItems: [DanmakuItem]
     var itemsRevision: Int
     var isEnabled: Bool
     var connectionPhase: LiveDanmakuDiagnosticPhase
@@ -19,6 +20,7 @@ struct LiveRoomChatTimelineSnapshot: Equatable {
     var historyError: String?
     init(store: LiveDanmakuRenderStore) {
         items = store.chatItems
+        displayedItems = store.displayedChatItems
         itemsRevision = store.chatItemsRevision
         isEnabled = store.isEnabled
         connectionPhase = store.connectionPhase
@@ -132,24 +134,31 @@ struct LiveRoomVisualBackdrop: View {
 }
 
 struct LiveRoomChatFollowState {
+    static let scrollToLatestThreshold: CGFloat = 8
     private(set) var followsLatest = true
     private(set) var unreadCount = 0
+    private(set) var distanceFromLatest: CGFloat = 0
     private var isUserScrolling = false
     private var lastObservedItemID: String?
     var shouldScrollToLatest: Bool { followsLatest && !isUserScrolling }
+    var needsScrollToLatest: Bool { shouldScrollToLatest && distanceFromLatest > Self.scrollToLatestThreshold }
     var jumpToLatestTitle: String {
         guard unreadCount > 0 else { return "最新弹幕" }
         return unreadCount > 99 ? "99+ 条新弹幕" : "\(unreadCount) 条新弹幕"
     }
     mutating func update(phase: ScrollPhase, distanceFromLatest: CGFloat) {
+        self.distanceFromLatest = max(0, distanceFromLatest)
         switch phase {
         case .interacting, .decelerating: isUserScrolling = true
         case .idle where isUserScrolling:
             isUserScrolling = false
-            followsLatest = distanceFromLatest <= 32
+            followsLatest = self.distanceFromLatest <= 32
             if followsLatest { unreadCount = 0 }
         default: break
         }
+    }
+    mutating func markScrolledToLatest() {
+        distanceFromLatest = 0
     }
     mutating func recordVisibleItems(_ items: ArraySlice<DanmakuItem>) {
         guard let latestID = items.last?.id else {
@@ -199,12 +208,15 @@ private struct LiveRoomPlainDanmakuTimeline: View {
     var onReconnect: (() -> Void)? = nil
     @State private var followState = LiveRoomChatFollowState()
     private let topAnchorID = "live-room-plain-danmaku-top"
-    private var visibleItems: ArraySlice<DanmakuItem> { renderState.snapshot.items.suffix(120) }
-    private var displayedItems: [DanmakuItem] { LiveRoomChatDisplayOrder.newestFirst(visibleItems) }
+    private var visibleItems: ArraySlice<DanmakuItem> {
+        renderState.snapshot.items.suffix(LiveDanmakuRenderStore.maxDisplayedChatItemCount)
+    }
+    private var displayedItems: [DanmakuItem] { renderState.snapshot.displayedItems }
     private var bottomContentInset: CGFloat {
         max(bottomSafeAreaInset, 0) + max(additionalBottomInset, 0) + LiveRoomChatLayoutMetrics.bottomContentClearance
     }
     var body: some View {
+        let trailingClearance = max(0, trailingChromeClearance)
         ZStack(alignment: .bottomTrailing) {
             if !isDanmakuEnabled || !renderState.snapshot.isEnabled {
                 ContentUnavailableView {
@@ -212,12 +224,16 @@ private struct LiveRoomPlainDanmakuTimeline: View {
                 } actions: {
                     Button("开启弹幕", action: onEnableDanmaku).buttonStyle(.bordered).controlSize(.large)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.trailing, trailingClearance)
+                    .padding(.bottom, bottomContentInset)
             } else if visibleItems.isEmpty {
                 LiveRoomDanmakuEmptyState(
                     phase: renderState.snapshot.connectionPhase, error: renderState.snapshot.connectionError,
                     isLoadingHistory: renderState.snapshot.isLoadingHistory,
                     historyError: renderState.snapshot.historyError, onReconnect: onReconnect
                 ).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.trailing, trailingClearance)
+                    .padding(.bottom, bottomContentInset)
             } else {
                 VStack(alignment: .leading, spacing: 0) {
                     if renderState.snapshot.connectionPhase == .failed, let onReconnect {
@@ -238,10 +254,15 @@ private struct LiveRoomPlainDanmakuTimeline: View {
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.75)
                                 }.contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }.buttonStyle(.plain).padding(.horizontal, 12).padding(.top, 8)
+                        }.buttonStyle(.plain)
+                            .padding(.leading, 12)
+                            .padding(.trailing, 12 + trailingClearance)
+                            .padding(.top, 8)
                             .accessibilityIdentifier("ui.live.danmaku.reconnect")
                     } else if let connectionNotice {
-                        Text(connectionNotice).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14)
+                        Text(connectionNotice).font(.caption).foregroundStyle(.secondary)
+                            .padding(.leading, 16)
+                            .padding(.trailing, 16 + trailingClearance)
                             .padding(.top, 8)
                     }
                     timeline
@@ -265,7 +286,10 @@ private struct LiveRoomPlainDanmakuTimeline: View {
                     ForEach(displayedItems) { item in
                         LiveRoomPlainDanmakuRow(item: item, usesDarkForeground: usesDarkForeground).id(item.id)
                     }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.top, 6)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 12)
+                    .padding(.trailing, 12 + max(0, trailingChromeClearance))
+                    .padding(.top, 6)
                     .padding(.bottom, bottomContentInset)
             }.scrollIndicators(.hidden)
                 .nativeBottomScrollEdgeBlur(isEnabled: true)
@@ -286,7 +310,7 @@ private struct LiveRoomPlainDanmakuTimeline: View {
                         Button {
                             Haptics.light()
                             followState.jumpToLatest()
-                            scrollToLatest(using: proxy)
+                            scrollToLatest(using: proxy, force: true)
                         } label: {
                             Label(followState.jumpToLatestTitle, systemImage: "arrow.up.to.line")
                                 .font(.footnote.weight(.semibold))
@@ -303,8 +327,9 @@ private struct LiveRoomPlainDanmakuTimeline: View {
                 }
         }
     }
-    private func scrollToLatest(using proxy: ScrollViewProxy) {
-        guard followState.shouldScrollToLatest else { return }
+    private func scrollToLatest(using proxy: ScrollViewProxy, force: Bool = false) {
+        guard followState.shouldScrollToLatest, force || followState.needsScrollToLatest else { return }
+        followState.markScrolledToLatest()
         DispatchQueue.main.async {
             guard followState.shouldScrollToLatest else { return }
             proxy.scrollTo(topAnchorID, anchor: .top)
@@ -577,7 +602,7 @@ private struct LiveRoomSplitLayoutView: View {
                 }
                 .padding(.top, max(state.topSafeAreaInset, 10))
                 .padding(.bottom, 10)
-                .padding(.leading, 14)
+                .padding(.leading, 16)
                 .padding(.trailing, LiveRoomLayoutPolicy.anchorStripTrailingPadding(
                     trailingChromeClearance: state.trailingChromeClearance))
                 .background(Color(.secondarySystemGroupedBackground))
@@ -688,7 +713,7 @@ private struct LiveRoomBelowPlayerAnchorStrip: View {
                     .padding(.vertical, 3).contentShape(Rectangle())
             }.buttonStyle(.plain).frame(minHeight: LiveRoomLayoutPolicy.minimumInteractiveControlHeight)
                 .accessibilityIdentifier("ui.live.roomInfo")
-        }.padding(.leading, 12)
+        }.padding(.leading, 16)
             .padding(
                 .trailing, LiveRoomLayoutPolicy.anchorStripTrailingPadding(trailingChromeClearance: trailingChromeClearance)
             ).padding(.vertical, 6).background(Color(.secondarySystemGroupedBackground))
@@ -880,6 +905,8 @@ struct LiveRoomPortraitPlaybackSettings: View {
             LiveRoomPortraitDanmakuSubpage(viewModel: viewModel)
         case .diagnostics:
             LivePlaybackDiagnosticsSheet(viewModel: viewModel, embedsNavigationStack: false)
+                .onAppear { viewModel.beginLiveDiagnosticsObservation() }
+                .onDisappear { viewModel.endLiveDiagnosticsObservation() }
         }
     }
     private var danmakuSummary: String {
@@ -1072,6 +1099,8 @@ struct LiveRoomLandscapeSettingsDrawerOverlay: View {
                         LivePlaybackDiagnosticsSheet(viewModel: viewModel, embedsNavigationStack: false)
                             .scrollContentBackground(.hidden)
                             .background(Color.clear)
+                            .onAppear { viewModel.beginLiveDiagnosticsObservation() }
+                            .onDisappear { viewModel.endLiveDiagnosticsObservation() }
                     }
                 }
             }

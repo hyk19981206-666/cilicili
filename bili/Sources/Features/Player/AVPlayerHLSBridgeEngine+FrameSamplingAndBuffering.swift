@@ -256,6 +256,20 @@ extension AVPlayerHLSBridgeEngine {
         if !looksLikeBlackFrame { lastVideoFrameImage = image }
         return image
     }
+    @discardableResult
+    func seedRecoveryFrameImageAsynchronouslyFromCurrentVideoOutput() -> Bool {
+        guard let videoOutput, player.currentItem === playerItem else { return false }
+        let hostItemTime = videoOutput.itemTime(forHostTime: CACurrentMediaTime())
+        var pixelBuffer = videoOutput.copyPixelBuffer(forItemTime: hostItemTime, itemTimeForDisplay: nil)
+        if pixelBuffer == nil {
+            pixelBuffer = videoOutput.copyPixelBuffer(forItemTime: player.currentTime(), itemTimeForDisplay: nil)
+        }
+        guard let pixelBuffer else { return false }
+        let fastBlackCheck = Self.pixelBufferLooksLikeBlackFrame(pixelBuffer)
+        if fastBlackCheck == true { return false }
+        seedRecoveryFrameImageAsynchronously(from: pixelBuffer, requiresBlackFrameCheck: fastBlackCheck == nil)
+        return true
+    }
     func seedRecoveryFrameImageAsynchronously(from pixelBuffer: CVPixelBuffer, requiresBlackFrameCheck: Bool) {
         asyncFirstFrameSeedTask?.cancel()
         let generation = playbackGeneration
@@ -323,10 +337,10 @@ extension AVPlayerHLSBridgeEngine {
         }
     }
     nonisolated static func preservesStandbyBufferOnPromotion(
-        hasPreparedItem: Bool, isItemReady: Bool, bufferedAheadSeconds: TimeInterval
+        hasPreparedItem: Bool, isItemReady _: Bool, bufferedAheadSeconds: TimeInterval
     ) -> Bool {
         guard hasPreparedItem else { return false }
-        return isItemReady || (bufferedAheadSeconds.isFinite && bufferedAheadSeconds >= 0.5)
+        return bufferedAheadSeconds.isFinite && bufferedAheadSeconds >= 0.5
     }
     func setStandbyPrewarmMode(_ enabled: Bool) {
         guard isStandbyPrewarmMode != enabled else { return }
@@ -335,6 +349,7 @@ extension AVPlayerHLSBridgeEngine {
         if enabled {
             didPromoteFromStandbyPrewarm = false
         } else if wasStandby {
+            player.cancelPendingPrerolls()
             didPromoteFromStandbyPrewarm = Self.preservesStandbyBufferOnPromotion(
                 hasPreparedItem: playerItem != nil,
                 isItemReady: playerItem?.status == .readyToPlay,

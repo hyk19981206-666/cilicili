@@ -97,6 +97,11 @@ struct MinePlaybackSettingsView: View {
                 "播放顺序", get: { libraryStore.videoPlaybackOrder }, set: { libraryStore.setVideoPlaybackOrder($0) }
             ) { ForEach(VideoPlaybackOrder.allCases) { order in Text(order.title).tag(order) } }
             .accessibilityIdentifier("mine.settings.playback.videoPlaybackOrder")
+            MineSettingsMenuPicker(
+                "视频播放模式", info: HomeVideoPlaybackMode.settingsInfo,
+                get: { libraryStore.homeVideoPlaybackMode }, set: { libraryStore.setHomeVideoPlaybackMode($0) }
+            ) { ForEach(HomeVideoPlaybackMode.allCases) { mode in Text(mode.title).tag(mode) } }
+            .accessibilityIdentifier("mine.settings.playback.videoPlaybackMode")
             if showsLargeScreenRotationSettings {
                 MineSettingsToggle(
                     "竖屏转横屏自动全屏", info: "开启后，在视频播放页由竖屏旋转至横屏会直接进入全屏，点退出全屏可切回横屏分栏布局。",
@@ -107,6 +112,12 @@ struct MinePlaybackSettingsView: View {
             MineSettingsToggle(
                 "画中画播放", get: { libraryStore.pictureInPictureEnabled },
                 set: { libraryStore.setPictureInPictureEnabled($0) })
+            MineSettingsToggle(
+                "返回应用自动继续播放",
+                info: "未开启后台播放和系统画中画且播放中离开应用时，返回应用后自动继续播放。",
+                get: { libraryStore.resumesPlaybackOnAppReturnEnabled },
+                set: { libraryStore.setResumesPlaybackOnAppReturnEnabled($0) }
+            ).accessibilityIdentifier("mine.settings.playback.resumesPlaybackOnAppReturn")
             MineSettingsMenuPicker(
                 "观看记录同步门槛", info: "播放满 \(libraryStore.playbackHistorySyncThresholdSeconds) 秒后同步观看记录并用于下次续播；未满不会上报。",
                 get: { libraryStore.playbackHistorySyncThresholdSeconds },
@@ -128,6 +139,13 @@ struct MinePlaybackSettingsView: View {
                 set: { libraryStore.setCellularPreferredVideoQuality($0) }
             )
             .accessibilityIdentifier("mine.settings.playback.videoCellularQuality")
+            MineSettingsToggle(
+                "免登录 1080P",
+                info: "未登录状态下自动附加试看参数以获取 1080P 画质；关闭后按 B 站默认游客清晰度加载。",
+                get: { libraryStore.anonymous1080PEnabled },
+                set: { libraryStore.setAnonymous1080PEnabled($0) }
+            )
+            .accessibilityIdentifier("mine.settings.playback.anonymous1080P")
             liveQualityPicker(
                 "直播默认画质", network: .wifi, get: { libraryStore.preferredLiveQuality },
                 set: { libraryStore.setPreferredLiveQuality($0) }
@@ -154,6 +172,12 @@ struct MinePlaybackSettingsView: View {
                 set: { libraryStore.setForceHardwareDecodeEnabled($0) })
         }
         Section("手势与播放参数") {
+            MineSettingsToggle(
+                "竖屏原生右滑返回",
+                info: "视频流与竖屏播放默认从屏幕左侧 1/6 右滑返回，其他区域可横滑调节进度。开启后可从画面任意位置右滑返回，调节进度请拖动底部进度条。经典视频页与横屏全屏不受影响。",
+                get: { libraryStore.portraitNativeSwipeBackEnabled },
+                set: { libraryStore.setPortraitNativeSwipeBackEnabled($0) }
+            ).accessibilityIdentifier("mine.settings.playback.portraitNativeSwipeBack")
             MineSettingsToggle(
                 "视频三分手势", get: { libraryStore.playerThreeZoneVerticalGestureEnabled },
                 set: { libraryStore.setPlayerThreeZoneVerticalGestureEnabled($0) }

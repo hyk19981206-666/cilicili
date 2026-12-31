@@ -54,6 +54,7 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
     let pic, desc: String?
     let duration, pubdate: Int?
     let owner: VideoOwner?
+    let staff: [VideoStaffMember]?
     let stat: VideoStat?
     let cid: Int?
     let pages: [VideoPage]?
@@ -69,7 +70,7 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
     let contentNotice: String?
     let prefersPGCPlaceholder: Bool
     enum CodingKeys: String, CodingKey {
-        case bvid, aid, title, pic, desc, duration, pubdate, owner, stat, cid, pages, dimension, historyResumeTime
+        case bvid, aid, title, pic, desc, duration, pubdate, owner, staff, stat, cid, pages, dimension, historyResumeTime
         case argueInfo = "argue_info"
         case historyCID, recommendReason, recommendationFeedback, pgcSeasonID, pgcEpisodeID, ugcSeason = "ugc_season"
         case redirectURL = "redirect_url", snakeSeasonID = "season_id", snakeEpisodeID = "ep_id", epid
@@ -87,6 +88,7 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
         duration = try c.opt(.duration)
         pubdate = try c.opt(.pubdate)
         owner = try c.opt(.owner)
+        staff = try c.opt(.staff)
         stat = try c.opt(.stat)
         cid = try c.opt(.cid)
         pages = try c.opt(.pages)
@@ -119,7 +121,7 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
         historyResumeTime: TimeInterval? = nil, historyCID: Int? = nil, recommendReason: String? = nil,
         recommendationFeedback: HomeRecommendationFeedbackMetadata? = nil, pgcSeasonID: Int? = nil,
         pgcEpisodeID: Int? = nil, ugcSeason: UgcSeason? = nil, isChargingExclusive: Bool = false,
-        contentNotice: String? = nil, prefersPGCPlaceholder: Bool = false) {
+        contentNotice: String? = nil, prefersPGCPlaceholder: Bool = false, staff: [VideoStaffMember]? = nil) {
         self.contentNotice = contentNotice
         self.prefersPGCPlaceholder = prefersPGCPlaceholder
         self.bvid = bvid
@@ -130,6 +132,7 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
         self.duration = duration
         self.pubdate = pubdate
         self.owner = owner
+        self.staff = staff
         self.stat = stat
         self.cid = cid
         self.pages = pages
@@ -185,8 +188,16 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
             ugcSeason: fullDetail.ugcSeason ?? ugcSeason,
             isChargingExclusive: isChargingExclusive || fullDetail.isChargingExclusive,
             contentNotice: fullDetail.contentNotice ?? contentNotice,
-            prefersPGCPlaceholder: fullDetail.prefersPGCPlaceholder)
+            prefersPGCPlaceholder: fullDetail.prefersPGCPlaceholder,
+            staff: fullDetail.staff ?? staff)
     }
+    nonisolated var effectiveStaffMembers: [VideoStaffMember] {
+        guard let staff, staff.count >= 2 else { return [] }
+        var seen = Set<Int>()
+        let unique = staff.filter { $0.mid > 0 && seen.insert($0.mid).inserted }
+        return unique.count >= 2 ? unique : []
+    }
+    nonisolated var isCoAuthored: Bool { effectiveStaffMembers.count >= 2 }
     nonisolated var isPGCEpisode: Bool {
         if (pgcEpisodeID ?? 0) > 0 || (pgcSeasonID ?? 0) > 0 { return true }
         return bvid.hasPrefix("ep") && Int(bvid.dropFirst(2)) != nil
@@ -208,10 +219,12 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
         }
         return false
     }
-    nonisolated func updatingInteractionCounts(likeDelta: Int = 0, coinDelta: Int = 0, favoriteDelta: Int = 0) -> VideoItem {
-        guard likeDelta != 0 || coinDelta != 0 || favoriteDelta != 0, let stat else { return self }
+    nonisolated func updatingInteractionCounts(
+        likeDelta: Int = 0, coinDelta: Int = 0, favoriteDelta: Int = 0, shareDelta: Int = 0
+    ) -> VideoItem {
+        guard likeDelta != 0 || coinDelta != 0 || favoriteDelta != 0 || shareDelta != 0, let stat else { return self }
         let updatedStat = stat.updatingInteractionCounts(
-            likeDelta: likeDelta, coinDelta: coinDelta, favoriteDelta: favoriteDelta)
+            likeDelta: likeDelta, coinDelta: coinDelta, favoriteDelta: favoriteDelta, shareDelta: shareDelta)
         guard updatedStat != stat else { return self }
         return updatingStat(updatedStat)
     }
@@ -222,7 +235,7 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
             historyResumeTime: historyResumeTime, historyCID: historyCID, recommendReason: recommendReason,
             recommendationFeedback: recommendationFeedback, pgcSeasonID: pgcSeasonID, pgcEpisodeID: pgcEpisodeID,
             ugcSeason: ugcSeason, isChargingExclusive: isChargingExclusive, contentNotice: contentNotice,
-            prefersPGCPlaceholder: prefersPGCPlaceholder)
+            prefersPGCPlaceholder: prefersPGCPlaceholder, staff: staff)
     }
 }
 
@@ -233,6 +246,107 @@ nonisolated struct VideoArgueInfo: Decodable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         message = try? c.decodeIfPresent(String.self, forKey: .message)
+    }
+}
+
+nonisolated enum VideoTagKind: String, Hashable, Sendable {
+    case common
+    case topic
+    case bgm
+}
+
+nonisolated struct VideoTag: Identifiable, Hashable, Sendable, Decodable {
+    let tagID: Int64?
+    let tagName: String
+    let tagType: String?
+    let musicID: String?
+    let jumpURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case tagID = "tag_id"
+        case tagName = "tag_name"
+        case tagType = "tag_type"
+        case musicID = "music_id"
+        case jumpURL = "jump_url"
+    }
+
+    private static func normalizedMusicID(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmedNil, trimmed != "0" else { return nil }
+        return trimmed
+    }
+
+    init(
+        tagID: Int64? = nil,
+        tagName: String,
+        tagType: String? = nil,
+        musicID: String? = nil,
+        jumpURL: String? = nil
+    ) {
+        self.tagID = tagID
+        self.tagName = tagName
+        self.tagType = tagType
+        self.musicID = Self.normalizedMusicID(musicID)
+        self.jumpURL = jumpURL
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let value = try? c.decodeIfPresent(Int64.self, forKey: .tagID) {
+            tagID = value
+        } else if let text = (try? c.decodeIfPresent(String.self, forKey: .tagID))?.trimmedNil,
+            let parsed = Int64(text)
+        {
+            tagID = parsed
+        } else {
+            tagID = nil
+        }
+        tagName = c.lossyStr(.tagName) ?? ""
+        tagType = c.lossyStr(.tagType)?.trimmedNil
+        musicID = Self.normalizedMusicID(c.lossyStr(.musicID))
+        jumpURL = c.lossyStr(.jumpURL)?.trimmedNil
+    }
+
+    var id: String {
+        let normalizedName = tagName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let tagID, tagID > 0 {
+            return "\(tagID)-\(normalizedName)"
+        }
+        return "name-\(normalizedName)"
+    }
+
+    var kind: VideoTagKind {
+        switch tagType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "bgm": .bgm
+        case "topic": .topic
+        default: .common
+        }
+    }
+
+    var displayTitle: String {
+        let trimmedName = tagName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard kind == .bgm, trimmedName.hasPrefix("发现") else { return trimmedName }
+        let stripped = String(trimmedName.dropFirst("发现".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? trimmedName : stripped
+    }
+
+    var copyableTitle: String { displayTitle }
+
+    var safeJumpHTTPURL: URL? {
+        guard let raw = jumpURL?.trimmedNil else { return nil }
+        let candidate = raw.hasPrefix("//") ? "https:" + raw : raw
+        guard let components = URLComponents(string: candidate),
+            let scheme = components.scheme?.lowercased(),
+            scheme == "http" || scheme == "https",
+            let host = components.host?.trimmedNil,
+            !host.isEmpty,
+            let url = components.url,
+            let urlScheme = url.scheme?.lowercased(),
+            urlScheme == "http" || urlScheme == "https",
+            let urlHost = url.host?.trimmedNil,
+            !urlHost.isEmpty
+        else { return nil }
+        return url
     }
 }
 
@@ -258,17 +372,60 @@ nonisolated extension VideoOwner: Decodable {
     }
 }
 
+nonisolated struct VideoStaffMember: Identifiable, Hashable, Sendable {
+    let mid: Int
+    let title: String
+    let name: String
+    let face: String?
+    let follower: Int?
+
+    var id: Int { mid }
+
+    var owner: VideoOwner {
+        VideoOwner(mid: mid, name: name, face: face?.normalizedBiliURL())
+    }
+
+    init(mid: Int, title: String, name: String, face: String?, follower: Int? = nil) {
+        self.mid = mid
+        self.title = title
+        self.name = name
+        self.face = face?.normalizedBiliURL()
+        self.follower = follower
+    }
+
+    func displayRole(isPrimary: Bool) -> String {
+        if let trimmed = title.trimmedNil { return trimmed }
+        return isPrimary ? "UP主" : "参演"
+    }
+}
+
+nonisolated extension VideoStaffMember: Decodable {
+    enum CodingKeys: String, CodingKey { case mid, title, name, face, avatar, faceURL = "face_url", follower }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mid = c.lossyInt(.mid) ?? 0
+        title = try c.opt(.title) ?? ""
+        name = try c.opt(.name) ?? "Unknown"
+        let rawFace: String? = try c.firstOpt(.face, .avatar, .faceURL)
+        face = rawFace?.normalizedBiliURL()
+        follower = c.lossyInt(.follower)
+    }
+}
+
 nonisolated struct VideoStat: Decodable, Hashable, Sendable {
-    let view, danmaku, reply, like, coin, favorite: Int?
-    init(view: Int?, danmaku: Int? = nil, reply: Int?, like: Int?, coin: Int?, favorite: Int?) {
+    let view, danmaku, reply, like, coin, favorite, share: Int?
+    init(
+        view: Int?, danmaku: Int? = nil, reply: Int?, like: Int?, coin: Int?, favorite: Int?, share: Int? = nil
+    ) {
         self.view = view
         self.danmaku = danmaku
         self.reply = reply
         self.like = like
         self.coin = coin
         self.favorite = favorite
+        self.share = share
     }
-    private enum CodingKeys: String, CodingKey { case view, danmaku, reply, like, coin, favorite }
+    private enum CodingKeys: String, CodingKey { case view, danmaku, reply, like, coin, favorite, share }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         view = try c.opt(.view)
@@ -277,6 +434,7 @@ nonisolated struct VideoStat: Decodable, Hashable, Sendable {
         like = try c.opt(.like)
         coin = try c.opt(.coin)
         favorite = try c.opt(.favorite)
+        share = try c.opt(.share)
     }
     static func parseCoverCount(_ text: String?) -> Int? {
         guard let text else { return nil }
@@ -288,14 +446,17 @@ nonisolated struct VideoStat: Decodable, Hashable, Sendable {
         if count.hasSuffix("亿"), let value = Double(count.dropLast()) { return Int(exactly: (value * 100_000_000).rounded()) }
         return Int(count)
     }
-    func updatingInteractionCounts(likeDelta: Int = 0, coinDelta: Int = 0, favoriteDelta: Int = 0) -> VideoStat {
+    func updatingInteractionCounts(
+        likeDelta: Int = 0, coinDelta: Int = 0, favoriteDelta: Int = 0, shareDelta: Int = 0
+    ) -> VideoStat {
         VideoStat(
             view: view,
             danmaku: danmaku,
             reply: reply,
             like: like.map { max(0, $0 + likeDelta) },
             coin: coin.map { max(0, $0 + coinDelta) },
-            favorite: favorite.map { max(0, $0 + favoriteDelta) })
+            favorite: favorite.map { max(0, $0 + favoriteDelta) },
+            share: share.map { max(0, $0 + shareDelta) } ?? (shareDelta > 0 ? shareDelta : nil))
     }
 }
 
@@ -462,7 +623,7 @@ nonisolated extension UploaderProfile: Decodable {
     }
 }
 
-nonisolated struct UploaderViewerRelation: Decodable, Hashable {
+nonisolated struct UploaderViewerRelation: Decodable, Hashable, Sendable {
     let following: Bool?
     enum CodingKeys: String, CodingKey { case attribute, special }
     init(from decoder: Decoder) throws {

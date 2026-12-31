@@ -32,7 +32,11 @@ struct ArticleDetailDestination: View {
                     route: route, detail: detail, api: dependencies.api,
                     isNavigationTitleHidden: $isNavigationTitleHidden, onRefresh: { await loadDetail() })
             } else if let loadErrorMessage {
-                ErrorStateView(title: "专栏加载失败", message: loadErrorMessage, retry: { Task { await loadDetail() } })
+                ErrorStateView(
+                    title: "专栏加载失败", message: loadErrorMessage,
+                    horizontalMargin: AdaptiveLayoutPolicy.compactHorizontalInset,
+                    retry: { Task { await loadDetail() } }
+                )
                     .overlay(alignment: .bottom) {
                         if let fallbackURL = route.webURL {
                             Button {
@@ -74,7 +78,17 @@ struct ArticleDetailDestination: View {
 }
 
 private struct ArticleDetailLoadingPlaceholder: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var containerSize: CGSize = .zero
+    @State private var trailingChromeClearance: CGFloat = 0
     let route: ArticleRoute
+    private var horizontalInset: CGFloat {
+        containerSize.width > 0
+            ? AdaptiveLayoutPolicy.horizontalInset(
+                for: containerSize.width, horizontalSizeClass: horizontalSizeClass,
+                containerHeight: containerSize.height, adaptiveEnabled: true)
+            : LibraryStore.standardPageHorizontalInset
+    }
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -106,8 +120,17 @@ private struct ArticleDetailLoadingPlaceholder: View {
                         Text("正在加载专栏正文…").font(.subheadline).foregroundStyle(.secondary)
                     }.padding(.top, 8)
                 }
-            }.padding(.horizontal, 16).padding(.top, 12).adaptiveReadableWidth()
-        }.background(Color(.systemBackground))
+            }.padding(.horizontal, horizontalInset).padding(.top, 12).adaptiveReadableWidth()
+                .padding(.trailing, trailingChromeClearance)
+        }.onAdaptiveViewportChange(.content) { geometry in
+            let rounded = CGSize(width: geometry.safeSize.width, height: geometry.safeSize.height.rounded(.down))
+            if abs(rounded.width - containerSize.width) > 0.5 || abs(rounded.height - containerSize.height) > 0.5 {
+                containerSize = rounded
+            }
+            if abs(trailingChromeClearance - geometry.trailingChromeClearance) > 0.5 {
+                trailingChromeClearance = geometry.trailingChromeClearance
+            }
+        }.duoCoverFullWidthContainer().contentStateCanvasStyle(.standard).background(Color(.systemBackground))
     }
 }
 
@@ -238,7 +261,8 @@ private struct ArticleDetailView: View {
                 } else {
                     withAnimation(.smooth(duration: 0.18)) { isNavigationTitleHidden = isHidden }
                 }
-            }.refreshable { await refreshArticleAndComments() }.background(Color(.systemBackground)).toolbarBackground(
+            }.refreshable { await refreshArticleAndComments() }.nativePullRefreshSensitivity()
+                .contentStateCanvasStyle(.standard).background(Color(.systemBackground)).toolbarBackground(
                 .automatic, for: .bottomBar
             ).toolbar {
                 DetailMoreToolbarMenu(
@@ -585,6 +609,7 @@ struct DetailMoreToolbarMenu: ToolbarContent {
     let identifier: String
     let onCopyToast: () -> Void
     let onRefresh: () async -> Void
+    var onDelete: (() -> Void)? = nil
     @ToolbarContentBuilder var body: some ToolbarContent {
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
@@ -599,6 +624,13 @@ struct DetailMoreToolbarMenu: ToolbarContent {
                     Button("在浏览器中打开", systemImage: "safari") { openURL(shareURL) }
                 }
                 Button("刷新", systemImage: "arrow.clockwise") { Task { await onRefresh() } }
+                if let onDelete {
+                    Section {
+                        Button("删除动态", systemImage: "trash", role: .destructive) {
+                            onDelete()
+                        }
+                    }
+                }
             } label: {
                 Image(systemName: "ellipsis")
             }.foregroundStyle(.primary).tint(.primary).accessibilityIdentifier(identifier).accessibilityLabel("更多操作")

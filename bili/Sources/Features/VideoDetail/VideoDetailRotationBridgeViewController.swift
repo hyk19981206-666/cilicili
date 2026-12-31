@@ -528,6 +528,7 @@ import UIKit
     }
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        fullscreenStage.reconcileLandscapeLayoutIfNeeded()
         reconcileTransparentNavigationBarSafeAreaIfNeeded()
         syncCollapsedNavigationBarMetricsIfNeeded()
         if isViewActive {
@@ -1381,6 +1382,44 @@ extension VideoDetailRotationBridgeViewController {
         return true
     }
 
+    // The custom left sixth remains available even when full-width native pop is off.
+    func allowsPortraitBackStart(_ gesture: UIGestureRecognizer, touchX: CGFloat, width: CGFloat) -> Bool {
+        guard let navigationController, width > 0, touchX >= 0, touchX <= width else { return false }
+        let inBackZone = PlayerPortraitBackMode.navigationPop.accepts(touchX: touchX, width: width)
+        return PlayerPortraitNativeSwipeBackPolicy.allowsPortraitSystemBackGesture(
+            isEdgeBackGesture: gesture === navigationController.interactivePopGestureRecognizer && inBackZone,
+            isContentBackGesture: gesture === navigationController.interactiveContentPopGestureRecognizer
+                || gesture === portraitFallbackPan,
+            nativeSwipeBackEnabled: inBackZone || libraryStore.portraitNativeSwipeBackEnabled)
+    }
+
+    private func isTouchInsidePortraitSystemBackExclusion(_ touch: UITouch) -> Bool {
+        var cursor = touch.view
+        while let current = cursor, current !== view {
+            if current is UIControl { return true }
+            if let scrollView = current as? UIScrollView,
+                VideoDetailHorizontalTabSwipeController.isHorizontallyScrollable(scrollView)
+            {
+                return true
+            }
+            cursor = current.superview
+        }
+        return containsVisibleBackExclusionRegion(at: touch.location(in: view), in: view)
+    }
+
+    private func containsVisibleBackExclusionRegion(at pointInSelf: CGPoint, in root: UIView) -> Bool {
+        var stack = root.subviews
+        while let current = stack.popLast() {
+            guard !current.isHidden, current.alpha > 0.01 else { continue }
+            if current is PlayerSystemBackExclusionRegionView {
+                if current.convert(current.bounds, to: view).contains(pointInSelf) { return true }
+                continue
+            }
+            stack.append(contentsOf: current.subviews)
+        }
+        return false
+    }
+
     private func portraitFeedAllowsSystemBackGesture(_ gesture: UIGestureRecognizer) -> Bool {
         guard canNavigateFromPortraitFeed else { return false }
         if gesture === portraitFallbackPan {
@@ -1414,9 +1453,20 @@ extension VideoDetailRotationBridgeViewController: UIGestureRecognizerDelegate {
         if isPortraitFeedPresentationActive || gestureRecognizer === portraitFallbackPan {
             guard portraitBackStarts.contains(ObjectIdentifier(gestureRecognizer)),
                 portraitFeedAllowsSystemBackGesture(gestureRecognizer),
-                let pan = gestureRecognizer as? UIPanGestureRecognizer,
-                PlayerPortraitBackMode.isRightSwipe(velocity: pan.velocity(in: nil), translation: pan.translation(in: nil))
+                let pan = gestureRecognizer as? UIPanGestureRecognizer
             else { return false }
+            let velocity = pan.velocity(in: nil)
+            let translation = pan.translation(in: nil)
+            if libraryStore.portraitNativeSwipeBackEnabled,
+                pan === navigationController?.interactiveContentPopGestureRecognizer
+            {
+                guard PlayerPortraitNativeSwipeBackPolicy.shouldBeginPortraitSystemBackGesture(
+                    isEdgeBackGesture: false, isContentBackGesture: true, nativeSwipeBackEnabled: true,
+                    velocity: velocity, translation: translation)
+                else { return false }
+            } else if !PlayerPortraitBackMode.isRightSwipe(velocity: velocity, translation: translation) {
+                return false
+            }
             if pan !== portraitFallbackPan { contentController.markSystemBackGestureShouldBegin() }
             return true
         }
@@ -1446,8 +1496,9 @@ extension VideoDetailRotationBridgeViewController: UIGestureRecognizerDelegate {
             let key = ObjectIdentifier(gestureRecognizer)
             portraitBackStarts.remove(key)
             guard portraitFeedAllowsSystemBackGesture(gestureRecognizer), let window = view.window,
-                PlayerPortraitBackMode.navigationPop.accepts(
-                    touchX: touch.location(in: window).x, width: window.bounds.width)
+                allowsPortraitBackStart(gestureRecognizer, touchX: touch.location(in: window).x, width: window.bounds.width),
+                gestureRecognizer === navigationController?.interactivePopGestureRecognizer
+                    || !isTouchInsidePortraitSystemBackExclusion(touch)
             else { return false }
             portraitBackStarts.insert(key)
             return true

@@ -5,21 +5,51 @@ import UIKit
 struct PortraitFeedUploaderRow: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.playerBottomEdgeButtonRowInsets) private var bottomEdgeInsets
     @ObservedObject var store: VideoDetailDescriptionRenderStore
     @ObservedObject var interactionStore: VideoDetailInteractionRenderStore
     let onFollow: () -> Void
+    var onFollowMID: ((Int) -> Void)? = nil
     let onOpenSpace: (VideoOwner) -> Void
     /// Swipes that start on an expandable title still page between videos.
     var pagingGestures: PlayerSurfacePortraitFeedGestures?
     var maximumExpandedTitleHeight: CGFloat = PortraitFeedTitleExpansion.maximumExpandedHeight(containerHeight: 844)
     var onTitleExpansionChanged: (Bool) -> Void = { _ in }
     var body: some View {
+        let coAuthors = VideoDetailCoAuthorStripPolicy.resolvedMembers(
+            staff: store.staffMembers, primaryOwner: store.owner)
         let content = PortraitFeedUploaderRowContent(
             owner: store.owner, fanCountText: store.fanCountText, title: store.titleText,
             notice: store.contentNoticeText)
-        if content.isVisible {
+        if content.isVisible || !coAuthors.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                if let owner = content.uploader {
+                if coAuthors.count >= 2 {
+                    let interaction = interactionStore.interactionState
+                    let primaryOwnerMID = store.owner?.mid
+                    VideoDetailCoAuthorStripView(
+                        members: coAuthors,
+                        primaryOwnerMID: primaryOwnerMID,
+                        currentUserMID: store.currentUserMID,
+                        style: .portrait,
+                        leadingBleedInset: bottomEdgeInsets.leading,
+                        trailingBleedInset: bottomEdgeInsets.trailing + PortraitFeedChromePolicy.uploaderTrailingClearance,
+                        isFollowing: { mid in
+                            interaction.isFollowing(mid: mid, primaryOwnerMID: primaryOwnerMID)
+                        },
+                        isMutatingFollow: { mid in
+                            interactionStore.mutatingFollowMIDs.contains(mid)
+                                || (mid == primaryOwnerMID && interactionStore.isMutatingFollow)
+                        },
+                        onFollowMID: { mid in
+                            if let onFollowMID {
+                                onFollowMID(mid)
+                            } else if mid == primaryOwnerMID {
+                                onFollow()
+                            }
+                        },
+                        onOpenSpace: onOpenSpace
+                    )
+                } else if let owner = content.uploader {
                     let isFollowing = interactionStore.interactionState.isFollowing
                     HStack(spacing: 10) {
                         ownerAvatarMenu(owner: owner, isFollowing: isFollowing)

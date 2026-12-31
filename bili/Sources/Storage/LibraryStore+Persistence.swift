@@ -15,6 +15,10 @@ extension LibraryStore {
         return userDefaults.bool(forKey: Self.portraitFeedControlsPinnedKey)
     }
 
+    static func storedVisibleRootTabs(userDefaults: UserDefaults = .standard) -> [AppTab] {
+        normalizedVisibleRootTabs(userDefaults.stringArray(forKey: Self.visibleRootTabsKey))
+    }
+
     static func storedVisibleHomePageOptions(userDefaults: UserDefaults = .standard) -> [HomePageOption] {
         HomePageOption.normalizedVisibleOptions(userDefaults.stringArray(forKey: Self.visibleHomePageOptionsKey))
     }
@@ -25,13 +29,20 @@ extension LibraryStore {
             userDefaults.string(forKey: Self.defaultHomePageOptionKey), visibleOptions: visible)
     }
 
+    private nonisolated final class UncheckedUserDefaultsBox: @unchecked Sendable {
+        let defaults: UserDefaults
+        init(_ defaults: UserDefaults) { self.defaults = defaults }
+    }
+
+    static let coldLaunchMigrationTargetVersion = max(currentColdLaunchMigrationVersion, 2)
+
     func migrateColdLaunchDefaultsIfNeeded() {
-        for key in Self.retiredExperimentKeys where userDefaults.object(forKey: key) != nil {
-            userDefaults.removeObject(forKey: key)
-        }
-        if userDefaults.integer(forKey: Self.coldLaunchMigrationVersionKey) >= Self.currentColdLaunchMigrationVersion {
+        if userDefaults.integer(forKey: Self.coldLaunchMigrationVersionKey) >= Self.coldLaunchMigrationTargetVersion {
             didSkipColdLaunchMigrationOnInit = true
             return
+        }
+        for key in Self.retiredExperimentKeys where userDefaults.object(forKey: key) != nil {
+            userDefaults.removeObject(forKey: key)
         }
         let storedTint = AppThemeTintColor.normalizedHex(userDefaults.string(forKey: Self.appTintColorHexKey))
         let migratedTone = userDefaults.bool(forKey: Self.appTintColorDefaultToneMigrationKey)
@@ -50,23 +61,44 @@ extension LibraryStore {
         if userDefaults.object(forKey: Self.multiAccountExperimentEnabledKey) as? Bool != true {
             userDefaults.set(true, forKey: Self.multiAccountExperimentEnabledKey)
         }
-        userDefaults.set(Self.currentColdLaunchMigrationVersion, forKey: Self.coldLaunchMigrationVersionKey)
+        userDefaults.set(Self.coldLaunchMigrationTargetVersion, forKey: Self.coldLaunchMigrationVersionKey)
     }
 
     func loadProbeSnapshotsOnInit() {
-        let contextKey = currentPlaybackCDNProbeContextKey
-        if let data = userDefaults.data(forKey: Self.playbackCDNProbeSnapshotsByContextKey),
-            let snapshots = try? JSONDecoder.bili.decode([String: PlaybackCDNProbeSnapshot].self, from: data)
-        {
-            playbackState.playbackCDNProbeSnapshotsByContext = snapshots
-            updateValue(playbackState, \.playbackCDNProbeSnapshot, snapshots[contextKey], notifyObjectWillChange: false)
-        } else if let data = userDefaults.data(forKey: Self.playbackCDNProbeSnapshotKey),
-            let snapshot = try? JSONDecoder.bili.decode(PlaybackCDNProbeSnapshot.self, from: data)
-        {
-            playbackState.playbackCDNProbeSnapshotsByContext = [contextKey: snapshot]
-            updateValue(playbackState, \.playbackCDNProbeSnapshot, snapshot, notifyObjectWillChange: false)
-        } else {
-            updateValue(playbackState, \.playbackCDNProbeSnapshot, nil, notifyObjectWillChange: false)
+        let initialContextKey = currentPlaybackCDNProbeContextKey
+        let byContextKey = Self.playbackCDNProbeSnapshotsByContextKey
+        let legacyKey = Self.playbackCDNProbeSnapshotKey
+        let defaultsBox = UncheckedUserDefaultsBox(userDefaults)
+        probeSnapshotLoadTask?.cancel()
+        probeSnapshotLoadTask = Task { @MainActor [weak self] in
+            let decoded: [String: PlaybackCDNProbeSnapshot]? = await Task.detached(priority: .utility) {
+                let decoder = JSONDecoder()
+                if let data = defaultsBox.defaults.data(forKey: byContextKey),
+                    let snapshots = try? decoder.decode([String: PlaybackCDNProbeSnapshot].self, from: data)
+                {
+                    return snapshots
+                }
+                if let data = defaultsBox.defaults.data(forKey: legacyKey),
+                    let snapshot = try? decoder.decode(PlaybackCDNProbeSnapshot.self, from: data)
+                {
+                    return [initialContextKey: snapshot]
+                }
+                return nil
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.probeSnapshotLoadTask = nil
+            self.hasLoadedProbeSnapshots = true
+            guard let decoded, !decoded.isEmpty else { return }
+            guard self.playbackState.playbackCDNProbeSnapshotsByContext.isEmpty,
+                self.playbackState.playbackCDNProbeSnapshot == nil,
+                self.userDefaults.object(forKey: byContextKey) != nil
+                    || self.userDefaults.object(forKey: legacyKey) != nil
+            else { return }
+            self.playbackState.playbackCDNProbeSnapshotsByContext = decoded
+            let activeSnapshot = decoded[self.currentPlaybackCDNProbeContextKey]
+            self.updateValue(
+                self.playbackState, \.playbackCDNProbeSnapshot, activeSnapshot,
+                notifyObjectWillChange: activeSnapshot != nil)
         }
     }
 
@@ -178,6 +210,8 @@ extension LibraryStore {
         updateValue(s, \.cellularPreferredVideoQuality,
             readVideoQuality(Self.cellularPreferredVideoQualityKey, default: Self.defaultCellularPreferredVideoQuality),
             notifyObjectWillChange: n)
+        updateValue(s, \.anonymous1080PEnabled, readBool(Self.anonymous1080PEnabledKey, default: true),
+            subject: s.anonymous1080PEnabledSubject, notifyObjectWillChange: n)
         updateValue(s, \.preferredLiveQuality,
             readLiveQuality(Self.preferredLiveQualityKey, default: Self.defaultPreferredLiveQuality),
             notifyObjectWillChange: n)
@@ -199,6 +233,9 @@ extension LibraryStore {
         updateValue(s, \.playerPinchFullscreenGestureEnabled,
             userDefaults.bool(forKey: Self.playerPinchFullscreenGestureKey),
             subject: s.playerPinchFullscreenGestureEnabledSubject, notifyObjectWillChange: n)
+        updateValue(s, \.portraitNativeSwipeBackEnabled,
+            readBool(Self.portraitNativeSwipeBackEnabledKey, default: false),
+            subject: s.portraitNativeSwipeBackEnabledSubject, notifyObjectWillChange: n)
         updateValue(s, \.hidesLockedSpeedBoostIndicator,
             userDefaults.bool(forKey: Self.hidesLockedSpeedBoostIndicatorKey),
             notifyObjectWillChange: n)
@@ -276,13 +313,10 @@ extension LibraryStore {
             subject: s.autoPictureInPictureOnExitEnabledSubject, notifyObjectWillChange: n)
         updateValue(s, \.backgroundPlaybackEnabled, readBool(Self.backgroundPlaybackEnabledKey, default: false),
             notifyObjectWillChange: n)
+        updateValue(s, \.resumesPlaybackOnAppReturnEnabled,
+            readBool(Self.resumesPlaybackOnAppReturnEnabledKey, default: false), notifyObjectWillChange: n)
         updateValue(s, \.playerPerformanceOverlayEnabled,
             readBool(Self.playerPerformanceOverlayEnabledKey, default: false), notifyObjectWillChange: n)
-        updateValue(s, \.resourceLoadingResumePacketWarmupEnabled,
-            readBool(Self.resourceLoadingResumePacketWarmupEnabledKey, default: true), notifyObjectWillChange: n)
-        updateValue(s, \.playbackPlayableFallbackDeadlineExperimentEnabled,
-            readBool(Self.playbackPlayableFallbackDeadlineExperimentEnabledKey,
-                default: PlayableFallbackDeadlineExperiment.defaultIsEnabled), notifyObjectWillChange: n)
         updateValue(s, \.videoRotationFrameReportOverlayEnabled,
             readBool(Self.videoRotationFrameReportOverlayEnabledKey, default: false), notifyObjectWillChange: n)
         updateValue(s, \.videoDetailNavigationLatencyDiagnosticsEnabled,
@@ -311,6 +345,9 @@ extension LibraryStore {
         updateValue(s, \.videoDetailDefaultExpandDescriptionEnabled,
             Self.boolValue(forKey: Self.videoDetailDefaultExpandDescriptionEnabledKey, in: userDefaults)
                 ?? Self.defaultVideoDetailDefaultExpandDescriptionEnabled, notifyObjectWillChange: n)
+        updateValue(s, \.showsVideoDetailTags,
+            Self.boolValue(forKey: Self.showsVideoDetailTagsKey, in: userDefaults)
+                ?? Self.defaultShowsVideoDetailTags, notifyObjectWillChange: n)
         updateValue(s, \.videoDetailSwipeTabSwitchEnabled,
             Self.boolValue(forKey: Self.videoDetailSwipeTabSwitchEnabledKey, in: userDefaults)
                 ?? Self.defaultVideoDetailSwipeTabSwitchEnabled, notifyObjectWillChange: n)
@@ -433,6 +470,9 @@ extension LibraryStore {
             notifyObjectWillChange: n)
         updateValue(s, \.homeVideoPlaybackMode,
             readRaw(Self.homeVideoPlaybackModeKey, default: Self.defaultHomeVideoPlaybackMode), notifyObjectWillChange: n)
+        updateValue(s, \.nativePullRefreshSensitivity,
+            readRaw(Self.nativePullRefreshSensitivityKey, default: Self.defaultNativePullRefreshSensitivity),
+            notifyObjectWillChange: n)
         updateValue(s, \.homeRecommendFeedSourcePreference,
             readRaw(Self.homeRecommendFeedSourcePreferenceKey, default: Self.defaultHomeRecommendFeedSourcePreference),
             subject: s.homeRecommendFeedSourcePreferenceSubject, notifyObjectWillChange: n)

@@ -211,6 +211,7 @@ struct UploaderVideosSection: View {
                     Task { await viewModel.refreshActiveSubmissionCategory() }
                 }
                 .frame(maxWidth: .infinity)
+                .padding(.horizontal, metrics.feedHorizontalPadding)
                 .padding(.top, 48)
             } else {
                 EmptyStateView(
@@ -219,14 +220,17 @@ struct UploaderVideosSection: View {
                     message: "下拉刷新后再试。"
                 )
                 .frame(maxWidth: .infinity)
+                .padding(.horizontal, metrics.feedHorizontalPadding)
                 .padding(.top, 48)
             }
         } else {
+            let videoTriggerID = videos.count > 6 ? videos[videos.count - 6].id : videos.first?.id
+            let videoLastID = videos.last?.id
             LazyVGrid(columns: metrics.feedColumns, spacing: metrics.feedSpacing) {
                 ForEach(videos) { video in
                     VideoRouteLink(video) {
                         HomeFeedVideoCardLabel(
-                            metrics: metrics, display: VideoCardDisplayModel(video: video),
+                            metrics: metrics, display: viewModel.cachedVideoCardDisplayModel(for: video),
                             showsAuthorIdentity: false, usesGenericAuthorIcon: false)
                         .overlay(alignment: .topLeading) {
                             if video.isChargingExclusive {
@@ -248,7 +252,9 @@ struct UploaderVideosSection: View {
                     }.searchVideoContextMenu(
                         video: video, showsOwnerAction: false, showsWatchLaterAction: true,
                         onActionFeedback: onActionFeedback
-                    ).task { await viewModel.loadMoreActiveSubmissionIfNeeded(currentVideo: video) }
+                    ).uploaderLoadMoreSentinel(
+                        if: video.id == videoTriggerID || video.id == videoLastID, id: video.id
+                    ) { await viewModel.loadMoreActiveSubmissionIfNeeded(currentVideo: video) }
                 }
                 if loadingState.isLoading {
                     InlineLoadingStateView(title: "正在加载更多").padding(.vertical, 8).gridCellColumns(
@@ -275,20 +281,26 @@ struct UploaderVideosSection: View {
                     Task { await viewModel.refreshActiveSubmissionCategory() }
                 }
                 .frame(maxWidth: .infinity)
+                .padding(.horizontal, metrics.feedHorizontalPadding)
                 .padding(.top, 48)
             } else {
                 EmptyStateView(title: "暂无图文内容", systemImage: "doc.richtext", message: "这个 UP 主还没有发布图文。")
                     .frame(maxWidth: .infinity)
+                    .padding(.horizontal, metrics.feedHorizontalPadding)
                     .padding(.top, 48)
             }
         } else {
+            let opusTriggerID = items.count > 4 ? items[items.count - 4].id : items.first?.id
+            let opusLastID = items.last?.id
             LazyVStack(alignment: .leading, spacing: 12) {
                 ForEach(items) { item in
                     NavigationLink(value: item.articleRoute(owner: viewModel.currentOwnerSnapshot)) {
                         UploaderOpusCardRow(item: item)
                     }
                     .buttonStyle(.plain)
-                    .task { await viewModel.loadMoreOpusIfNeeded(currentOpus: item) }
+                    .uploaderLoadMoreSentinel(
+                        if: item.id == opusTriggerID || item.id == opusLastID, id: item.id
+                    ) { await viewModel.loadMoreOpusIfNeeded(currentOpus: item) }
                 }
                 if loadingState.isLoading {
                     InlineLoadingStateView(title: "正在加载更多图文").padding(.vertical, 8)
@@ -297,8 +309,20 @@ struct UploaderVideosSection: View {
                         .vertical, 14)
                 }
             }
-            .frame(maxWidth: AdaptiveLayoutPolicy.readingColumnMaxWidth, alignment: .leading)
             .padding(.horizontal, metrics.feedHorizontalPadding)
+            .adaptiveReadableWidth()
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder func uploaderLoadMoreSentinel<ID: Hashable>(
+        if isEnabled: Bool, id: ID, action: @escaping @MainActor () async -> Void
+    ) -> some View {
+        if isEnabled {
+            self.task(id: id) { await action() }
+        } else {
+            self
         }
     }
 }
@@ -534,7 +558,7 @@ struct UploaderSpaceBangumiGrid: View {
     }
     var body: some View {
         LazyVGrid(
-            columns: Array(repeating: GridItem(.flexible(minimum: 0), alignment: .top), count: columnCount),
+            columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 10, alignment: .top), count: columnCount),
             alignment: .leading, spacing: 14
         ) { ForEach(items, id: \.seasonID) { item in seasonCell(item).task { await loadMore?(item.seasonID) } } }
         .padding(14).background(
@@ -634,6 +658,7 @@ private struct UploaderFavoriteFolderList: View {
                     ).tint(.primary).foregroundStyle(.primary).accessibilityLabel("刷新")
                 }
             }.task { if model.state == .idle { await model.refresh() } }.refreshable { await model.refresh() }
+                .nativePullRefreshSensitivity()
     }
 }
 
@@ -659,16 +684,18 @@ private struct UploaderSpaceLibraryContent: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     let kind: UploaderSpaceLibraryKind
     @StateObject private var model: UploaderSpaceLibraryViewModel
-    @State private var containerWidth: CGFloat = 390
+    @State private var containerSize: CGSize = CGSize(width: 390, height: 900)
     @State private var trailingChromeClearance: CGFloat = 0
+    private var containerWidth: CGFloat { containerSize.width }
     init(owner: VideoOwner, kind: UploaderSpaceLibraryKind, api: BiliAPIClient) {
         self.kind = kind
         _model = StateObject(wrappedValue: UploaderSpaceLibraryViewModel(owner: owner, kind: kind, api: api))
     }
     private var effectiveHorizontalInset: CGFloat {
-        containerWidth > 0
+        containerSize.width > 0
             ? AdaptiveLayoutPolicy.horizontalInset(
-                for: containerWidth, horizontalSizeClass: horizontalSizeClass, adaptiveEnabled: true)
+                for: containerSize.width, horizontalSizeClass: horizontalSizeClass,
+                containerHeight: containerSize.height, adaptiveEnabled: true)
             : LibraryStore.standardPageHorizontalInset
     }
     var body: some View {
@@ -715,9 +742,12 @@ private struct UploaderSpaceLibraryContent: View {
                 await model.previewModel.loadFavoriteFolderPreviews(folderIDs: model.folders.map(\.folder.id))
             }
         }.onAdaptiveViewportChange(.content) { geometry in
-            if abs(geometry.safeSize.width - containerWidth) > 0.5 { containerWidth = geometry.safeSize.width }
-            if abs(geometry.trailingChromeClearance - trailingChromeClearance) > 0.5 { trailingChromeClearance = geometry.trailingChromeClearance }
-        }.nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).navigationTitle(kind.title)
+            let rounded = CGSize(width: geometry.safeSize.width, height: geometry.safeSize.height.rounded(.down))
+            if abs(rounded.width - containerSize.width) > 0.5 || abs(rounded.height - containerSize.height) > 0.5 {
+                containerSize = rounded
+            }
+            if abs(trailingChromeClearance - geometry.trailingChromeClearance) > 0.5 { trailingChromeClearance = geometry.trailingChromeClearance }
+        }.duoCoverFullWidthContainer().nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).navigationTitle(kind.title)
             .navigationBarTitleDisplayMode(.inline).toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -734,6 +764,7 @@ private struct UploaderSpaceLibraryContent: View {
                     ).tint(.primary).foregroundStyle(.primary).accessibilityLabel("刷新")
                 }
             }.task { if model.state == .idle { await model.refresh() } }.refreshable { await refresh() }
+                .nativePullRefreshSensitivity()
     }
     private func refresh() async {
         await model.refresh()

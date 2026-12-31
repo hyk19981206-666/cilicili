@@ -51,7 +51,7 @@ struct SearchView: View {
     }
     var body: some View {
         let showsFloatingTitle = isRootTabContent && (usesTabBarSearchIntegration || !isSearching)
-        let base = searchContent.rootFloatingFeedTitle(
+        let base = searchContent(tracksFloatingTitle: showsFloatingTitle).rootFloatingFeedTitle(
             AppTab.search.title, state: titleState, accessibilityID: "search.feed.title", isEnabled: showsFloatingTitle,
             hasAttachedTopSearchBar: !usesTabBarSearchIntegration
         ).toolbar {
@@ -85,12 +85,12 @@ struct SearchView: View {
             }
         }
     }
-    @ViewBuilder private var searchContent: some View {
+    @ViewBuilder private func searchContent(tracksFloatingTitle: Bool) -> some View {
         if let viewModel = holder.viewModel {
             SearchContentView(
                 viewModel: viewModel, showsHotSearches: hotSearchesObserver.currentValue(in: dependencies.libraryStore),
                 accessoryStore: accessoryStore,
-                titleState: titleState, onDismissKeyboard: { isSearchFocused.wrappedValue = false },
+                titleState: tracksFloatingTitle ? titleState : nil, onDismissKeyboard: { isSearchFocused.wrappedValue = false },
                 onFocusSearch: { isSearchFocused.wrappedValue = true })
         } else {
             SearchLoadingList().task { holder.configure(api: dependencies.api) }
@@ -127,7 +127,10 @@ struct SearchContentView: View {
             }
         }.overlay {
             if case .failed(let message) = viewModel.state, viewModel.results.isEmpty {
-                ErrorStateView(title: "搜索失败", message: message) { Task { await viewModel.search() } }
+                ErrorStateView(
+                    title: "搜索失败", message: message,
+                    horizontalMargin: AdaptiveLayoutPolicy.compactHorizontalInset
+                ) { Task { await viewModel.search() } }
             }
         }.task(id: viewModel.showsDiscovery) {
             accessoryStore.attach(viewModel)
@@ -288,6 +291,120 @@ struct SearchFilterToolbarMenu: View {
     }
 }
 
+struct SearchKeywordRoute: Hashable, Sendable {
+    let keyword: String
+    var scope: SearchScope = .video
+}
+
+struct SearchKeywordDestinationView: View {
+    let route: SearchKeywordRoute
+    @EnvironmentObject private var dependencies: AppDependencies
+    @StateObject private var holder = SearchViewModelHolder()
+    @StateObject private var accessoryStore = SearchBottomAccessoryStore()
+    @StateObject private var hotSearchesObserver = SearchHotSearchesObserver()
+    @State private var searchText: String
+    @State private var activeTitle: String
+    @State private var loadedRoute: SearchKeywordRoute?
+    @FocusState private var isSearchFocused: Bool
+
+    init(route: SearchKeywordRoute) {
+        self.route = route
+        let trimmed = route.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        _searchText = State(initialValue: trimmed)
+        _activeTitle = State(initialValue: trimmed.isEmpty ? "搜索" : trimmed)
+    }
+
+    var body: some View {
+        Group {
+            if let viewModel = holder.viewModel {
+                SearchContentView(
+                    viewModel: viewModel,
+                    showsHotSearches: hotSearchesObserver.currentValue(in: dependencies.libraryStore),
+                    accessoryStore: accessoryStore,
+                    onDismissKeyboard: { isSearchFocused = false },
+                    onFocusSearch: { isSearchFocused = true }
+                )
+            } else {
+                SearchLoadingList()
+            }
+        }
+        .environment(\.isRootTabContent, false)
+        .navigationTitle(activeTitle)
+        .navigationHistoryTitle(activeTitle)
+        .toolbarTitleDisplayMode(.inline)
+        .toolbarVisibility(.visible, for: .navigationBar)
+        .searchable(
+            text: queryBinding,
+            placement: .automatic,
+            prompt: holder.viewModel?.searchPrompt ?? "搜索"
+        )
+        .searchFocused($isSearchFocused)
+        .onSubmit(of: .search) { submitSearch() }
+        .onAppear { hotSearchesObserver.bind(dependencies.libraryStore) }
+        .onReceive(holder.queryUpdates) { query in
+            if searchText != query { searchText = query }
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                if activeTitle != "搜索" { activeTitle = "搜索" }
+            } else {
+                Task { @MainActor in
+                    guard let viewModel = holder.viewModel,
+                        viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
+                        !viewModel.showsDiscovery, !viewModel.showsSuggestions
+                    else { return }
+                    if activeTitle != trimmed { activeTitle = trimmed }
+                }
+            }
+        }
+        .bottomBarBackButton()
+        .task(id: route) { await loadInitialRouteIfNeeded() }
+    }
+
+    private var queryBinding: Binding<String> {
+        Binding(
+            get: { searchText },
+            set: { query in
+                searchText = query
+                if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, activeTitle != "搜索" {
+                    activeTitle = "搜索"
+                }
+                if holder.viewModel == nil, !query.isEmpty {
+                    holder.configure(api: dependencies.api)
+                }
+                guard let viewModel = holder.viewModel, viewModel.query != query else { return }
+                viewModel.query = query
+                viewModel.queryChanged()
+            })
+    }
+
+    private func loadInitialRouteIfNeeded() async {
+        guard loadedRoute != route else { return }
+        loadedRoute = route
+        hotSearchesObserver.bind(dependencies.libraryStore)
+        holder.configure(api: dependencies.api)
+        guard let viewModel = holder.viewModel else { return }
+        let trimmed = route.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        viewModel.selectedScope = route.scope
+        viewModel.selectedOrder = .comprehensive
+        guard !trimmed.isEmpty else { return }
+        searchText = trimmed
+        activeTitle = trimmed
+        viewModel.query = trimmed
+        await viewModel.search(trimmed, recordsHistory: false)
+    }
+
+    private func submitSearch() {
+        isSearchFocused = false
+        holder.configure(api: dependencies.api)
+        guard let viewModel = holder.viewModel else { return }
+        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return }
+        activeTitle = keyword
+        viewModel.query = keyword
+        Task { await viewModel.search(keyword) }
+    }
+}
+
 struct PgcSeasonPlaybackRouteView: View {
     let route: PgcSeasonRoute
     let onRequestClose: (() -> Void)?
@@ -349,7 +466,7 @@ struct PgcSeasonPlaybackRouteView: View {
                 }
             } else {
                 ProgressView()
-                Text(route.title).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                Text(route.title).font(.subheadline).foregroundStyle(.secondary).lineLimit(1).padding(.horizontal, 24)
             }
             if route.episodeID != nil {
                 Button {

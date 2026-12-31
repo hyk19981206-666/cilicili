@@ -159,17 +159,23 @@ struct VideoDetailActionCapsuleStripLayout: Equatable {
     }
 }
 
-struct VideoDetailCompactFourActionStripLayout {
+struct VideoDetailCompactFiveActionStripLayout {
     let contentWidth: CGFloat
     var rowHeight: CGFloat { VideoDetailActionStrip.Metrics.rowHeight }
-    var columnWidth: CGFloat { min(rowHeight, max(contentWidth / 4, 1)) }
-    var actionSpacing: CGFloat { max(contentWidth - columnWidth * 4, 0) / 3 }
-    var contentGroupWidth: CGFloat { columnWidth * 4 + actionSpacing * 3 }
+    var columnWidth: CGFloat { min(rowHeight, max(contentWidth / 5, 1)) }
+    var actionSpacing: CGFloat { max(contentWidth - columnWidth * 5, 0) / 4 }
+    var contentGroupWidth: CGFloat { columnWidth * 5 + actionSpacing * 4 }
 }
+
+typealias VideoDetailCompactFourActionStripLayout = VideoDetailCompactFiveActionStripLayout
 
 struct VideoDetailActionStripModel: Equatable {
     let owner: VideoOwner?
     var ownerFanCountText: String? = nil
+    var staffMembers: [VideoStaffMember] = []
+    var staffFollowingByMID: [Int: Bool] = [:]
+    var mutatingFollowMIDs: Set<Int> = []
+    var currentUserMID: Int? = nil
     var aid: Int? = nil
     var bvid: String? = nil
     let canFavorite: Bool
@@ -182,12 +188,34 @@ struct VideoDetailActionStripModel: Equatable {
     var likeCount: Int? = nil
     var totalCoinCount: Int? = nil
     var favoriteCount: Int? = nil
+    var shareCount: Int? = nil
+
+    var resolvedStaffMembers: [VideoStaffMember] {
+        VideoDetailCoAuthorStripPolicy.resolvedMembers(staff: staffMembers, primaryOwner: owner)
+    }
+
+    var isCoAuthored: Bool { resolvedStaffMembers.count >= 2 }
+
+    func isFollowing(mid: Int) -> Bool {
+        if let explicit = staffFollowingByMID[mid] { return explicit }
+        if owner?.mid == mid { return isFollowing }
+        return false
+    }
+
+    func isMutatingFollow(mid: Int) -> Bool {
+        if mutatingFollowMIDs.contains(mid) { return true }
+        return owner?.mid == mid && isMutatingFollow
+    }
 
     var displayOwnerFanSubtitle: String? {
         guard let raw = ownerFanCountText?.trimmingCharacters(in: .whitespacesAndNewlines),
             !raw.isEmpty, raw != "-", raw != "粉丝 -", raw != "粉丝-"
         else { return nil }
         return raw
+    }
+
+    var reservesOwnerFanSubtitleSpace: Bool {
+        isCoAuthored || (owner?.mid ?? 0) > 0 || displayOwnerFanSubtitle != nil
     }
 }
 
@@ -229,8 +257,7 @@ nonisolated enum VideoDetailActionStripPalette {
         if isSelected {
             return appTintColor.opacity(colorScheme == .dark ? 0.22 : 0.14)
         }
-        return Color(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0)
-            .opacity(colorScheme == .dark ? 0.24 : 0.12)
+        return Color(uiColor: .tertiarySystemFill)
     }
 
     static func glassTintColor(
@@ -289,10 +316,26 @@ extension View {
     }
 }
 
+private struct VideoDetailPlainGrayCircleButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(width: VideoDetailActionStrip.Metrics.rowHeight, height: VideoDetailActionStrip.Metrics.rowHeight)
+            .background(Color(uiColor: .tertiarySystemFill), in: Circle())
+            .opacity(configuration.isPressed ? 0.65 : 1)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
 extension View {
-    @ViewBuilder fileprivate func actionStripButtonAppearance(usesPlainStyle: Bool, tint: Color? = nil) -> some View {
+    @ViewBuilder fileprivate func actionStripButtonAppearance(
+        usesPlainStyle: Bool, isSelected: Bool = false, tint: Color? = nil
+    ) -> some View {
         if usesPlainStyle {
-            buttonStyle(.bordered).buttonBorderShape(.circle).controlSize(.regular).tint(tint ?? .secondary)
+            if isSelected {
+                buttonStyle(.bordered).buttonBorderShape(.circle).controlSize(.regular).tint(tint ?? .secondary)
+            } else {
+                buttonStyle(VideoDetailPlainGrayCircleButtonStyle()).tint(tint ?? .secondary)
+            }
         } else {
             buttonBorderShape(.circle).controlSize(.regular).biliGlassButtonStyle().tint(tint ?? .primary)
         }
@@ -364,9 +407,6 @@ struct VideoDetailMoreMenu: View {
     @State private var context: LibraryManagementContext?
     @State private var loadedIdentity: String?
     @State private var completedMessage: String?
-    private var copyableBVID: String? {
-        VideoDetailOverviewMetadataPolicy.copyableBVIDText(from: bvid ?? "")
-    }
     private var effectiveAdded: Bool? {
         if loadedIdentity == identity, let isAdded { return isAdded }
         guard sessionStore.isLoggedIn else { return nil }
@@ -403,15 +443,6 @@ struct VideoDetailMoreMenu: View {
                 } label: {
                     Label("复制链接", systemImage: "link")
                 }.disabled(shareURL == nil).accessibilityIdentifier("video.detail.more.copyLink")
-                if let copyableBVID {
-                    Button {
-                        UIPasteboard.general.string = copyableBVID
-                        completedMessage = "已复制 \(copyableBVID)"
-                        Haptics.success()
-                    } label: {
-                        Label("复制 BV 号", systemImage: "number")
-                    }.accessibilityIdentifier("video.detail.more.copyBVID")
-                }
                 if let shareURL {
                     ShareLink(item: shareURL, subject: Text(shareSubject), message: Text(shareMessage)) {
                         Label("分享", systemImage: "square.and.arrow.up")
@@ -530,7 +561,7 @@ private struct VideoDetailMoreMenuChromeModifier: ViewModifier {
             content.buttonStyle(.plain)
         } else {
             content.actionStripButtonAppearance(
-                usesPlainStyle: usesPlainStyle, tint: usesPlainStyle ? .secondary : .primary)
+                usesPlainStyle: usesPlainStyle, isSelected: false, tint: usesPlainStyle ? .secondary : .primary)
         }
     }
 }
@@ -549,14 +580,17 @@ struct VideoDetailActionStrip: View, Equatable {
     }
     let model: VideoDetailActionStripModel
     let onFollow: () -> Void
+    var onFollowMID: ((Int) -> Void)? = nil
     let onLike: () -> Void
     let onCoin: () -> Void
     let onFavorite: () -> Void
+    var onRepost: (() -> Void)? = nil
     var onTripleAction: (() -> Void)? = nil
     var onOpenDanmakuComposer: (() -> Void)? = nil
     var onNoticeMessage: ((String) -> Void)? = nil
     @State private var suppressNextLikeTap = false
     @EnvironmentObject private var dependencies: AppDependencies
+    @Environment(\.openVideoOwnerRouteAction) private var openVideoOwnerRoute
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.appThemeTintColor) private var appTintColor
@@ -566,6 +600,7 @@ struct VideoDetailActionStrip: View, Equatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.videoDetailActionButtonStyle) private var actionButtonStyle
     @Environment(\.showsVideoDetailActionCounts) private var showsActionCounts
+    @Environment(\.videoDetailStandardHorizontalInset) private var standardHorizontalInset
     @Environment(\.isDuoUnfoldedInnerDisplay) private var isDuoUnfoldedInnerDisplay
     static func == (lhs: VideoDetailActionStrip, rhs: VideoDetailActionStrip) -> Bool { lhs.model == rhs.model }
     var body: some View {
@@ -576,7 +611,8 @@ struct VideoDetailActionStrip: View, Equatable {
         let usesWideOwnerStrip = VideoDetailActionStripLayoutPolicy.usesWideOwnerCapsuleStrip(
             contentWidth: model.contentWidth, isDuoUnfoldedInnerDisplay: isDuoUnfoldedInnerDisplay)
         let layout = VideoDetailCompactFourActionStripLayout(contentWidth: model.contentWidth)
-        let hasOwner = (model.owner?.mid ?? 0) > 0
+        let hasOwner = (model.owner?.mid ?? 0) > 0 || model.isCoAuthored
+        let stacksWideOwnerAndActions = dynamicTypeSize.isAccessibilitySize || model.isCoAuthored
         Group {
             if usesWideOwnerStrip {
                 wideOwnerCapsuleStrip(usesPlain: usesPlain, showsCounts: effectiveShowsCounts)
@@ -603,12 +639,35 @@ struct VideoDetailActionStrip: View, Equatable {
         .frame(width: model.contentWidth, alignment: .leading)
         .frame(
             minHeight: layout.rowHeight,
-            maxHeight: (usesWideOwnerStrip && !dynamicTypeSize.isAccessibilitySize) ? layout.rowHeight : nil,
+            maxHeight: (usesWideOwnerStrip && !stacksWideOwnerAndActions) ? layout.rowHeight : nil,
             alignment: .leading
         )
     }
     @ViewBuilder private var compactCreatorIdentityRow: some View {
-        if let owner = model.owner, owner.mid > 0 {
+        let coAuthors = model.resolvedStaffMembers
+        if coAuthors.count >= 2 {
+            let horizontalBleed = PlaybackDetailContentMetrics.horizontalPadding(
+                for: standardHorizontalInset)
+            VideoDetailCoAuthorStripView(
+                members: coAuthors,
+                primaryOwnerMID: model.owner?.mid,
+                currentUserMID: model.currentUserMID,
+                style: .detail,
+                leadingBleedInset: horizontalBleed,
+                trailingBleedInset: horizontalBleed,
+                isFollowing: { model.isFollowing(mid: $0) },
+                isMutatingFollow: { model.isMutatingFollow(mid: $0) },
+                onFollowMID: { mid in
+                    if let onFollowMID {
+                        onFollowMID(mid)
+                    } else if model.owner?.mid == mid {
+                        onFollow()
+                    }
+                },
+                onOpenSpace: { owner in openVideoOwnerRoute?(owner) }
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let owner = model.owner, owner.mid > 0 {
             let isFollowing = model.isFollowing
             let profileView = VideoOwnerRouteLink(owner: owner) {
                 HStack(spacing: 10) {
@@ -637,6 +696,18 @@ struct VideoDetailActionStrip: View, Equatable {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
+                        } else if model.reservesOwnerFanSubtitleSpace {
+                            Text("粉丝 0")
+                                .font(.caption)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .hidden()
+                                .overlay(alignment: .leading) {
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .fill(Color(.tertiarySystemFill))
+                                        .frame(width: 54, height: 10)
+                                }
+                                .accessibilityHidden(true)
                         }
                     }
                 }
@@ -700,6 +771,7 @@ struct VideoDetailActionStrip: View, Equatable {
         let likeBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.likeCount) : nil
         let coinBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.totalCoinCount) : nil
         let favBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.favoriteCount) : nil
+        let shareBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.shareCount) : nil
         return HStack(spacing: layout.actionSpacing) {
             stripButton(
                 title: model.isLiked ? "已点赞" : "点赞",
@@ -746,6 +818,19 @@ struct VideoDetailActionStrip: View, Equatable {
                 interItemSpacing: layout.actionSpacing,
                 width: layout.columnWidth, height: layout.rowHeight, action: onFavorite
             ).accessibilityIdentifier("video.detail.favorite")
+            stripButton(
+                title: "转发",
+                icon: "arrow.2.squarepath",
+                badgeText: shareBadge,
+                isSelected: false,
+                foregroundStyle: iconForegroundStyle(false, usesPlain: usesPlain),
+                tint: iconTint(false, usesPlain: usesPlain),
+                disabled: (model.aid ?? 0) <= 0, usesPlain: usesPlain,
+                accessibilityValue: shareBadge ?? "",
+                interItemSpacing: layout.actionSpacing,
+                width: layout.columnWidth, height: layout.rowHeight,
+                action: { onRepost?() }
+            ).accessibilityIdentifier("video.detail.repost")
             VideoDetailMoreMenu(
                 api: dependencies.api, aid: model.aid, bvid: model.bvid, shareURL: model.shareURL,
                 shareSubject: model.shareSubject, shareMessage: model.shareMessage, usesPlainStyle: usesPlain,
@@ -759,6 +844,7 @@ struct VideoDetailActionStrip: View, Equatable {
         let likeBadge = VideoDetailActionCountFormatter.badgeText(for: model.likeCount)
         let coinBadge = VideoDetailActionCountFormatter.badgeText(for: model.totalCoinCount)
         let favBadge = VideoDetailActionCountFormatter.badgeText(for: model.favoriteCount)
+        let shareBadge = VideoDetailActionCountFormatter.badgeText(for: model.shareCount)
         return HStack(spacing: layout.actionSpacing) {
             badgeOverlaySlot(
                 badgeText: likeBadge, isSelected: model.isLiked, usesPlain: usesPlain,
@@ -769,6 +855,9 @@ struct VideoDetailActionStrip: View, Equatable {
             badgeOverlaySlot(
                 badgeText: favBadge, isSelected: model.isFavorited, usesPlain: usesPlain,
                 interItemSpacing: layout.actionSpacing, width: layout.columnWidth, height: layout.rowHeight)
+            badgeOverlaySlot(
+                badgeText: shareBadge, isSelected: false, usesPlain: usesPlain,
+                interItemSpacing: layout.actionSpacing, width: layout.columnWidth, height: layout.rowHeight)
             Color.clear.frame(width: layout.columnWidth, height: layout.rowHeight)
         }
         .frame(width: layout.contentGroupWidth, height: layout.rowHeight, alignment: .leading)
@@ -778,8 +867,11 @@ struct VideoDetailActionStrip: View, Equatable {
     @ViewBuilder private func wideOwnerCapsuleStrip(usesPlain: Bool, showsCounts: Bool) -> some View {
         let ownerSection = wideOwnerIdentityAndFollowControl
         let actionsGroup = wideCircularActionsGroup(usesPlain: usesPlain, showsCounts: showsCounts)
-        if dynamicTypeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: 10) {
+        if dynamicTypeSize.isAccessibilitySize || model.isCoAuthored {
+            VStack(
+                alignment: .leading,
+                spacing: model.isCoAuthored ? VideoDetailSummarySpacingPolicy.compactOwnerToActions : 10
+            ) {
                 ownerSection
                 ScrollView(.horizontal, showsIndicators: false) {
                     actionsGroup
@@ -796,7 +888,30 @@ struct VideoDetailActionStrip: View, Equatable {
         }
     }
     @ViewBuilder private var wideOwnerIdentityAndFollowControl: some View {
-        if let owner = model.owner, owner.mid > 0 {
+        let coAuthors = model.resolvedStaffMembers
+        if coAuthors.count >= 2 {
+            let horizontalBleed = PlaybackDetailContentMetrics.horizontalPadding(
+                for: standardHorizontalInset)
+            VideoDetailCoAuthorStripView(
+                members: coAuthors,
+                primaryOwnerMID: model.owner?.mid,
+                currentUserMID: model.currentUserMID,
+                style: .detail,
+                leadingBleedInset: horizontalBleed,
+                trailingBleedInset: horizontalBleed,
+                isFollowing: { model.isFollowing(mid: $0) },
+                isMutatingFollow: { model.isMutatingFollow(mid: $0) },
+                onFollowMID: { mid in
+                    if let onFollowMID {
+                        onFollowMID(mid)
+                    } else if model.owner?.mid == mid {
+                        onFollow()
+                    }
+                },
+                onOpenSpace: { owner in openVideoOwnerRoute?(owner) }
+            )
+            .layoutPriority(0)
+        } else if let owner = model.owner, owner.mid > 0 {
             let isFollowing = model.isFollowing
             HStack(spacing: 12) {
                 VideoOwnerRouteLink(owner: owner) {
@@ -872,6 +987,7 @@ struct VideoDetailActionStrip: View, Equatable {
         let likeBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.likeCount) : nil
         let coinBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.totalCoinCount) : nil
         let favBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.favoriteCount) : nil
+        let shareBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.shareCount) : nil
         let row = HStack(spacing: actionSpacing) {
             if let onOpenDanmakuComposer {
                 Button(action: onOpenDanmakuComposer) {
@@ -880,7 +996,8 @@ struct VideoDetailActionStrip: View, Equatable {
                         .foregroundStyle(usesPlain ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
                         .frame(width: Metrics.actionLabelSide, height: Metrics.actionLabelSide)
                 }
-                .actionStripButtonAppearance(usesPlainStyle: usesPlain, tint: usesPlain ? .secondary : .primary)
+                .actionStripButtonAppearance(
+                    usesPlainStyle: usesPlain, isSelected: false, tint: usesPlain ? .secondary : .primary)
                 .contentShape(Rectangle())
                 .frame(width: buttonSide, height: buttonSide)
                 .accessibilityLabel("发弹幕")
@@ -939,6 +1056,22 @@ struct VideoDetailActionStrip: View, Equatable {
                 action: onFavorite
             )
             .accessibilityIdentifier("video.detail.favorite")
+            stripButton(
+                title: "转发",
+                icon: "arrow.2.squarepath",
+                badgeText: usesPlain ? shareBadge : nil,
+                isSelected: false,
+                foregroundStyle: iconForegroundStyle(false, usesPlain: usesPlain),
+                tint: iconTint(false, usesPlain: usesPlain),
+                disabled: (model.aid ?? 0) <= 0,
+                usesPlain: usesPlain,
+                accessibilityValue: shareBadge ?? "",
+                interItemSpacing: actionSpacing,
+                width: buttonSide,
+                height: buttonSide,
+                action: { onRepost?() }
+            )
+            .accessibilityIdentifier("video.detail.repost")
             VideoDetailMoreMenu(
                 api: dependencies.api, aid: model.aid, bvid: model.bvid, shareURL: model.shareURL,
                 shareSubject: model.shareSubject, shareMessage: model.shareMessage,
@@ -968,6 +1101,9 @@ struct VideoDetailActionStrip: View, Equatable {
                                 interItemSpacing: actionSpacing, width: buttonSide, height: buttonSide)
                             badgeOverlaySlot(
                                 badgeText: favBadge, isSelected: model.isFavorited, usesPlain: false,
+                                interItemSpacing: actionSpacing, width: buttonSide, height: buttonSide)
+                            badgeOverlaySlot(
+                                badgeText: shareBadge, isSelected: false, usesPlain: false,
                                 interItemSpacing: actionSpacing, width: buttonSide, height: buttonSide)
                             Color.clear.frame(width: buttonSide, height: buttonSide)
                         }
@@ -1001,6 +1137,7 @@ struct VideoDetailActionStrip: View, Equatable {
         let likeBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.likeCount) : nil
         let coinBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.totalCoinCount) : nil
         let favBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.favoriteCount) : nil
+        let shareBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.shareCount) : nil
         return HStack(spacing: layout.actionSpacing) {
             Group {
                 avatarSlot(side: layout.avatarImageSide)
@@ -1051,6 +1188,19 @@ struct VideoDetailActionStrip: View, Equatable {
                 interItemSpacing: layout.actionSpacing,
                 width: layout.columnWidth, height: layout.rowHeight, action: onFavorite
             ).accessibilityIdentifier("video.detail.favorite")
+            stripButton(
+                title: "转发",
+                icon: "arrow.2.squarepath",
+                badgeText: shareBadge,
+                isSelected: false,
+                foregroundStyle: iconForegroundStyle(false, usesPlain: usesPlain),
+                tint: iconTint(false, usesPlain: usesPlain),
+                disabled: (model.aid ?? 0) <= 0, usesPlain: usesPlain,
+                accessibilityValue: shareBadge ?? "",
+                interItemSpacing: layout.actionSpacing,
+                width: layout.columnWidth, height: layout.rowHeight,
+                action: { onRepost?() }
+            ).accessibilityIdentifier("video.detail.repost")
             VideoDetailMoreMenu(
                 api: dependencies.api, aid: model.aid, bvid: model.bvid, shareURL: model.shareURL,
                 shareSubject: model.shareSubject, shareMessage: model.shareMessage, usesPlainStyle: usesPlain,
@@ -1125,7 +1275,7 @@ struct VideoDetailActionStrip: View, Equatable {
             actionStripIconLabel(systemImage: icon, foregroundStyle: foregroundStyle)
                 .biliBounceSymbolEffect(value: isSelected, reduceMotion: reduceMotion)
         }
-        .actionStripButtonAppearance(usesPlainStyle: usesPlain, tint: tint).contentShape(
+        .actionStripButtonAppearance(usesPlainStyle: usesPlain, isSelected: isSelected, tint: tint).contentShape(
             Rectangle()
         ).disabled(disabled).allowsHitTesting(!blocksTouches).opacity(disabled ? 0.52 : 1)
         .accessibilityLabel(title)
@@ -1291,9 +1441,11 @@ private struct VideoDetailTripleLongPressModifier: ViewModifier {
 
 @MainActor struct VideoDetailActionStripHandlers {
     let onFollow: () -> Void
+    let onFollowMID: (Int) -> Void
     let onLike: () -> Void
     let onCoin: () -> Void
     let onFavorite: () -> Void
+    let onRepost: (() -> Void)?
     let onTripleAction: () -> Void
     let onOpenDanmakuComposer: (() -> Void)?
     let onRetryPlayURL: () -> Void
@@ -1301,11 +1453,13 @@ private struct VideoDetailTripleLongPressModifier: ViewModifier {
 
     static func make(
         onToggleFollow: @escaping () async -> Bool,
+        onToggleFollowMID: ((Int) async -> Bool)? = nil,
         onToggleLike: @escaping () async -> Bool,
         onPerformTriple: @escaping () async -> Bool,
         onRetryPlayURL: @escaping () async -> Void,
         onShowFavoriteFolders: @escaping () -> Void,
         onShowCoinPicker: @escaping () -> Void,
+        onShowRepost: (() -> Void)? = nil,
         onOpenDanmakuComposer: (() -> Void)? = nil,
         onNoticeMessage: @escaping (String) -> Void,
         lightHaptic: @escaping @MainActor () -> Void = Haptics.light,
@@ -1316,6 +1470,18 @@ private struct VideoDetailTripleLongPressModifier: ViewModifier {
             onFollow: {
                 lightHaptic()
                 Task { if await onToggleFollow() { successHaptic() } }
+            },
+            onFollowMID: { mid in
+                lightHaptic()
+                Task {
+                    let succeeded: Bool
+                    if let onToggleFollowMID {
+                        succeeded = await onToggleFollowMID(mid)
+                    } else {
+                        succeeded = await onToggleFollow()
+                    }
+                    if succeeded { successHaptic() }
+                }
             },
             onLike: {
                 lightHaptic()
@@ -1328,6 +1494,12 @@ private struct VideoDetailTripleLongPressModifier: ViewModifier {
             onFavorite: {
                 lightHaptic()
                 onShowFavoriteFolders()
+            },
+            onRepost: onShowRepost.map { handler in
+                {
+                    lightHaptic()
+                    handler()
+                }
             },
             onTripleAction: {
                 mediumHaptic()
@@ -1349,11 +1521,13 @@ private struct VideoDetailTripleLongPressModifier: ViewModifier {
     ) -> Self {
         make(
             onToggleFollow: { [weak viewModel] in await viewModel?.toggleFollow() == true },
+            onToggleFollowMID: { [weak viewModel] mid in await viewModel?.toggleFollow(mid: mid) == true },
             onToggleLike: { [weak viewModel] in await viewModel?.toggleLike() == true },
             onPerformTriple: { [weak viewModel] in await viewModel?.performTripleAction() == true },
             onRetryPlayURL: { [weak viewModel] in await viewModel?.retryPlayURL() },
             onShowFavoriteFolders: onShowFavoriteFolders,
             onShowCoinPicker: onShowCoinPicker,
+            onShowRepost: { [weak viewModel] in viewModel?.presentRepostComposer() },
             onOpenDanmakuComposer: onOpenDanmakuComposer,
             onNoticeMessage: { [weak viewModel] message in viewModel?.interactionMessage = message }
         )
@@ -1366,9 +1540,11 @@ struct VideoDetailActionStripContainer: View {
     let contentWidth: CGFloat
     var aid: Int? = nil
     let onFollow: () -> Void
+    var onFollowMID: ((Int) -> Void)? = nil
     let onLike: () -> Void
     let onCoin: () -> Void
     let onFavorite: () -> Void
+    var onRepost: (() -> Void)? = nil
     var onTripleAction: (() -> Void)? = nil
     var onOpenDanmakuComposer: (() -> Void)? = nil
     var onNoticeMessage: ((String) -> Void)? = nil
@@ -1377,7 +1553,12 @@ struct VideoDetailActionStripContainer: View {
         let owner = descriptionStore.owner.flatMap { $0.mid > 0 ? $0 : nil }
         let mutating = store.isMutatingInteraction
         let model = VideoDetailActionStripModel(
-            owner: owner, ownerFanCountText: descriptionStore.fanCountText, aid: aid, bvid: descriptionStore.bvidText,
+            owner: owner, ownerFanCountText: descriptionStore.fanCountText,
+            staffMembers: descriptionStore.staffMembers,
+            staffFollowingByMID: interaction.staffFollowingByMID,
+            mutatingFollowMIDs: store.mutatingFollowMIDs,
+            currentUserMID: descriptionStore.currentUserMID,
+            aid: aid, bvid: descriptionStore.bvidText,
             canFavorite: descriptionStore.canFavorite,
             shareURL: descriptionStore.shareURL, shareSubject: descriptionStore.shareSubject,
             shareMessage: descriptionStore.shareMessage, contentWidth: contentWidth,
@@ -1385,12 +1566,13 @@ struct VideoDetailActionStripContainer: View {
             isCoined: interaction.isCoined, isFavorited: interaction.isFavorited, coinCount: interaction.coinCount,
             isMutatingLike: mutating, isMutatingCoin: mutating, isMutatingFavorite: mutating,
             isMutatingFollow: mutating, likeCount: descriptionStore.likeCount,
-            totalCoinCount: descriptionStore.coinCount, favoriteCount: descriptionStore.favoriteCount
+            totalCoinCount: descriptionStore.coinCount, favoriteCount: descriptionStore.favoriteCount,
+            shareCount: descriptionStore.shareCount
         )
         VideoDetailActionStrip(
-            model: model, onFollow: onFollow, onLike: onLike, onCoin: onCoin, onFavorite: onFavorite,
-            onTripleAction: onTripleAction, onOpenDanmakuComposer: onOpenDanmakuComposer,
-            onNoticeMessage: onNoticeMessage
+            model: model, onFollow: onFollow, onFollowMID: onFollowMID, onLike: onLike, onCoin: onCoin,
+            onFavorite: onFavorite, onRepost: onRepost, onTripleAction: onTripleAction,
+            onOpenDanmakuComposer: onOpenDanmakuComposer, onNoticeMessage: onNoticeMessage
         )
             .equatable()
     }
@@ -1401,11 +1583,14 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
     var bvidText = ""
     var titleText = ""
     var owner: VideoOwner?
+    var staffMembers: [VideoStaffMember] = []
+    var currentUserMID: Int?
     var viewCountText = "-"
     var danmakuCountText = "-"
     var likeCount: Int?
     var coinCount: Int?
     var favoriteCount: Int?
+    var shareCount: Int?
     var fanCountText = "粉丝 -"
     var publishDateText = "-"
     var publishDateSubtitleText: String?
@@ -1414,6 +1599,8 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
     var canFavorite = false
     var isChargingExclusive = false
     var contentNoticeText: String?
+    var tags: [VideoTag] = []
+    var showsTags = LibraryStore.defaultShowsVideoDetailTags
     var shareURL: URL?
     var shareSubject = ""
     var shareMessage = "来自哔哩哔哩的视频"
@@ -1428,11 +1615,14 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
         bvidText = VideoDetailOverviewMetadataPolicy.copyableBVIDText(from: bvid) ?? ""
         titleText = detail.title
         owner = detail.owner
+        staffMembers = detail.effectiveStaffMembers
+        currentUserMID = viewModel.sessionStore.user?.mid ?? viewModel.sessionStore.mainAccountMID
         viewCountText = BiliFormatters.compactCount(detail.stat?.view)
         danmakuCountText = BiliFormatters.compactCount(detail.stat?.danmaku)
         likeCount = detail.stat?.like
         coinCount = detail.stat?.coin
         favoriteCount = detail.stat?.favorite
+        shareCount = detail.stat?.share
         fanCountText = viewModel.uploaderFanCountText
         publishDateText = viewModel.detailDisplayMetrics.publishDateText
         publishDateSubtitleText = viewModel.detailDisplayMetrics.publishDateSubtitleText
@@ -1442,6 +1632,8 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
         canFavorite = viewModel.detailDisplayMetrics.canFavorite
         isChargingExclusive = detail.isChargingExclusive
         contentNoticeText = detail.contentNotice
+        tags = viewModel.videoTags
+        showsTags = viewModel.libraryStore.showsVideoDetailTags
         shareURL = bvid.isEmpty ? nil : URL(string: "https://www.bilibili.com/video/\(bvid)")
         shareSubject = trimmedTitle
         shareMessage = trimmedTitle.isEmpty ? "来自哔哩哔哩的视频" : trimmedTitle
@@ -1457,11 +1649,14 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
     var bvidText: String { snapshot.bvidText }
     var titleText: String { snapshot.titleText }
     var owner: VideoOwner? { snapshot.owner }
+    var staffMembers: [VideoStaffMember] { snapshot.staffMembers }
+    var currentUserMID: Int? { snapshot.currentUserMID }
     var viewCountText: String { snapshot.viewCountText }
     var danmakuCountText: String { snapshot.danmakuCountText }
     var likeCount: Int? { snapshot.likeCount }
     var coinCount: Int? { snapshot.coinCount }
     var favoriteCount: Int? { snapshot.favoriteCount }
+    var shareCount: Int? { snapshot.shareCount }
     var fanCountText: String { snapshot.fanCountText }
     var publishDateText: String { snapshot.publishDateText }
     var publishDateSubtitleText: String? { snapshot.publishDateSubtitleText }
@@ -1475,6 +1670,8 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
     var isFollowing: Bool { snapshot.isFollowing }
     var isMutatingInteraction: Bool { snapshot.isMutatingInteraction }
     var contentNoticeText: String? { snapshot.contentNoticeText }
+    var tags: [VideoTag] { snapshot.tags }
+    var showsTags: Bool { snapshot.showsTags }
     func update(_ next: VideoDetailDescriptionRenderSnapshot) {
         if let next = deferredSnapshot.submit(next, current: snapshot, isEquivalent: ==) { snapshot = next }
     }
@@ -1495,17 +1692,20 @@ nonisolated enum VideoDetailOverviewMetadataPolicy {
 
 struct VideoDetailInfoPresentation {
     let titleText, descriptionText: String
+    let copyableBVID: String?
     let hasDescriptionContent: Bool
     let ownerName: String?
     let isChargingExclusive: Bool
+    let visibleTags: [VideoTag]
     let detailMetadataText, metadataText: String
     var hasExpandedContent: Bool {
-        hasDescriptionContent || isChargingExclusive
+        copyableBVID != nil || hasDescriptionContent || isChargingExclusive || !visibleTags.isEmpty
     }
-    init(store: VideoDetailDescriptionRenderStore, isExpanded: Bool) {
+    init(store: VideoDetailDescriptionRenderStore, isExpanded: Bool, showsTags: Bool? = nil) {
         _ = isExpanded
         titleText = store.titleText.isEmpty ? "视频详情" : store.titleText
         descriptionText = store.descriptionText
+        copyableBVID = VideoDetailOverviewMetadataPolicy.copyableBVIDText(from: store.bvidText)
         let trimmed = descriptionText.trimmingCharacters(in: .whitespacesAndNewlines)
         let placeholders = CharacterSet(charactersIn: "-—–")
         hasDescriptionContent =
@@ -1514,6 +1714,8 @@ struct VideoDetailInfoPresentation {
         let name = store.owner?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         ownerName = name.isEmpty ? nil : name
         isChargingExclusive = store.isChargingExclusive
+        let effectiveShowsTags = showsTags ?? store.showsTags
+        visibleTags = effectiveShowsTags ? store.tags : []
         var parts = [String]()
         if store.viewCountText != "-" { parts.append("\(store.viewCountText)观看") }
         if store.danmakuCountText != "-" && store.danmakuCountText != "0" {
@@ -1573,7 +1775,9 @@ struct VideoDetailResolvedInfoContent: View {
     var allowsCollapse = true
     var hidesOwnerInMetadata = false
     var omitsExpandedContent = false
+    var showsTags: Bool? = nil
     var contentWidth: CGFloat? = nil
+    var onToast: ((String) -> Void)? = nil
     private var effectiveIsExpanded: Bool { !allowsCollapse || isExpanded }
     static func canToggleExpansion(
         allowsCollapse: Bool,
@@ -1597,7 +1801,8 @@ struct VideoDetailResolvedInfoContent: View {
             allowsCollapse: allowsCollapse, presentation: presentation, titleExceedsCollapsedLimit: exceeds)
     }
     var body: some View {
-        let presentation = VideoDetailInfoPresentation(store: store, isExpanded: effectiveIsExpanded)
+        let presentation = VideoDetailInfoPresentation(
+            store: store, isExpanded: effectiveIsExpanded, showsTags: showsTags)
         VStack(alignment: .leading, spacing: 6) {
             disclosureHeader(presentation: presentation)
                 .commentCopyContextMenu(text: store.titleText, title: "复制标题")
@@ -1658,37 +1863,7 @@ struct VideoDetailResolvedInfoContent: View {
         }
     }
     @ViewBuilder private func expandedDetailContent(presentation: VideoDetailInfoPresentation) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if presentation.isChargingExclusive {
-                supplementaryChip(text: "充电专属", systemImage: "bolt.fill")
-            }
-            if presentation.hasDescriptionContent {
-                BiliLinkedText(
-                    presentation.descriptionText,
-                    font: AppTypography.Role.videoDetailBody.uiFont(
-                        contentSizeCategory: dynamicTypeSize.uiContentSizeCategory),
-                    textColor: CommentPalette.authorName, lineSpacing: 3.5
-                )
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .commentCopyContextMenu(text: presentation.descriptionText, title: "复制简介")
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-    private func supplementaryChip(text: String, systemImage: String, tint: Color? = nil) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: systemImage)
-                .font(.caption2.weight(.semibold))
-                .accessibilityHidden(true)
-            Text(text)
-                .font(.caption)
-                .monospacedDigit()
-        }
-        .foregroundStyle(tint ?? CommentPalette.secondaryMeta)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background((tint?.opacity(0.12) ?? Color(uiColor: .secondarySystemFill).opacity(0.65)), in: Capsule())
+        VideoDetailExpandedDetailContent(presentation: presentation, onToast: onToast)
     }
     private func metadataText(presentation: VideoDetailInfoPresentation) -> Text {
         if !hidesOwnerInMetadata, let ownerName = presentation.ownerName, !ownerName.isEmpty {
@@ -1704,45 +1879,263 @@ struct VideoDetailResolvedInfoContent: View {
     }
 }
 
-struct VideoDetailExpandedDescriptionBlock: View {
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ObservedObject var store: VideoDetailDescriptionRenderStore
-    var topSpacing: CGFloat = 0
+private struct VideoDetailBVIDCopyChip: View {
+    let bvid: String
+    var onToast: ((String) -> Void)? = nil
+
+    private func copyBVID() {
+        UIPasteboard.general.string = bvid
+        Haptics.success()
+        let message = "已复制 \(bvid)"
+        if let onToast {
+            onToast(message)
+        } else {
+            UIAccessibility.post(notification: .announcement, argument: message)
+        }
+    }
+
     var body: some View {
-        if store.hasResolvedDetailMetadata {
-            let presentation = VideoDetailInfoPresentation(store: store, isExpanded: true)
-            if presentation.hasExpandedContent {
-                VStack(alignment: .leading, spacing: 8) {
-                    if presentation.isChargingExclusive {
-                        HStack(spacing: 4) {
-                            Image(systemName: "bolt.fill")
-                                .font(.caption2.weight(.semibold))
-                                .accessibilityHidden(true)
-                            Text("充电专属")
-                                .font(.caption)
-                                .monospacedDigit()
-                        }
-                        .foregroundStyle(CommentPalette.secondaryMeta)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(Color(uiColor: .secondarySystemFill).opacity(0.65), in: Capsule())
-                    }
-                    if presentation.hasDescriptionContent {
-                        BiliLinkedText(
-                            presentation.descriptionText,
-                            font: AppTypography.Role.videoDetailBody.uiFont(
-                                contentSizeCategory: dynamicTypeSize.uiContentSizeCategory),
-                            textColor: CommentPalette.authorName, lineSpacing: 3.5
-                        )
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .commentCopyContextMenu(text: presentation.descriptionText, title: "复制简介")
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, topSpacing)
+        Button(action: copyBVID) {
+            HStack(spacing: VideoDetailTagsFlowLayoutCalculator.iconSpacing) {
+                Image(systemName: "doc.on.doc")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(CommentPalette.secondaryMeta)
+                    .accessibilityHidden(true)
+                Text(bvid)
+                    .appTypography(.commentMeta, fallback: .caption)
+                    .monospacedDigit()
+                    .foregroundStyle(CommentPalette.secondaryMeta)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .padding(.horizontal, VideoDetailTagsFlowLayoutCalculator.horizontalPadding)
+            .padding(.vertical, VideoDetailTagsFlowLayoutCalculator.verticalPadding)
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(VideoDetailTagChipButtonStyle())
+        .contextMenu {
+            Button(action: copyBVID) {
+                Label("复制 BV 号", systemImage: "doc.on.doc")
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("video.detail.intro.copyBVID")
+        .accessibilityLabel("复制 BV 号，\(bvid)")
+        .accessibilityHint("轻点复制 BV 号")
+    }
+}
+
+private struct VideoDetailExpandedDetailContent: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let presentation: VideoDetailInfoPresentation
+    var onToast: ((String) -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: VideoDetailExpandedContentLayoutCalculator.chipDescriptionSpacing) {
+            if presentation.isChargingExclusive {
+                HStack(spacing: 4) {
+                    Image(systemName: "bolt.fill")
+                        .font(.caption2.weight(.semibold))
+                        .accessibilityHidden(true)
+                    Text("充电专属")
+                        .font(.caption)
+                        .monospacedDigit()
+                }
+                .foregroundStyle(CommentPalette.secondaryMeta)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Color(uiColor: .secondarySystemFill).opacity(0.65), in: Capsule(style: .continuous))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if presentation.hasDescriptionContent {
+                BiliLinkedText(
+                    presentation.descriptionText,
+                    font: AppTypography.Role.videoDetailBody.uiFont(
+                        contentSizeCategory: dynamicTypeSize.uiContentSizeCategory),
+                    textColor: CommentPalette.authorName, lineSpacing: 3.5
+                )
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .commentCopyContextMenu(text: presentation.descriptionText, title: "复制简介")
+            }
+            if presentation.copyableBVID != nil || !presentation.visibleTags.isEmpty {
+                VideoDetailTagsFlowView(
+                    tags: presentation.visibleTags,
+                    onToast: onToast,
+                    bvidText: presentation.copyableBVID)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct VideoDetailExpandedDescriptionBlock: View {
+    @ObservedObject var store: VideoDetailDescriptionRenderStore
+    var showsTags: Bool? = nil
+    var topSpacing: CGFloat = 0
+    var onToast: ((String) -> Void)? = nil
+    var body: some View {
+        if store.hasResolvedDetailMetadata {
+            let presentation = VideoDetailInfoPresentation(store: store, isExpanded: true, showsTags: showsTags)
+            if presentation.hasExpandedContent {
+                VideoDetailExpandedDetailContent(presentation: presentation, onToast: onToast)
+                    .padding(.top, topSpacing)
+            }
+        }
+    }
+}
+
+struct VideoTagsFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 8
+    var verticalSpacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width.map { max($0, 1) } ?? .greatestFiniteMagnitude
+        var cursorX: CGFloat = 0
+        var cursorY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var maxRowWidth: CGFloat = 0
+        var hasItem = false
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            let clampedWidth = min(size.width, maxWidth)
+            if hasItem, cursorX > 0, cursorX + clampedWidth > maxWidth {
+                maxRowWidth = max(maxRowWidth, cursorX - horizontalSpacing)
+                cursorX = 0
+                cursorY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            hasItem = true
+            cursorX += clampedWidth + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        guard hasItem else { return .zero }
+        maxRowWidth = max(maxRowWidth, cursorX - horizontalSpacing)
+        let resolvedWidth = proposal.width ?? maxRowWidth
+        return CGSize(width: resolvedWidth, height: cursorY + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = max(bounds.width, 1)
+        var cursorX = bounds.minX
+        var cursorY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            let clampedWidth = min(size.width, maxWidth)
+            if cursorX > bounds.minX, cursorX + clampedWidth > bounds.maxX {
+                cursorX = bounds.minX
+                cursorY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: cursorX, y: cursorY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: clampedWidth, height: size.height))
+            cursorX += clampedWidth + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+private struct VideoDetailTagChipButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                Color(uiColor: configuration.isPressed ? .secondarySystemFill : .tertiarySystemFill),
+                in: Capsule(style: .continuous))
+    }
+}
+
+struct VideoDetailTagsFlowView: View {
+    @Environment(\.appThemeTintColor) private var appTintColor
+    @Environment(\.openSearchKeywordAction) private var openSearchKeyword
+    @Environment(\.openAppURLAction) private var openAppURL
+    let tags: [VideoTag]
+    var onToast: ((String) -> Void)? = nil
+    var bvidText: String? = nil
+
+    var body: some View {
+        let normalizedBVID = bvidText.flatMap { VideoDetailOverviewMetadataPolicy.copyableBVIDText(from: $0) }
+        if normalizedBVID != nil || !tags.isEmpty {
+            VideoTagsFlowLayout(
+                horizontalSpacing: VideoDetailTagsFlowLayoutCalculator.horizontalSpacing,
+                verticalSpacing: VideoDetailTagsFlowLayoutCalculator.verticalSpacing
+            ) {
+                if let normalizedBVID {
+                    VideoDetailBVIDCopyChip(bvid: normalizedBVID, onToast: onToast)
+                }
+                ForEach(tags) { tag in
+                    chipButton(for: tag)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("video.detail.tags")
+        }
+    }
+
+    private func chipButton(for tag: VideoTag) -> some View {
+        let iconName = VideoDetailTagsFlowLayoutCalculator.iconSystemName(for: tag)
+        let primaryAction = VideoDetailTagsFlowLayoutCalculator.resolvedPrimaryAction(for: tag)
+        return Button {
+            Haptics.light()
+            if let primaryAction {
+                openAppURL?(primaryAction.url)
+            } else {
+                openSearchKeyword?(tag.copyableTitle)
+            }
+        } label: {
+            HStack(spacing: VideoDetailTagsFlowLayoutCalculator.iconSpacing) {
+                if let iconName {
+                    Image(systemName: iconName)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appTintColor)
+                        .accessibilityHidden(true)
+                }
+                Text(tag.displayTitle)
+                    .appTypography(.commentMeta, fallback: .caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .padding(.horizontal, VideoDetailTagsFlowLayoutCalculator.horizontalPadding)
+            .padding(.vertical, VideoDetailTagsFlowLayoutCalculator.verticalPadding)
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(VideoDetailTagChipButtonStyle())
+        .contextMenu {
+            Button {
+                UIPasteboard.general.string = tag.copyableTitle
+                Haptics.success()
+                if let onToast {
+                    onToast("已复制「\(tag.copyableTitle)」")
+                } else {
+                    UIAccessibility.post(notification: .announcement, argument: "已复制标签名")
+                }
+            } label: {
+                Label("复制标签名", systemImage: "doc.on.doc")
+            }
+            Button {
+                openSearchKeyword?(tag.copyableTitle)
+            } label: {
+                Label("搜索此标签", systemImage: "magnifyingglass")
+            }
+            if let primaryAction {
+                Button {
+                    openAppURL?(primaryAction.url)
+                } label: {
+                    Label(primaryAction.menuTitle, systemImage: primaryAction.menuSystemImage)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(VideoDetailTagsFlowLayoutCalculator.accessibilityLabel(for: tag))
+        .accessibilityHint(VideoDetailTagsFlowLayoutCalculator.accessibilityHint(for: tag))
     }
 }
 
@@ -1751,20 +2144,26 @@ struct VideoDetailInfoBlock: View {
     let defaultExpanded: Bool
     var hidesOwnerInMetadata = false
     var omitsExpandedContent = false
+    var showsTags: Bool? = nil
     var contentWidth: CGFloat? = nil
+    var onToast: ((String) -> Void)? = nil
     @State private var isExpanded: Bool
     init(
         store: VideoDetailDescriptionRenderStore,
         defaultExpanded: Bool = LibraryStore.defaultVideoDetailDefaultExpandDescriptionEnabled,
         hidesOwnerInMetadata: Bool = false,
         omitsExpandedContent: Bool = false,
-        contentWidth: CGFloat? = nil
+        showsTags: Bool? = nil,
+        contentWidth: CGFloat? = nil,
+        onToast: ((String) -> Void)? = nil
     ) {
         self.store = store
         self.defaultExpanded = defaultExpanded
         self.hidesOwnerInMetadata = hidesOwnerInMetadata
         self.omitsExpandedContent = omitsExpandedContent
+        self.showsTags = showsTags
         self.contentWidth = contentWidth
+        self.onToast = onToast
         _isExpanded = State(initialValue: defaultExpanded)
     }
     var body: some View {
@@ -1773,7 +2172,8 @@ struct VideoDetailInfoBlock: View {
                 VideoDetailResolvedInfoContent(
                     store: store, isExpanded: defaultExpanded ? .constant(true) : $isExpanded,
                     allowsCollapse: !defaultExpanded, hidesOwnerInMetadata: hidesOwnerInMetadata,
-                    omitsExpandedContent: omitsExpandedContent, contentWidth: contentWidth)
+                    omitsExpandedContent: omitsExpandedContent, showsTags: showsTags, contentWidth: contentWidth,
+                    onToast: onToast)
             } else {
                 VideoDetailInfoLoadingPlaceholder(titleText: store.titleText, isExpanded: defaultExpanded)
             }
@@ -1826,20 +2226,26 @@ struct VideoDetailHistoryBackMenu: View {
         if controller.entries.isEmpty {
             Button(action: performBack) { iconLabel }
         } else {
-            Button(action: performBack) { iconLabel }
-                .contextMenu {
-                    ForEach(controller.entries) { entry in
-                        Button(entry.title) { history.pop(to: entry) }.accessibilityIdentifier(
-                            "video.detail.history.depth.\(entry.depth)")
-                    }
+            Menu {
+                ForEach(controller.entries) { entry in
+                    Button(entry.title) { history.pop(to: entry) }.accessibilityIdentifier(
+                        "video.detail.history.depth.\(entry.depth)")
                 }
+            } label: {
+                iconLabel
+            } primaryAction: {
+                performBack()
+            }
         }
     }
     var body: some View {
         Group { if circularControlSize != nil { menuOrButton.buttonStyle(.plain) } else { menuOrButton } }.tint(
             .primary
         ).foregroundStyle(.primary).accessibilityLabel(accessibilityLabelText).accessibilityHint("长按查看导航历史")
-            .accessibilityIdentifier(accessibilityID).onAppear { history.refresh() }
+            .accessibilityIdentifier(accessibilityID).onAppear {
+                history.refresh()
+                history.scheduleRefresh()
+            }
     }
 }
 

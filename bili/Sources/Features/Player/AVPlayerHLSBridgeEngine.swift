@@ -24,7 +24,7 @@ import UIKit
     let audioSession: PlaybackAudioSession
     weak var viewModel: PlayerStateViewModel?
     nonisolated(unsafe) var itemNotificationObservers: [NSObjectProtocol] = []
-    var itemReadinessTimeoutTask, firstFrameWatchdogTask: Task<Void, Never>?
+    var itemReadinessTimeoutTask, firstFrameWatchdogTask, firstFrameProbeTask: Task<Void, Never>?
     var firstFrameWatchdogGeneration = 0
     var playerObservers: [NSKeyValueObservation] = []
     var itemObservers: [NSKeyValueObservation] = []
@@ -70,8 +70,7 @@ import UIKit
     var seekProtectionReleaseTask: Task<Void, Never>?
     var seekProtectionTargetTime: TimeInterval?
     var seekProtectionAppliedAt: CFTimeInterval?
-    var seekWarmupTask: Task<Void, Never>?
-    var seekWarmupGeneration = 0
+    let seekWarmups = HLSSeekWarmups()
     var isLiveScrubSeekInFlight = false
     var pendingLiveScrubSeekDisplayTime: TimeInterval?
     var liveScrubSeekGeneration = 0
@@ -95,6 +94,13 @@ import UIKit
     var isPictureInPictureEnabled = false
     var allowsAutomaticPictureInPictureFromInline = true
     var isVideoSurfaceSuspendedForBackgroundPlayback = false
+    var videoSurfaceSuspendedAt: CFTimeInterval?
+    var isWithinBackgroundSurfaceSuspendGrace: Bool {
+        guard isVideoSurfaceSuspendedForBackgroundPlayback, let suspendedAt = videoSurfaceSuspendedAt else {
+            return false
+        }
+        return CACurrentMediaTime() - suspendedAt < 0.5
+    }
 
     var isCurrentVideoSurfaceHealthyForDisplay: Bool {
         guard !isStopped, !isVideoSurfaceSuspendedForBackgroundPlayback else { return false }
@@ -217,10 +223,10 @@ import UIKit
         itemNotificationObservers.removeAll()
         if let periodicTimeObserver { player.removeTimeObserver(periodicTimeObserver) }
         seekProtectionReleaseTask?.cancel()
-        seekWarmupTask?.cancel()
         terminalStallTask?.cancel()
         itemReadinessTimeoutTask?.cancel()
         firstFrameWatchdogTask?.cancel()
+        firstFrameProbeTask?.cancel()
         recoveryFrameCacheTask?.cancel()
         liveHLSProxy?.stop()
     }
@@ -249,8 +255,6 @@ import UIKit
         manualPreferredPeakBitRate = nil
         lastRecordedAccessLogStallCount = 0
         lastPlaybackFailureReason = nil
-        seekWarmupTask?.cancel()
-        seekWarmupTask = nil
         resetSeekProtectionAndWatchdogs()
         applyTargetAudioState()
         onLoadingProgressChange?(0.18)

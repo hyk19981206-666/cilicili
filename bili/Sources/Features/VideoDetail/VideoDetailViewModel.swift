@@ -55,6 +55,7 @@ nonisolated struct VideoDetailInteractionMutationConfirmation: Equatable, Sendab
     var optimisticStat: VideoStat? = nil
     func reconciling(_ refreshedState: VideoInteractionState) -> VideoInteractionState {
         var reconciled = refreshedState
+        reconciled.staffFollowingByMID.merge(state.staffFollowingByMID) { _, confirmed in confirmed }
         switch kind {
         case .like: reconciled.isLiked = state.isLiked
         case .coin:
@@ -397,20 +398,23 @@ extension UIApplication {
     var relatedArtworkPrefetchGeneration = 0
     var commentListState = VideoDetailCommentListState()
     let replyPreviewHydrator = CommentReplyPreviewHydrator()
-    var replyThreads: [Int: [Comment]] = [:] { didSet { syncCommentThreadRenderStore() } }
-    var replyThreadStates: [Int: LoadingState] = [:] { didSet { syncCommentThreadRenderStore() } }
+    var replyThreads: [Int: [Comment]] = [:] { didSet { scheduleCommentThreadRenderStoreSync() } }
+    var replyThreadStates: [Int: LoadingState] = [:] { didSet { scheduleCommentThreadRenderStoreSync() } }
     var replyThreadPages: [Int: Int] = [:]
     var replyThreadOffsets: [Int: String] = [:]
-    var replyThreadHasMore: [Int: Bool] = [:] { didSet { syncCommentThreadRenderStore() } }
-    var replyThreadSorts: [Int: CommentSort] = [:] { didSet { syncCommentThreadRenderStore() } }
-    var replyThreadFoldCards: [Int: CommentFoldCard] = [:] { didSet { syncCommentThreadRenderStore() } }
-    var replyThreadLoadingFoldIDs: Set<Int> = [] { didSet { syncCommentThreadRenderStore() } }
+    var replyThreadHasMore: [Int: Bool] = [:] { didSet { scheduleCommentThreadRenderStoreSync() } }
+    var replyThreadSorts: [Int: CommentSort] = [:] { didSet { scheduleCommentThreadRenderStoreSync() } }
+    var replyThreadFoldCards: [Int: CommentFoldCard] = [:] { didSet { scheduleCommentThreadRenderStoreSync() } }
+    var replyThreadLoadingFoldIDs: Set<Int> = [] { didSet { scheduleCommentThreadRenderStoreSync() } }
     var replyThreadLoadTokens: [Int: UUID] = [:]
-    var dialogThreads: [String: [Comment]] = [:] { didSet { syncCommentThreadRenderStore() } }
-    var dialogThreadStates: [String: LoadingState] = [:] { didSet { syncCommentThreadRenderStore() } }
+    var dialogThreads: [String: [Comment]] = [:] { didSet { scheduleCommentThreadRenderStoreSync() } }
+    var dialogThreadStates: [String: LoadingState] = [:] { didSet { scheduleCommentThreadRenderStoreSync() } }
     var dialogThreadOffsets: [String: String] = [:]
-    var dialogThreadHasMore: [String: Bool] = [:] { didSet { syncCommentThreadRenderStore() } }
+    var dialogThreadHasMore: [String: Bool] = [:] { didSet { scheduleCommentThreadRenderStoreSync() } }
     var dialogThreadLoadTokens: [String: UUID] = [:]
+    var commentThreadStateVersion = 0
+    var isBatchingCommentThreadUpdates = false
+    var commentThreadSyncScheduled = false
     var deepLinkCommentThreadAnchor: VideoDetailCommentThreadAnchor?
     let commentActionCoordinator = CommentActionCoordinator()
     @Published var selectedCID: Int? { didSet { scheduleRenderStoreSync(.playback) } }
@@ -434,6 +438,7 @@ extension UIApplication {
     @Published var isShowingSubtitleSelection = false
     @Published var isShowingQualitySelection = false
     @Published var isShowingCastSelection = false
+    @Published var repostComposerTarget: BiliRepostTarget?
     @Published var videoListenAudioVariants: [VideoListenAudioVariant] = []
     @Published var selectedVideoListenAudioPreferenceKey: String?
     var automaticVideoListenAudioVariantID: String?
@@ -479,6 +484,11 @@ extension UIApplication {
     var isMutatingFollow = false {
         didSet {
             refreshInteractionMutationAggregate()
+            scheduleRenderStoreSync([.interaction, .description])
+        }
+    }
+    var mutatingFollowMIDs: Set<Int> = [] {
+        didSet {
             scheduleRenderStoreSync([.interaction, .description])
         }
     }
@@ -627,6 +637,10 @@ extension UIApplication {
     var uploaderInteractionTask: Task<Void, Never>?
     var uploaderInteractionLoadIdentity: String?
     var uploaderInteractionLoadGeneration = 0
+    var videoTags: [VideoTag] = [] { didSet { scheduleRenderStoreSync(.description) } }
+    var tagsLoadingTask: Task<Void, Never>?
+    var tagsLoadIdentity: String?
+    var tagsLoadGeneration = 0
     var lastUserSeekAt: Date?
     var detailLoadStartTime, playURLLoadStartTime, relatedLoadStartTime: CFTimeInterval?
     var isRouteRemovedFromNavigationStack: (() -> Bool)?
@@ -694,6 +708,7 @@ extension UIApplication {
         relatedPreloadTask?.cancel()
         relatedArtworkPrefetchTask?.cancel()
         uploaderInteractionTask?.cancel()
+        tagsLoadingTask?.cancel()
         sponsorBlockTask?.cancel()
         sponsorBlockSubtitleFetchTask?.cancel()
         danmakuTask?.cancel()
@@ -783,6 +798,7 @@ extension UIApplication {
         if activateCurrentDetailForFastStart(source: fastStartSource) {
             beginCloudHistoryResumeFetchIfNeeded()
             scheduleUploaderAndInteractionLoadIfNeeded()
+            scheduleTagsLoadIfNeeded()
             scheduleFullDetailLoadIfNeeded(priority: .utility, waitsForFirstFrame: libraryStore.videoDetailAutoplayEnabled)
             beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: true)
             if beginFastStartPlayURLOffMainActorIfEligible() {
@@ -1005,6 +1021,7 @@ extension UIApplication {
                     await self?.prioritizeCurrentPlaybackForStartup()
                 })
             scheduleUploaderAndInteractionLoadIfNeeded()
+            scheduleTagsLoadIfNeeded()
             scheduleFullDetailLoadIfNeeded(priority: .utility, waitsForFirstFrame: false)
             beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: true)
             await applyWebPageFastStartPlayURLData(data, cid: inferredCID)
@@ -1025,6 +1042,7 @@ extension UIApplication {
         scheduleDanmakuLoadIfNeeded()
         scheduleRelatedLoadIfNeeded()
         scheduleUploaderAndInteractionLoadIfNeeded()
+        scheduleTagsLoadIfNeeded()
         beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: false)
         if !hasResolvedDetailMetadata { scheduleFullDetailLoadIfNeeded(priority: .utility, waitsForFirstFrame: false) }
         guard stablePlayerViewModel == nil else { return }
@@ -1054,6 +1072,7 @@ extension UIApplication {
                 })
         }
         scheduleUploaderAndInteractionLoadIfNeeded()
+        scheduleTagsLoadIfNeeded()
         scheduleFullDetailLoadIfNeeded(priority: .utility, waitsForFirstFrame: libraryStore.videoDetailAutoplayEnabled)
         beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: true)
         await loadPlayURLIfNeeded()
@@ -1233,6 +1252,7 @@ extension UIApplication {
         beginCloudHistoryResumeFetchIfNeeded()
         schedulePlayURLLoadIfNeeded()
         scheduleUploaderAndInteractionLoadIfNeeded()
+        scheduleTagsLoadIfNeeded()
         beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: true)
         if isCurrentDetailTask { detailLoadingTask = nil }
     }

@@ -20,6 +20,7 @@ nonisolated enum VideoDetailNoticePresentationPolicy {
             || trimmed.hasPrefix("已从稍后再看移除")
             || trimmed.hasPrefix("已取消")
             || trimmed.hasPrefix("已复制")
+            || (trimmed.hasPrefix("已转发") && !trimmed.contains("失败"))
             || trimmed.hasPrefix("本视频已完成")
     }
 }
@@ -326,14 +327,53 @@ extension VideoDetailViewModel {
             interactionMessage = "暂时无法关注该 UP 主"
             return false
         }
+        return await toggleFollow(mid: mid)
+    }
+    @discardableResult func toggleFollow(mid targetMID: Int) async -> Bool {
+        guard targetMID > 0 else {
+            interactionMessage = "暂时无法关注该 UP 主"
+            return false
+        }
+        let currentUserMID = sessionStore.user?.mid ?? sessionStore.mainAccountMID
+        guard currentUserMID != targetMID else { return false }
         let bvid = detail.bvid
-        let targetState = !interactionState.isFollowing
-        return await performInteractionMutation(
-            .follow, isCurrent: { isCurrentVideoContext(bvid: bvid, ownerMID: mid) }
-        ) {
-            try await api.setUploaderFollowing(mid: mid, following: targetState)
-            guard isCurrentVideoContext(bvid: bvid, ownerMID: mid) else { throw CancellationError() }
-            interactionState.isFollowing = targetState
+        let primaryOwnerMID = detail.owner?.mid
+        let isPrimaryOwner = (primaryOwnerMID == targetMID)
+        let targetState = !interactionState.isFollowing(mid: targetMID, primaryOwnerMID: primaryOwnerMID)
+        if isPrimaryOwner {
+            mutatingFollowMIDs.insert(targetMID)
+            defer { mutatingFollowMIDs.remove(targetMID) }
+            return await performInteractionMutation(
+                .follow, isCurrent: { isCurrentVideoContext(bvid: bvid, ownerMID: primaryOwnerMID) }
+            ) {
+                try await api.setUploaderFollowing(mid: targetMID, following: targetState)
+                guard isCurrentVideoContext(bvid: bvid, ownerMID: primaryOwnerMID) else { throw CancellationError() }
+                interactionState.isFollowing = targetState
+                interactionState.staffFollowingByMID[targetMID] = targetState
+            }
+        }
+        guard !isPlaybackInvalidatedForNavigation, !mutatingFollowMIDs.contains(targetMID) else { return false }
+        mutatingFollowMIDs.insert(targetMID)
+        interactionMutationRevision += 1
+        interactionMessage = nil
+        defer {
+            if !isPlaybackInvalidatedForNavigation {
+                mutatingFollowMIDs.remove(targetMID)
+            }
+        }
+        do {
+            try await api.setUploaderFollowing(mid: targetMID, following: targetState)
+            guard !isPlaybackInvalidatedForNavigation, isCurrentVideoContext(bvid: bvid) else { return false }
+            interactionState.staffFollowingByMID[targetMID] = targetState
+            return true
+        } catch {
+            guard !isPlaybackInvalidatedForNavigation, isCurrentVideoContext(bvid: bvid) else { return false }
+            if case BiliAPIError.missingSESSDATA = error {
+                interactionMessage = "请先登录后再进行互动操作"
+            } else {
+                interactionMessage = error.localizedDescription
+            }
+            return false
         }
     }
     @discardableResult func performInteractionMutation(
@@ -435,6 +475,10 @@ extension VideoDetailViewModel {
             guard isCurrentVideoContext(aid: aid, bvid: bvid) else { return }
         }
         await loadInteractionState(aid: aid, bvid: bvid, preserving: confirmation)
+        guard isCurrentVideoContext(aid: aid, bvid: bvid) else { return }
+        if detail.isCoAuthored {
+            await loadStaffFollowRelations(for: detail.effectiveStaffMembers, bvid: bvid, aid: aid)
+        }
     }
     func loadInteractionState(
         aid capturedAID: Int? = nil, bvid capturedBVID: String? = nil,
@@ -449,6 +493,11 @@ extension VideoDetailViewModel {
                 isCurrentVideoContext(aid: aid, bvid: bvid)
             else { return }
             if let isFollowing = uploaderProfile?.following { state.isFollowing = isFollowing }
+            var mergedStaffFollowing = interactionState.staffFollowingByMID
+            if let primaryMID = detail.owner?.mid, primaryMID > 0 {
+                mergedStaffFollowing[primaryMID] = state.isFollowing
+            }
+            state.staffFollowingByMID = mergedStaffFollowing
             if let confirmation { state = confirmation.reconciling(state) }
             interactionState = state
             if state.isFavorited {
@@ -489,11 +538,38 @@ extension VideoDetailViewModel {
             let profile = try await api.fetchUploaderProfile(mid: mid)
             guard !Task.isCancelled, isCurrentVideoContext(aid: aid, bvid: bvid, ownerMID: mid) else { return }
             uploaderProfile = profile
-            interactionState.isFollowing = profile.following == true
+            let isFollowing = profile.following == true
+            interactionState.isFollowing = isFollowing
+            interactionState.staffFollowingByMID[mid] = isFollowing
         } catch {
             guard !Task.isCancelled, isCurrentVideoContext(aid: aid, bvid: bvid, ownerMID: mid) else { return }
             uploaderProfile = nil
             interactionState.isFollowing = false
+        }
+    }
+    func loadStaffFollowRelations(
+        for capturedStaff: [VideoStaffMember]? = nil, bvid capturedBVID: String? = nil, aid capturedAID: Int? = nil
+    ) async {
+        let staff = capturedStaff ?? detail.effectiveStaffMembers
+        guard staff.count >= 2 else { return }
+        let bvid = capturedBVID ?? detail.bvid
+        let aid = capturedAID ?? detail.aid
+        let capturedRevision = interactionMutationRevision
+        do {
+            let relations = try await api.fetchUploaderViewerRelations(mids: staff.map(\.mid))
+            guard !Task.isCancelled, capturedRevision == interactionMutationRevision,
+                isCurrentVideoContext(aid: aid, bvid: bvid)
+            else { return }
+            var merged = interactionState.staffFollowingByMID
+            for (mid, following) in relations {
+                merged[mid] = following
+            }
+            interactionState.staffFollowingByMID = merged
+            if let primaryMID = detail.owner?.mid, let primaryFollowing = relations[primaryMID] {
+                interactionState.isFollowing = primaryFollowing
+            }
+        } catch {
+            // Non-fatal: keep existing primary owner follow state when unauthenticated or transient error occurs.
         }
     }
     var currentUploaderInteractionIdentity: String? {
@@ -550,7 +626,9 @@ extension VideoDetailViewModel {
             }
             async let uploader: Void = self.loadUploaderProfile(mid: ownerMID, bvid: bvid, aid: aid)
             async let interaction: Void = self.loadInteractionState(aid: aid, bvid: bvid)
-            _ = await (uploader, interaction)
+            async let staffRelations: Void = self.loadStaffFollowRelations(
+                for: self.detail.effectiveStaffMembers, bvid: bvid, aid: aid)
+            _ = await (uploader, interaction, staffRelations)
             if !isStillValid(), self.uploaderInteractionLoadIdentity == identity,
                 self.uploaderInteractionLoadGeneration == generation
             {
@@ -562,5 +640,177 @@ extension VideoDetailViewModel {
         uploaderInteractionTask?.cancel()
         uploaderInteractionTask = nil
         if advancesGeneration { uploaderInteractionLoadGeneration += 1 }
+    }
+
+    private static func isPGCRoutePlaceholder(_ value: String) -> Bool {
+        let lower = value.lowercased()
+        return lower.hasPrefix("ep") || lower.hasPrefix("ss")
+    }
+
+    var currentTagsLoadIdentity: String? {
+        if detail.isPGCEpisode, let seasonID = detail.pgcSeasonID, seasonID > 0 {
+            return "pgc-season:\(seasonID)"
+        }
+        let raw = detail.bvid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.isEmpty, !Self.isPGCRoutePlaceholder(raw) {
+            let idParam = BiliVideoID.webViewIdentifierQueryItem(for: raw)
+            return "\(idParam.key):\(idParam.value)"
+        }
+        if let aid = detail.aid, aid > 0 {
+            return "aid:\(aid)"
+        }
+        return nil
+    }
+
+    private var fetchableTagsVideoID: String? {
+        let raw = detail.bvid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.isEmpty, !Self.isPGCRoutePlaceholder(raw) {
+            return BiliVideoID.parseSyntheticAVID(raw) != nil
+                ? BiliVideoID.canonicalPlayableID(raw) : raw
+        }
+        if let aid = detail.aid, aid > 0 {
+            return BiliVideoID.canonicalPlayableID("av\(aid)")
+        }
+        return nil
+    }
+
+    func scheduleTagsLoadIfNeeded(fromPgcSeason season: PgcSeasonInfo) {
+        let matched = season.selectableEpisodes.first(where: { episode in
+            if let episodeID = detail.pgcEpisodeID, episode.epID == episodeID || episode.idValue == episodeID {
+                return true
+            }
+            if let cid = detail.cid, episode.cid == cid { return true }
+            if let bvid = episode.bvid?.trimmingCharacters(in: .whitespacesAndNewlines), !bvid.isEmpty,
+                bvid == detail.bvid
+            {
+                return true
+            }
+            return false
+        })
+        guard let episode = matched ?? season.selectableEpisodes.first(where: {
+            guard let bvid = $0.bvid?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+            return !bvid.isEmpty && !Self.isPGCRoutePlaceholder(bvid)
+        }),
+        let bvid = episode.bvid?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !bvid.isEmpty, !Self.isPGCRoutePlaceholder(bvid)
+        else { return }
+        let resolvedCID = (episode.cid ?? selectedCID ?? detail.cid).map(Int64.init)
+        scheduleTagsLoadIfNeeded(bvid: bvid, cid: resolvedCID)
+    }
+
+    func scheduleTagsLoadIfNeeded(bvid explicitBVID: String? = nil, cid explicitCID: Int64? = nil) {
+        guard !isPlaybackInvalidatedForNavigation else { return }
+        let resolvedVideoID: String? = {
+            if let explicit = explicitBVID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !explicit.isEmpty, !Self.isPGCRoutePlaceholder(explicit)
+            {
+                return BiliVideoID.parseSyntheticAVID(explicit) != nil
+                    ? BiliVideoID.canonicalPlayableID(explicit) : explicit
+            }
+            return fetchableTagsVideoID
+        }()
+        guard let targetID = resolvedVideoID else { return }
+        let identity: String = {
+            if let current = currentTagsLoadIdentity { return current }
+            let param = BiliVideoID.webViewIdentifierQueryItem(for: targetID)
+            return "\(param.key):\(param.value)"
+        }()
+        if tagsLoadingTask != nil, tagsLoadIdentity == identity { return }
+        guard tagsLoadIdentity != identity else { return }
+        if tagsLoadingTask != nil { cancelTagsLoadTask() }
+        let resolvedCID = explicitCID ?? (selectedCID ?? detail.cid).map(Int64.init)
+        let capturedSeasonID = detail.isPGCEpisode ? detail.pgcSeasonID : nil
+        let capturedEpisodeID = detail.isPGCEpisode ? detail.pgcEpisodeID : nil
+        let isExplicitPgcFallback = currentTagsLoadIdentity == nil && detail.isPGCEpisode
+        tagsLoadIdentity = identity
+        tagsLoadGeneration += 1
+        let generation = tagsLoadGeneration
+        tagsLoadingTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.tagsLoadGeneration == generation {
+                    self.tagsLoadingTask = nil
+                }
+            }
+            let isStillValid = {
+                guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation,
+                    self.tagsLoadGeneration == generation
+                else { return false }
+                if let capturedSeasonID, capturedSeasonID > 0 {
+                    return self.currentTagsLoadIdentity == identity && self.detail.pgcSeasonID == capturedSeasonID
+                }
+                if isExplicitPgcFallback {
+                    return self.detail.isPGCEpisode && self.detail.pgcEpisodeID == capturedEpisodeID
+                }
+                return self.currentTagsLoadIdentity == identity
+            }
+            if self.libraryStore.videoDetailAutoplayEnabled {
+                let release = await self.waitForPlaybackStartupRelease(acceptsFailure: true)
+                guard isStillValid() else {
+                    if self.tagsLoadIdentity == identity, self.tagsLoadGeneration == generation {
+                        self.tagsLoadIdentity = nil
+                    }
+                    return
+                }
+                if case .firstFrame = release {
+                    let delayNanoseconds: UInt64 =
+                        PlaybackEnvironment.current.shouldPreferConservativePlayback ? 200_000_000 : 100_000_000
+                    if delayNanoseconds > 0 { try? await Task.sleep(nanoseconds: delayNanoseconds) }
+                }
+            }
+            guard isStillValid() else {
+                if self.tagsLoadIdentity == identity, self.tagsLoadGeneration == generation {
+                    self.tagsLoadIdentity = nil
+                }
+                return
+            }
+            let fetchedTags = await self.api.fetchVideoTags(videoID: targetID, cid: resolvedCID)
+            guard isStillValid() else {
+                if self.tagsLoadIdentity == identity, self.tagsLoadGeneration == generation {
+                    self.tagsLoadIdentity = nil
+                }
+                return
+            }
+            guard let fetchedTags else {
+                if self.tagsLoadIdentity == identity, self.tagsLoadGeneration == generation {
+                    self.tagsLoadIdentity = nil
+                }
+                return
+            }
+            if self.videoTags != fetchedTags {
+                self.videoTags = fetchedTags
+            }
+        }
+    }
+
+    func cancelTagsLoadTask(advancesGeneration: Bool = true) {
+        tagsLoadingTask?.cancel()
+        tagsLoadingTask = nil
+        if advancesGeneration { tagsLoadGeneration += 1 }
+    }
+
+    func presentRepostComposer() {
+        guard !isPlaybackInvalidatedForNavigation else { return }
+        guard let aid = detail.aid, aid > 0,
+            let target = BiliRepostTarget.video(
+                aid: aid,
+                bvid: detail.bvid,
+                title: detail.title,
+                authorName: detail.owner?.name,
+                coverURLString: detail.pic,
+                shareURL: descriptionRenderStore.shareURL
+            )
+        else {
+            interactionMessage = "视频信息加载中，请稍后再试"
+            return
+        }
+        repostComposerTarget = target
+    }
+
+    func recordVideoRepostSucceeded(result: DynamicRepostExecutionResult) {
+        guard !isPlaybackInvalidatedForNavigation else { return }
+        detail = detail.updatingInteractionCounts(shareDelta: 1)
+        interactionMessage = result.toastMessage
+        transientFeedbackToast = VideoDetailTransientToast(message: result.toastMessage)
     }
 }

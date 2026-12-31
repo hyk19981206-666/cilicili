@@ -241,9 +241,22 @@ struct DailyPicksToolbar: ToolbarContent {
     }
 }
 
-private struct DailyPicksTitleScrollSample: Equatable {
+nonisolated struct DailyPicksTitleScrollSample: Equatable, Sendable {
+    static let clampThreshold: CGFloat = 48
+
     let offset: CGFloat
     let topInset: CGFloat
+    let isAtTop: Bool
+
+    static func quantized(offset: CGFloat, topInset: CGFloat) -> Self {
+        let clampedTopInset = (topInset * 2).rounded() / 2
+        let isAtTop = offset <= 0.5
+        let clampedOffset: CGFloat =
+            offset > clampThreshold
+            ? clampThreshold
+            : (offset * 2).rounded() / 2
+        return Self(offset: clampedOffset, topInset: clampedTopInset, isAtTop: isAtTop)
+    }
 }
 
 struct DailyPicksView: View {
@@ -395,16 +408,18 @@ struct DailyPicksView: View {
 
     private func scrollContent(scrollProxy: ScrollViewProxy) -> some View {
         let metrics = layoutMetrics
+        let pageHorizontalInset = metrics.effectivePageHorizontalPadding
         let cardBackgroundColor = DailyPicksPresentationPolicy.cardBackgroundColor(for: effectiveLayout)
+        let displayedCells = viewModel.displayedCellGroups
         return ScrollView {
-            LazyVStack(spacing: 0) {
+            VStack(spacing: 0) {
                 Color.clear.frame(height: 0).id("dailyPicks.top")
 
                 if viewModel.isLoading, viewModel.snapshot == nil {
                     DailyPicksSummarySkeletonCard(cardBackgroundColor: cardBackgroundColor)
                         .adaptiveCenteredFeedContainer(
                             maxWidth: metrics.maxContentWidth ?? AdaptiveLayoutPolicy.multiColumnFeedMaxWidth,
-                            horizontalInset: metrics.singleColumnHorizontalPadding,
+                            horizontalInset: pageHorizontalInset,
                             trailingChromeClearance: trailingChromeClearance)
                         .padding(.bottom, DailyPicksPresentationPolicy.summaryBottomSpacing)
                     HomeFeedSkeletonSection(metrics: metrics, viewportHeight: viewportState.viewportHeight)
@@ -421,7 +436,7 @@ struct DailyPicksView: View {
                     }
                     .adaptiveCenteredFeedContainer(
                         maxWidth: AdaptiveLayoutPolicy.singleColumnFeedMaxWidth,
-                        horizontalInset: metrics.singleColumnHorizontalPadding,
+                        horizontalInset: pageHorizontalInset,
                         trailingChromeClearance: trailingChromeClearance)
                     .padding(.top, 24)
                 } else if let snapshot = viewModel.displayedSnapshot, !snapshot.isEmpty {
@@ -464,7 +479,7 @@ struct DailyPicksView: View {
                     )
                     .adaptiveCenteredFeedContainer(
                         maxWidth: metrics.maxContentWidth ?? AdaptiveLayoutPolicy.multiColumnFeedMaxWidth,
-                        horizontalInset: metrics.singleColumnHorizontalPadding,
+                        horizontalInset: pageHorizontalInset,
                         trailingChromeClearance: trailingChromeClearance)
                     .padding(.bottom, DailyPicksPresentationPolicy.summaryBottomSpacing)
 
@@ -478,26 +493,26 @@ struct DailyPicksView: View {
                         }
                         .adaptiveCenteredFeedContainer(
                             maxWidth: metrics.maxContentWidth ?? AdaptiveLayoutPolicy.multiColumnFeedMaxWidth,
-                            horizontalInset: metrics.singleColumnHorizontalPadding,
+                            horizontalInset: pageHorizontalInset,
                             trailingChromeClearance: trailingChromeClearance)
                         .padding(.bottom, 12)
                     }
 
                     if viewModel.isPoolSearchActive {
-                        let searchResults = viewModel.poolSearchResults
+                        let searchCells = viewModel.poolSearchCells
                         DailyPicksSearchHeaderRow(
-                            resultCount: searchResults.count,
+                            resultCount: searchCells.count,
                             accentTintColor: appTintColor,
                             softBadgeTextColor: softBadgeTextColor,
                             onBinge: openPortraitSwipeSession
                         )
                         .adaptiveCenteredFeedContainer(
                             maxWidth: metrics.maxContentWidth ?? AdaptiveLayoutPolicy.multiColumnFeedMaxWidth,
-                            horizontalInset: metrics.singleColumnHorizontalPadding,
+                            horizontalInset: pageHorizontalInset,
                             trailingChromeClearance: trailingChromeClearance)
                         .padding(.bottom, DailyPicksPresentationPolicy.headerToGridSpacing)
 
-                        if searchResults.isEmpty {
+                        if searchCells.isEmpty {
                             DailyPicksEmptyOrErrorCard(
                                 title: "今日候选池暂未匹配到相关视频",
                                 message: "试试换一个更短的关键词、UP 主名或分区名称。",
@@ -509,13 +524,13 @@ struct DailyPicksView: View {
                             }
                             .adaptiveCenteredFeedContainer(
                                 maxWidth: AdaptiveLayoutPolicy.singleColumnFeedMaxWidth,
-                                horizontalInset: metrics.singleColumnHorizontalPadding,
+                                horizontalInset: pageHorizontalInset,
                                 trailingChromeClearance: trailingChromeClearance)
                             .padding(.top, 8)
                             .padding(.bottom, DailyPicksPresentationPolicy.sectionSpacing)
                         } else {
                             DailyPicksVideoGroupGrid(
-                                items: searchResults,
+                                cells: searchCells,
                                 watchedBVIDs: viewModel.locallyWatchedBVIDs,
                                 metrics: metrics,
                                 trailingChromeClearance: trailingChromeClearance,
@@ -537,12 +552,12 @@ struct DailyPicksView: View {
                             )
                             .adaptiveCenteredFeedContainer(
                                 maxWidth: metrics.maxContentWidth ?? AdaptiveLayoutPolicy.multiColumnFeedMaxWidth,
-                                horizontalInset: metrics.singleColumnHorizontalPadding,
+                                horizontalInset: pageHorizontalInset,
                                 trailingChromeClearance: trailingChromeClearance)
                             .padding(.bottom, DailyPicksPresentationPolicy.headerToGridSpacing)
 
                             DailyPicksVideoGroupGrid(
-                                items: snapshot.todayPicks,
+                                cells: displayedCells.todayPicks,
                                 watchedBVIDs: viewModel.locallyWatchedBVIDs,
                                 metrics: metrics,
                                 trailingChromeClearance: trailingChromeClearance,
@@ -566,12 +581,12 @@ struct DailyPicksView: View {
                             }
                             .adaptiveCenteredFeedContainer(
                                 maxWidth: metrics.maxContentWidth ?? AdaptiveLayoutPolicy.multiColumnFeedMaxWidth,
-                                horizontalInset: metrics.singleColumnHorizontalPadding,
+                                horizontalInset: pageHorizontalInset,
                                 trailingChromeClearance: trailingChromeClearance)
                             .padding(.bottom, DailyPicksPresentationPolicy.headerToGridSpacing)
 
                             DailyPicksVideoGroupGrid(
-                                items: snapshot.growthPicks,
+                                cells: displayedCells.growthPicks,
                                 watchedBVIDs: viewModel.locallyWatchedBVIDs,
                                 metrics: metrics,
                                 trailingChromeClearance: trailingChromeClearance,
@@ -589,12 +604,12 @@ struct DailyPicksView: View {
                                         ? "常看分区 · \(section.items.count) 条" : "\(section.items.count) 条"))
                                 .adaptiveCenteredFeedContainer(
                                     maxWidth: metrics.maxContentWidth ?? AdaptiveLayoutPolicy.multiColumnFeedMaxWidth,
-                                    horizontalInset: metrics.singleColumnHorizontalPadding,
+                                    horizontalInset: pageHorizontalInset,
                                     trailingChromeClearance: trailingChromeClearance)
                                 .padding(.bottom, DailyPicksPresentationPolicy.headerToGridSpacing)
 
                             DailyPicksVideoGroupGrid(
-                                items: section.items,
+                                cells: displayedCells.regionSectionsByID[section.regionID] ?? [],
                                 watchedBVIDs: viewModel.locallyWatchedBVIDs,
                                 metrics: metrics,
                                 trailingChromeClearance: trailingChromeClearance,
@@ -624,7 +639,7 @@ struct DailyPicksView: View {
                         )
                         .adaptiveCenteredFeedContainer(
                             maxWidth: metrics.maxContentWidth ?? AdaptiveLayoutPolicy.multiColumnFeedMaxWidth,
-                            horizontalInset: metrics.singleColumnHorizontalPadding,
+                            horizontalInset: pageHorizontalInset,
                             trailingChromeClearance: trailingChromeClearance)
                         .padding(.bottom, DailyPicksPresentationPolicy.sectionSpacing)
                     }
@@ -640,7 +655,7 @@ struct DailyPicksView: View {
                     }
                     .adaptiveCenteredFeedContainer(
                         maxWidth: AdaptiveLayoutPolicy.singleColumnFeedMaxWidth,
-                        horizontalInset: metrics.singleColumnHorizontalPadding,
+                        horizontalInset: pageHorizontalInset,
                         trailingChromeClearance: trailingChromeClearance)
                     .padding(.top, 24)
                 }
@@ -662,12 +677,11 @@ struct DailyPicksView: View {
         .rootFloatingTabBarContentPadding()
         .contentMargins(.top, 0, for: .scrollContent)
         .onScrollGeometryChange(for: DailyPicksTitleScrollSample.self) { geometry in
-            DailyPicksTitleScrollSample(
+            DailyPicksTitleScrollSample.quantized(
                 offset: geometry.contentOffset.y + geometry.contentInsets.top,
                 topInset: geometry.contentInsets.top)
         } action: { _, sample in
-            let atTop = sample.offset <= 0.5
-            if isAtTop != atTop { isAtTop = atTop }
+            if isAtTop != sample.isAtTop { isAtTop = sample.isAtTop }
             titleState?.update(
                 scrollSum: sample.offset,
                 insetsTop: sample.topInset,
@@ -705,6 +719,7 @@ struct DailyPicksView: View {
                 }
             }
         }
+        .defersRemoteImageLoadsDuringFastScroll()
         .duoCoverFullWidthContainer()
         .nativeTopScrollEdgeEffect(hidesRootNavigationTitle: titleState == nil)
         .scrollBounceBehavior(.always, axes: .vertical)
@@ -726,6 +741,7 @@ struct DailyPicksView: View {
         .refreshable {
             await viewModel.refreshByRotatingBatch()
         }
+        .nativePullRefreshSensitivity()
     }
 
     private func openPortraitSwipeSession() {
@@ -1045,13 +1061,13 @@ private struct DailyPicksSummarySkeletonCard: View {
                             .fill(Color.secondary.opacity(0.14))
                             .frame(height: 16)
                             .frame(maxWidth: .infinity)
-                            .frame(minHeight: 36)
+                            .frame(minHeight: DailyPicksPresentationPolicy.minimumTapTargetHeight)
                     }
                 }
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
-            .padding(.bottom, 8)
+            .padding(.bottom, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             .modifier(DailyPicksCardSurfaceModifier(backgroundColor: cardBackgroundColor, cornerRadius: 18))
         }
@@ -1207,16 +1223,13 @@ private struct DailyPicksSectionHeader: View {
 }
 
 private struct DailyPicksVideoGroupGrid: View {
-    let items: [DailyPicksScoredVideo]
+    let cells: [HomeVideoCellModel]
     let watchedBVIDs: Set<String>
     let metrics: HomeFeedLayoutMetrics
     let trailingChromeClearance: CGFloat
     let actions: HomeFeedContentActions
 
     var body: some View {
-        let cells = items.enumerated().map { index, scored in
-            HomeVideoCellModel(video: scored.videoItem, index: index)
-        }
         if metrics.mode.isDoubleColumn {
             LazyVGrid(columns: metrics.feedColumns, spacing: metrics.feedSpacing) {
                 ForEach(cells) { cell in
@@ -1424,7 +1437,7 @@ private struct DailyPicksPoolSearchBar: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(DailyPicksTactileButtonStyle())
-                    .padding(.trailing, -10)
+                    .padding(.trailing, -6)
                     .accessibilityLabel("清空搜索词")
                 }
             }

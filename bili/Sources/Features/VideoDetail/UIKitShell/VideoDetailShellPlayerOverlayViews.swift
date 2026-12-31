@@ -338,14 +338,15 @@ struct SurfaceOnlyPlayerOverlayRoot: View {
     /// camera housing (Dynamic Island or notch) instead of sitting under it.
     private func surfaceOverlayChromeState(
         _ chromeState: BiliPlayerSurfaceChromeState, context: BiliPlayerViewRenderContext,
-        renderState: BiliPlayerViewRenderState
+        renderState: BiliPlayerViewRenderState, containerSize: CGSize
     ) -> BiliPlayerSurfaceChromeState {
         guard isPortraitFullscreen, !isLandscape,
             let safeTop = UIApplication.shared.playbackDetailForegroundKeyWindow?.safeAreaInsets.top, safeTop > 0
         else { return chromeState }
         return surfaceChromeState(
             context: context, renderState: renderState,
-            contentInsets: EdgeInsets(top: safeTop, leading: 0, bottom: 0, trailing: 0))
+            contentInsets: EdgeInsets(top: safeTop, leading: 0, bottom: 0, trailing: 0),
+            containerSize: containerSize)
     }
     private var portraitFeedUploaderAccessory: AnyView? {
         guard isPortraitFeedChromeActive else { return nil }
@@ -356,6 +357,10 @@ struct SurfaceOnlyPlayerOverlayRoot: View {
                 onFollow: {
                     playbackControlsVisibility.scheduleAutoHide(showsPlaybackControls: true, isLayoutTransitioning: false)
                     detailViewModel.followFromPortraitFeed()
+                },
+                onFollowMID: { mid in
+                    playbackControlsVisibility.scheduleAutoHide(showsPlaybackControls: true, isLayoutTransitioning: false)
+                    detailViewModel.followFromPortraitFeed(mid: mid)
                 },
                 onOpenSpace: { owner in detailViewModel.portraitFeedDetailActions?.openUploaderSpace(owner) },
                 pagingGestures: portraitFeedGestures,
@@ -461,11 +466,14 @@ struct SurfaceOnlyPlayerOverlayRoot: View {
                             onLockedSingleTap: { screenLockModel.toggleUnlockButtonVisibility() },
                             onRequestFullscreen: renderContext.configuration.onRequestFullscreen,
                             onExitFullscreen: renderContext.configuration.onExitFullscreen,
-                            portraitFeedGestures: portraitFeedGestures, portraitBackMode: portraitBackMode
+                            portraitFeedGestures: portraitFeedGestures, portraitBackMode: portraitBackMode,
+                            isPortraitFeedActive: isPortraitFeedChromeActive,
+                            isLandscapeFullscreen: isLandscape || fullscreenMode?.isLandscape == true
                         ).zIndex(1)
                         BiliPlayerSurfaceOverlayLayer(
                             state: surfaceOverlayChromeState(
-                                chromeState, context: renderContext, renderState: renderState),
+                                chromeState, context: renderContext, renderState: renderState,
+                                containerSize: proxy.size),
                             speedBoostModel: renderContext.speedBoostModel,
                             seekPreviewModel: renderContext.seekPreviewModel,
                             hidesLockedSpeedBoostIndicator: dependencies.libraryStore.hidesLockedSpeedBoostIndicator,
@@ -1176,7 +1184,14 @@ struct SurfaceOnlyPlayerOverlayRoot: View {
                 ? PortraitFeedChromePolicy.swipeFeedBottomClearance(
                     usesVerticalRightRail: isPortraitFeedVerticalRailActive(for: containerSize))
                 : context.configuration.controlsBottomLift,
-            controlsHorizontalInset: context.configuration.controlsHorizontalInset, contentInsets: contentInsets,
+            controlsHorizontalInset: context.configuration.controlsHorizontalInset,
+            snapshotVerticalLift: PortraitFeedChromePolicy.snapshotVerticalLift(
+                isPortraitFeedActive: detailViewModel.isPortraitFeedPresentationActive,
+                isPortraitFullscreen: isPortraitFullscreen,
+                isLandscape: isLandscape,
+                containerSize: containerSize,
+                aspectRatio: videoAspectRatio),
+            contentInsets: contentInsets,
             errorMessage: context.surfaceState.errorMessage,
             recentSponsorBlockSkipNotice: context.surfaceState.recentSponsorBlockSkipNotice,
             onUndoSponsorBlockSkip: { viewModel.undoRecentSponsorBlockSkip() },

@@ -21,31 +21,157 @@ nonisolated struct StoredPGCIdentity: Codable, Equatable, Sendable {
 }
 
 nonisolated final class PlaybackProgressStorage: @unchecked Sendable {
+    static let defaultDebounceDelay: TimeInterval = 2.0
     private static let queue = DispatchQueue(label: "cc.bili.playback-progress", qos: .utility)
+    private struct CoalesceKey: Hashable, Sendable {
+        let defaultsID: ObjectIdentifier
+        let key: String
+    }
+    private final class PendingWrite: @unchecked Sendable {
+        let defaults: UserDefaults
+        let key: String
+        let progress: [String: StoredPlaybackProgress]
+        let encode: @Sendable ([String: StoredPlaybackProgress]) throws -> Data
+        let revision: UInt64
+        init(
+            defaults: UserDefaults, key: String, progress: [String: StoredPlaybackProgress],
+            encode: @escaping @Sendable ([String: StoredPlaybackProgress]) throws -> Data, revision: UInt64
+        ) {
+            self.defaults = defaults
+            self.key = key
+            self.progress = progress
+            self.encode = encode
+            self.revision = revision
+        }
+    }
+    private struct CoalesceState: Sendable {
+        var revision: UInt64 = 0
+        var pendingByKey: [CoalesceKey: PendingWrite] = [:]
+        var scheduledRevisionByKey: [CoalesceKey: UInt64] = [:]
+    }
+    private static let coalesceState = OSAllocatedUnfairLock(initialState: CoalesceState())
     private let defaults: UserDefaults
     private let key: String
+    private let debounceDelay: TimeInterval
     private let encode: @Sendable ([String: StoredPlaybackProgress]) throws -> Data
+    private var coalesceKey: CoalesceKey { CoalesceKey(defaultsID: ObjectIdentifier(defaults), key: key) }
     init(
-        defaults: UserDefaults, key: String,
+        defaults: UserDefaults, key: String, debounceDelay: TimeInterval = PlaybackProgressStorage.defaultDebounceDelay,
         encode: @escaping @Sendable ([String: StoredPlaybackProgress]) throws -> Data = {
             try JSONEncoder.bili.encode($0)
         }
     ) {
         self.defaults = defaults
         self.key = key
+        self.debounceDelay = max(0, debounceDelay)
         self.encode = encode
     }
     func save(_ progress: [String: StoredPlaybackProgress]) {
-        Self.queue.async { [self] in
-            guard !progress.isEmpty else {
-                defaults.removeObject(forKey: key)
-                return
+        let targetKey = coalesceKey
+        let delay = debounceDelay
+        let scheduledRevision = Self.coalesceState.withLock { state -> UInt64 in
+            state.revision &+= 1
+            let rev = state.revision
+            state.pendingByKey[targetKey] = PendingWrite(
+                defaults: defaults, key: key, progress: progress, encode: encode, revision: rev)
+            state.scheduledRevisionByKey[targetKey] = rev
+            return rev
+        }
+        if delay <= 0 {
+            Self.queue.async { Self.drain(for: targetKey, expectedRevision: scheduledRevision) }
+        } else {
+            Self.queue.asyncAfter(deadline: .now() + delay) {
+                Self.drain(for: targetKey, expectedRevision: scheduledRevision)
             }
-            if let data = try? encode(progress) { defaults.set(data, forKey: key) }
+        }
+    }
+    func flushPendingSaves() {
+        let targetKey = coalesceKey
+        let hasPending = Self.coalesceState.withLock { state -> Bool in
+            state.scheduledRevisionByKey.removeValue(forKey: targetKey)
+            return state.pendingByKey[targetKey] != nil
+        }
+        guard hasPending else { return }
+        Self.queue.async {
+            Self.drain(for: targetKey, expectedRevision: nil)
         }
     }
     func waitForPendingOperations() async {
+        flushPendingSaves()
         await withCheckedContinuation { continuation in Self.queue.async { continuation.resume() } }
+    }
+    private static func drain(for targetKey: CoalesceKey, expectedRevision: UInt64?) {
+        let pending = coalesceState.withLock { state -> PendingWrite? in
+            if let expectedRevision, state.scheduledRevisionByKey[targetKey] != expectedRevision {
+                return nil
+            }
+            state.scheduledRevisionByKey.removeValue(forKey: targetKey)
+            return state.pendingByKey.removeValue(forKey: targetKey)
+        }
+        guard let pending else { return }
+        guard !pending.progress.isEmpty else {
+            pending.defaults.removeObject(forKey: pending.key)
+            return
+        }
+        if let data = try? pending.encode(pending.progress) {
+            pending.defaults.set(data, forKey: pending.key)
+        }
+    }
+}
+
+nonisolated final class PGCIdentityStorage: @unchecked Sendable {
+    private static let queue = DispatchQueue(label: "cc.bili.pgc-identity", qos: .utility)
+    private struct State: Sendable {
+        var revision: UInt64 = 0
+        var pending: [String: StoredPGCIdentity]?
+        var scheduledRevision: UInt64?
+    }
+    private let defaults: UserDefaults
+    private let key: String
+    private let debounceDelay: TimeInterval
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    init(defaults: UserDefaults, key: String, debounceDelay: TimeInterval = 1.5) {
+        self.defaults = defaults
+        self.key = key
+        self.debounceDelay = max(0, debounceDelay)
+    }
+    func save(_ identities: [String: StoredPGCIdentity]) {
+        let scheduledRevision = state.withLock { s -> UInt64 in
+            s.revision &+= 1
+            s.pending = identities
+            s.scheduledRevision = s.revision
+            return s.revision
+        }
+        if debounceDelay <= 0 {
+            Self.queue.async { [weak self] in self?.drain(expectedRevision: scheduledRevision) }
+        } else {
+            Self.queue.asyncAfter(deadline: .now() + debounceDelay) { [weak self] in
+                self?.drain(expectedRevision: scheduledRevision)
+            }
+        }
+    }
+    func flushPendingSaves() {
+        let hasPending = state.withLock { s -> Bool in
+            s.scheduledRevision = nil
+            return s.pending != nil
+        }
+        guard hasPending else { return }
+        Self.queue.async { [weak self] in self?.drain(expectedRevision: nil) }
+    }
+    private func drain(expectedRevision: UInt64?) {
+        let payload = state.withLock { s -> [String: StoredPGCIdentity]? in
+            if let expectedRevision, s.scheduledRevision != expectedRevision { return nil }
+            s.scheduledRevision = nil
+            let next = s.pending
+            s.pending = nil
+            return next
+        }
+        guard let payload else { return }
+        if payload.isEmpty {
+            defaults.removeObject(forKey: key)
+        } else if let data = try? JSONEncoder.bili.encode(payload) {
+            defaults.set(data, forKey: key)
+        }
     }
 }
 
@@ -124,6 +250,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     nonisolated struct ThreadSafeRequestSettings: Sendable {
         var preferredVideoQuality: Int? = LibraryStore.defaultPreferredVideoQuality
         var cellularPreferredVideoQuality: Int? = LibraryStore.defaultCellularPreferredVideoQuality
+        var anonymous1080PEnabled = true
         var preferredLiveQuality: Int? = LibraryStore.defaultPreferredLiveQuality
         var cellularPreferredLiveQuality: Int? = LibraryStore.defaultCellularPreferredLiveQuality
         var playbackStreamSourcePreference: PlaybackStreamSourcePreference =
@@ -132,7 +259,6 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             LibraryStore.defaultHomeRecommendFeedSourcePreference
         var guestModeEnabled = false
         var multiAccountEnabled = true
-        var playbackPlayableFallbackDeadlineExperimentEnabled = PlayableFallbackDeadlineExperiment.defaultIsEnabled
     }
 
     struct WatchLaterMembershipCache {
@@ -162,8 +288,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @TrackedPublished private(set) var homeRecommendFeedSourcePreference: HomeRecommendFeedSourcePreference
     @TrackedPublished private(set) var showsHotSearches: Bool
     @TrackedPublished private(set) var playbackStreamSourcePreference: PlaybackStreamSourcePreference
+    @TrackedPublished private(set) var anonymous1080PEnabled: Bool
     @TrackedPublished private(set) var playerThreeZoneVerticalGestureEnabled: Bool
     @TrackedPublished private(set) var playerPinchFullscreenGestureEnabled: Bool
+    @TrackedPublished private(set) var portraitNativeSwipeBackEnabled: Bool
     @TrackedPublished private(set) var danmakuEnabled: Bool
     @TrackedPublished private(set) var danmakuSettings: DanmakuSettings
     @TrackedPublished private(set) var sponsorBlockEnabled: Bool
@@ -196,6 +324,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private let threadSafeRequestSettingsLock = OSAllocatedUnfairLock(initialState: ThreadSafeRequestSettings())
     let userDefaults: UserDefaults
     let playbackProgressStorage: PlaybackProgressStorage
+    let pgcIdentityStorage: PGCIdentityStorage
 
     var watchLaterMembershipCache: WatchLaterMembershipCache?
     var playbackProgressByBVID: [String: StoredPlaybackProgress] = [:]
@@ -203,6 +332,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     var sessionWatchedBVIDs = Set<String>()
     var hasLoadedPlaybackProgress = false
     var hasLoadedPGCIdentities = false
+    var hasLoadedProbeSnapshots = false
+    var probeSnapshotLoadTask: Task<Void, Never>?
     var didSkipColdLaunchMigrationOnInit = false
 
     init(userDefaults: UserDefaults = .standard) {
@@ -233,12 +364,17 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             navigation, \.showsHotSearches, subject: navigation.showsHotSearchesSubject)
         self._playbackStreamSourcePreference = TrackedPublished(
             playback, \.playbackStreamSourcePreference, subject: playback.playbackStreamSourcePreferenceSubject)
+        self._anonymous1080PEnabled = TrackedPublished(
+            playback, \.anonymous1080PEnabled, subject: playback.anonymous1080PEnabledSubject)
         self._playerThreeZoneVerticalGestureEnabled = TrackedPublished(
             playback, \.playerThreeZoneVerticalGestureEnabled,
             subject: playback.playerThreeZoneVerticalGestureEnabledSubject)
         self._playerPinchFullscreenGestureEnabled = TrackedPublished(
             playback, \.playerPinchFullscreenGestureEnabled,
             subject: playback.playerPinchFullscreenGestureEnabledSubject)
+        self._portraitNativeSwipeBackEnabled = TrackedPublished(
+            playback, \.portraitNativeSwipeBackEnabled,
+            subject: playback.portraitNativeSwipeBackEnabledSubject)
         self._danmakuEnabled = TrackedPublished(overlay, \.danmakuEnabled, subject: overlay.danmakuEnabledSubject)
         self._danmakuSettings = TrackedPublished(overlay, \.danmakuSettings, subject: overlay.danmakuSettingsSubject)
         self._sponsorBlockEnabled = TrackedPublished(
@@ -296,6 +432,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         self.userDefaults = userDefaults
         self.playbackProgressStorage = PlaybackProgressStorage(
             defaults: userDefaults, key: Self.playbackProgressByBVIDKey)
+        self.pgcIdentityStorage = PGCIdentityStorage(
+            defaults: userDefaults, key: Self.pgcIdentityByBVIDKey)
         updateValue(
             playbackState, \.videoCodecPreference, VideoCodecPreference.stored(in: userDefaults),
             notifyObjectWillChange: false)
@@ -314,14 +452,13 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         let next = ThreadSafeRequestSettings(
             preferredVideoQuality: playbackState.preferredVideoQuality,
             cellularPreferredVideoQuality: playbackState.cellularPreferredVideoQuality,
+            anonymous1080PEnabled: playbackState.anonymous1080PEnabled,
             preferredLiveQuality: playbackState.preferredLiveQuality,
             cellularPreferredLiveQuality: playbackState.cellularPreferredLiveQuality,
             playbackStreamSourcePreference: playbackState.playbackStreamSourcePreference,
             homeRecommendFeedSourcePreference: navigationState.homeRecommendFeedSourcePreference,
             guestModeEnabled: accountState.guestModeEnabled,
-            multiAccountEnabled: accountState.multiAccountEnabled,
-            playbackPlayableFallbackDeadlineExperimentEnabled:
-                overlayState.playbackPlayableFallbackDeadlineExperimentEnabled)
+            multiAccountEnabled: accountState.multiAccountEnabled)
         threadSafeRequestSettingsLock.withLock { $0 = next }
     }
 
