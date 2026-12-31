@@ -232,7 +232,9 @@ nonisolated enum PortraitFeedChromePolicy {
 @MainActor final class PortraitFeedTopToolbarModel: ObservableObject {
     @Published private(set) var isPortraitFeedActive = false
     @Published private(set) var isSwipeFeedMode = false
-    @Published private(set) var showsHomePageSwitcher = false
+    @Published var uploaderName: String?
+    @Published private var homeSwitcherEnabled = false
+    var showsHomePageSwitcher: Bool { homeSwitcherEnabled && uploaderName == nil }
     @Published private(set) var isVisible = false
     @Published private(set) var interactionCounts: PortraitFeedInteractionCounts? = nil
     @Published private(set) var verticalRailTrailingInset: CGFloat = 0
@@ -264,9 +266,7 @@ nonisolated enum PortraitFeedChromePolicy {
         if self.isSwipeFeedMode != isSwipeFeedMode {
             self.isSwipeFeedMode = isSwipeFeedMode
         }
-        if self.showsHomePageSwitcher != showsHomePageSwitcher {
-            self.showsHomePageSwitcher = showsHomePageSwitcher
-        }
+        if homeSwitcherEnabled != showsHomePageSwitcher { homeSwitcherEnabled = showsHomePageSwitcher }
         if self.isVisible != isVisible {
             self.isVisible = isVisible
         }

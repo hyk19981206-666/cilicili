@@ -66,7 +66,7 @@ import UIKit
     private let systemBackGestureDelegateLease = SystemBackGestureDelegateLease()
     private var observedSystemBackGestures: [UIGestureRecognizer] = []
     private var portraitBackStarts = Set<ObjectIdentifier>()
-    private lazy var portraitFallbackPan: UIPanGestureRecognizer = {
+    private(set) lazy var portraitFallbackPan: UIPanGestureRecognizer = {
         let pan = UIPanGestureRecognizer(target: self, action: #selector(finishPortraitFallback(_:)))
         pan.maximumNumberOfTouches = 1
         pan.delegate = self
@@ -130,7 +130,6 @@ import UIKit
     init(
         initialVideo: VideoItem, viewModel: VideoDetailViewModel, runtimeSettings: VideoDetailRuntimeSettingsStore,
         dependencies: AppDependencies, openVideoOwnerRoute: ((VideoOwner) -> Void)?,
-        openPortraitUploader: ((PortraitUploaderRoute) -> Void)? = nil,
         selectedContentTab: Binding<VideoDetailContentTab>,
         sheetRoute: Binding<VideoDetailSheetRoute?> = .constant(nil),
         splitColumnOverlay: VideoDetailSplitColumnOverlayController = VideoDetailSplitColumnOverlayController(),
@@ -183,12 +182,10 @@ import UIKit
             showCoinPicker: onShowCoinPicker, showFavoriteFolders: onShowFavoriteFolders,
             openUploaderSpace: { owner in openVideoOwnerRoute?(owner) },
             openUploaderSubmissions: { [weak self] in
-                guard let self, self.canNavigateFromPortraitFeed, let openPortraitUploader else { return }
-                let model = self.contentController.viewModel
-                guard model.allowsPortraitFeedPaging, let route = model.portraitFeed?.uploaderRoute(for: model.detail)
+                guard let self, self.canNavigateFromPortraitFeed,
+                    self.contentController.viewModel.enterUploaderFeed()
                 else { return }
-                model.suspendForPortraitUploader()
-                openPortraitUploader(route)
+                self.contentController.contentModel.activeSurfaceHost?.revealPortraitFeedControls()
             },
             enterPortraitFeed: { [weak self] in
                 guard let self else { return }
@@ -198,7 +195,7 @@ import UIKit
                     self.enterPortraitFeedPresentationIfPossible()
                 }
             },
-            navigateBack: { [weak self] in self?.contentController.navigateBack() })
+            navigateBack: { [weak self] in self?.navigateBackFromPortraitFeed() })
         // Pre-bind baseline portrait toolbar actions from Frame 0 so bottom-bar buttons work even while
         // the initial video playURL is still loading before `VideoDetailShellSurfaceHost` mounts.
         let toolbarModel = viewModel.portraitFeedTopToolbarModel
@@ -216,7 +213,7 @@ import UIKit
         toolbarModel.onPreparePushOverlayRoute = { [weak viewModel] in
             viewModel?.markRelatedVideoNavigation()
         }
-        toolbarModel.onBack = { [weak self] in self?.contentController.navigateBack() }
+        toolbarModel.onBack = viewModel.portraitFeedDetailActions?.navigateBack
         toolbarModel.onLike = { [weak viewModel] in viewModel?.togglePortraitFeedLike() }
         toolbarModel.onComment = { [weak viewModel] in viewModel?.showPortraitFeedComments() }
         toolbarModel.onCoin = onShowCoinPicker
@@ -617,13 +614,6 @@ import UIKit
         }
         syncPortraitFeedDarkBarAppearance()
         contentController.setBackgroundRenderFreezeActive(false)
-        let model = contentController.viewModel
-        if model.isCoveredByPortraitUploader {
-            Task { @MainActor [weak self] in
-                guard let self, self.isViewActive, !self.didPrepareForDismantle else { return }
-                await model.resumeAfterPortraitUploader()
-            }
-        }
     }
     private func reconcileTransparentNavigationBarSafeAreaIfNeeded() {
         guard !isCoveredByNativePlayerFullscreenPresentation, let navHost = parent,
@@ -1298,7 +1288,10 @@ import UIKit
     private func restoreSystemBackGestures() {
         guard let navigationController else { return }
         systemBackGestureDelegateLease.acquire(in: navigationController, owner: self)
-        if navigationController.interactiveContentPopGestureRecognizer == nil, portraitFallbackPan.view == nil {
+        // A paging route can enter an uploader feed without a new viewDidAppear.
+        if portraitFallbackPan.view == nil,
+            isPagingPortraitFeed || navigationController.interactiveContentPopGestureRecognizer == nil
+        {
             view.addGestureRecognizer(portraitFallbackPan)
         }
         let gestures = [
@@ -1386,12 +1379,24 @@ extension VideoDetailRotationBridgeViewController {
         setNeedsStatusBarAppearanceUpdate()
         setNeedsUpdateOfHomeIndicatorAutoHidden()
     }
+    private func navigateBackFromPortraitFeed() {
+        if contentController.viewModel.handleUploaderFeedBack() {
+            contentController.contentModel.activeSurfaceHost?.revealPortraitFeedControls()
+            return
+        }
+        contentController.navigateBack()
+    }
+
+    private var isUploaderFeed: Bool {
+        isPortraitFeedPresentationActive && contentController.viewModel.portraitFeed?.isUploaderSubmissions == true
+    }
+
     private var canNavigateFromPortraitFeed: Bool {
         guard isViewActive, isPortraitFeedPresentationActive, rotationCoordinator.isPortraitFullscreen,
             !rotationCoordinator.layoutLandscape, !rotationCoordinator.isTransitioning, !fullscreenStage.isActive,
             let window = view.window, window.bounds.height > window.bounds.width,
-            let navigationController, navigationController.viewControllers.count > 1,
-            navigationController.transitionCoordinator == nil, navigationController.presentedViewController == nil,
+            let navigationController, navigationController.transitionCoordinator == nil,
+            navigationController.presentedViewController == nil,
             !contentController.hasActiveSplitColumnOverlay,
             contentController.contentModel.activeSurfaceHost?.isScreenLocked != true
         else { return false }
@@ -1407,6 +1412,7 @@ extension VideoDetailRotationBridgeViewController {
         guard let navigationController, width > 0, touchX >= 0, touchX <= width else { return false }
         let inBackZone = PlayerPortraitBackMode.navigationPop.accepts(
             touchX: touchX, width: width, isPaging: isPagingPortraitFeed)
+        if isUploaderFeed { return gesture === portraitFallbackPan && inBackZone }
         return PlayerPortraitNativeSwipeBackPolicy.allowsPortraitSystemBackGesture(
             isEdgeBackGesture: gesture === navigationController.interactivePopGestureRecognizer && inBackZone,
             isContentBackGesture: gesture === navigationController.interactiveContentPopGestureRecognizer
@@ -1443,6 +1449,9 @@ extension VideoDetailRotationBridgeViewController {
 
     private func portraitFeedAllowsSystemBackGesture(_ gesture: UIGestureRecognizer) -> Bool {
         guard canNavigateFromPortraitFeed else { return false }
+        // Reject both UIKit pop recognizers at touch-down and again at shouldBegin.
+        if isUploaderFeed { return gesture === portraitFallbackPan }
+        guard (navigationController?.viewControllers.count ?? 0) > 1 else { return false }
         if gesture === portraitFallbackPan {
             return navigationController?.interactiveContentPopGestureRecognizer == nil
         }
@@ -1451,11 +1460,15 @@ extension VideoDetailRotationBridgeViewController {
 
     @objc private func finishPortraitFallback(_ pan: UIPanGestureRecognizer) {
         guard pan.state == .ended, portraitFeedAllowsSystemBackGesture(pan),
-            !observedSystemBackGestures.contains(where: { $0.state == .began || $0.state == .changed }),
-            VideoFullscreenInteractiveDragMetrics.shouldCommitRightSwipe(
-                distance: pan.translation(in: nil).x, speed: pan.velocity(in: nil).x)
+            !observedSystemBackGestures.contains(where: { $0.state == .began || $0.state == .changed })
         else { return }
-        contentController.navigateBack()
+        commitPortraitFallback(distance: pan.translation(in: nil).x, speed: pan.velocity(in: nil).x)
+    }
+
+    func commitPortraitFallback(distance: CGFloat, speed: CGFloat) {
+        guard VideoFullscreenInteractiveDragMetrics.shouldCommitRightSwipe(distance: distance, speed: speed)
+        else { return }
+        navigateBackFromPortraitFeed()
     }
 }
 

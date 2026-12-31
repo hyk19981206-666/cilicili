@@ -56,6 +56,7 @@ import UIKit
     @Environment(\.colorScheme) private var inheritedColorScheme
     @ObservedObject var model: VideoDetailSwiftUIContainerModel
     @ObservedObject var rotationCoordinator: PlaybackRotationCoordinator
+    @ObservedObject var portraitFeedStack: PortraitFeedStack
     let viewModel: VideoDetailViewModel
     let size: CGSize
     let safeAreaTop, safeAreaBottom, safeAreaLeading, safeAreaTrailing: CGFloat
@@ -141,7 +142,7 @@ import UIKit
                     x: layout.playerFrame.midX, y: layout.playerFrame.midY
                 ).disablingRotationTransaction(suppressesRotationAnimation).zIndex(2)
             }
-            if let session = viewModel.portraitFeed, viewModel.isPortraitFeedPresentationActive,
+            if let session = portraitFeedStack.current, session.isPresentationActive,
                 !isMiniPlayerTransferred, !rotationCoordinator.layoutLandscape
             {
                 PortraitFeedRecoveryOverlay(
@@ -336,7 +337,8 @@ import UIKit
                         .zIndex(1)
                 }
                 VideoDetailInteractivePlayerLayer(
-                    model: model, rotationCoordinator: rotationCoordinator, viewModel: viewModel, size: proxy.size,
+                    model: model, rotationCoordinator: rotationCoordinator, portraitFeedStack: viewModel.portraitFeedStack,
+                    viewModel: viewModel, size: proxy.size,
                     safeAreaTop: model.rootSafeAreaInsets.top, safeAreaBottom: model.rootSafeAreaInsets.bottom,
                     safeAreaLeading: model.rootSafeAreaInsets.left, safeAreaTrailing: model.rootSafeAreaInsets.right,
                     dependencies: dependencies, runtimeSettings: runtimeSettings,

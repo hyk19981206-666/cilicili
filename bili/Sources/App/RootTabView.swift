@@ -456,10 +456,6 @@ struct RootTabView: View {
             prewarmVideoRoute: beginPlaybackPreload,
             openPgcSeasonRoute: openPgcSeasonRoute,
             openVideoOwnerRoute: openVideoOwnerRoute,
-            openPortraitUploader: { pushRootRoute($0) },
-            openSubmissionFeed: { route in
-                openVideoPayload(video: route.startVideo, route: route, traceSource: "openSubmissionFeed")
-            },
             openAppURL: openAppURL,
             openSearchKeyword: openSearchKeyword
         )

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import UIKit
 
@@ -28,6 +29,20 @@ nonisolated enum PortraitFeedAutoAdvancePolicy {
     }
 }
 
+/// A single return point is sufficient because uploader feeds cannot be nested.
+@MainActor final class PortraitFeedStack: ObservableObject {
+    struct ReturnPoint {
+        let session: PortraitFeedSession
+        let video: VideoItem
+        let cid: Int?
+        let time: TimeInterval
+        let wasPlaying: Bool
+        var frame: UIImage?
+    }
+    @Published var current: PortraitFeedSession?
+    var saved: ReturnPoint?
+}
+
 @MainActor struct PortraitFeedStandbyEntry {
     let bvid: String
     let cid: Int
@@ -51,6 +66,60 @@ extension VideoDetailViewModel {
             && playbackContentMode == .video && !isPlaybackInvalidatedForNavigation
             && !isPlaybackTerminatedForNavigation && stablePlayerViewModel?.isFullscreenScreenLocked != true
     }
+    @discardableResult
+    func enterUploaderFeed(fetch: UploaderSubmissionPageProvider.Fetch? = nil) -> Bool {
+        guard allowsPortraitFeedPaging, let outer = portraitFeed, outer.canSwitchStream,
+            portraitFeedStack.saved == nil, !outer.isUploaderSubmissions, outer.currentVideo?.bvid == detail.bvid,
+            let owner = detail.owner, owner.mid > 0
+        else { return false }
+        let provider: UploaderSubmissionPageProvider
+        if let fetch {
+            provider = UploaderSubmissionPageProvider(owner: owner, fetch: fetch)
+        } else {
+            provider = UploaderSubmissionPageProvider(owner: owner, api: api)
+        }
+        let submissions = PortraitFeedSession(
+            startVideo: detail, candidates: [detail], source: nil, providers: [provider],
+            allowsVerticalPaging: true, verticalOnlyFilter: false, streamKind: .uploaderSubmissions)
+        portraitFeedStack.saved = PortraitFeedStack.ReturnPoint(
+            session: outer, video: detail, cid: selectedCID, time: currentPlaybackResumeTime(),
+            wasPlaying: currentPlaybackIntent())
+        switchPortraitSession(from: outer, to: submissions)
+        portraitFeedTopToolbarModel.uploaderName = owner.name.trimmedNil.flatMap { $0 == "Unknown" ? nil : $0 }
+            ?? "UP 主 \(owner.mid)"
+        submissions.activate(owner: self)
+        return true
+    }
+
+    private func switchPortraitSession(from old: PortraitFeedSession, to new: PortraitFeedSession) {
+        // An already pending related-autoplay request must not take over the new queue.
+        playbackCompletionTask?.cancel()
+        playbackCompletionTask = nil
+        playbackCompletionTaskToken = nil
+        clearPortraitFeedStandby()
+        old.endPresentation()
+        new.pagingPresenter = old.pagingPresenter
+        old.pagingPresenter = nil
+        portraitFeed = new
+    }
+
+    /// Consume back even during a paging animation. Never let a second gesture pop the outer route.
+    func handleUploaderFeedBack() -> Bool {
+        guard let saved = portraitFeedStack.saved, let submissions = portraitFeed,
+            submissions.isUploaderSubmissions, submissions.isPresentationActive
+        else { return false }
+        guard allowsPortraitFeedPaging, !submissions.deferUploaderReturnIfPaging() else { return true }
+        switchPortraitSession(from: submissions, to: saved.session)
+        portraitFeedStack.saved = nil
+        portraitFeedTopToolbarModel.uploaderName = nil
+        saved.session.resumePresentation(showing: saved.video)
+        guard detail.bvid != saved.video.bvid else { return true }
+        saved.session.pagingPresenter?.portraitFeedPrepareReturn(to: saved.video, frame: saved.frame)
+        switchToPortraitFeedVideo(saved.video, startsPlayback: saved.wasPlaying, restoring: saved)
+        saved.session.pagingPresenter?.portraitFeedPagingDidSettle(switchedTo: saved.video)
+        return true
+    }
+
     func clearPortraitFeedStandby() {
         portraitFeedStandbyTask?.cancel()
         portraitFeedStandbyTask = nil
@@ -154,24 +223,40 @@ extension VideoDetailViewModel {
     /// reports history; every pending request of the previous video is cancelled or ignored on arrival.
     /// `startsPlayback` is 播完自动切到下一条: the next video plays although the one before has stopped at its end.
     func switchToPortraitFeedVideo(_ video: VideoItem, startsPlayback: Bool = false) {
+        switchToPortraitFeedVideo(video, startsPlayback: startsPlayback, restoring: nil)
+    }
+
+    private func switchToPortraitFeedVideo(
+        _ video: VideoItem, startsPlayback: Bool, restoring saved: PortraitFeedStack.ReturnPoint?
+    ) {
         guard allowsPortraitFeedPaging, !VideoListenQueueBuilder.representsSameVideo(video, detail) else { return }
+        if portraitFeedStack.saved?.video.bvid == detail.bvid, portraitFeedStack.saved?.frame == nil {
+            // Delay frame capture until the user actually leaves the anchor.
+            portraitFeedStack.saved?.frame = stablePlayerViewModel?.makePlaybackTransitionSnapshot()?.image
+        }
         playbackCompletionTask?.cancel()
         playbackCompletionTask = nil
         playbackCompletionTaskToken = nil
         cancelSupplementalWork()
         cancelRelatedLoadingTask()
-        isAwaitingInitialManualPlayback = !startsPlayback && !libraryStore.videoDetailAutoplayEnabled
+        isAwaitingInitialManualPlayback = !startsPlayback && (saved != nil || !libraryStore.videoDetailAutoplayEnabled)
         isAwaitingRelatedVideoReturnPlayback = false
-        pendingAutomaticPlaybackIntent = startsPlayback ? true : nil
+        pendingAutomaticPlaybackIntent = (saved != nil || startsPlayback) ? startsPlayback : nil
         if playbackOptions.recordsPlaybackHistory { libraryStore.recordSessionWatchedVideo(bvid: video.bvid) }
         let previousPlaybackRate = stablePlayerViewModel?.playbackRate ?? .x10
-        let targetCID = Self.portraitPlaybackCID(for: video)
+        let targetCID = saved?.cid ?? Self.portraitPlaybackCID(for: video)
         let standbyHit = targetCID.flatMap { consumePortraitFeedStandby(for: video.bvid, cid: $0) }
         applySwitchedVideoContent(
             video, targetCID: targetCID, didResolveResume: !playbackOptions.resumesPlaybackHistory,
             reloadsInlineContent: false, setsLoadedState: true)
         portraitFeedNeedsInlineContentReload = true
-        if portraitFeed?.activeStreamSource != .story {
+        if let saved {
+            // The saved part and position take priority over local and cloud history, including in private mode.
+            manuallySelectedPageCID = targetCID
+            pendingPlaybackHistoryResumeCID = targetCID
+            pendingPlaybackHistoryResumeTime = saved.time
+            didResolveCloudHistoryResume = true
+        } else if portraitFeed?.activeStreamSource != .story {
             beginCloudHistoryResumeFetchIfNeeded()
         }
         let switchedBVID = video.bvid
@@ -191,6 +276,7 @@ extension VideoDetailViewModel {
                     isAwaitingInitialManualPlayback && !shouldAutoplay)
                 standby.playerViewModel.setRelatedVideoReturnPlaybackPrompt(false)
                 stablePlayerViewModel = standby.playerViewModel
+                pendingAutomaticPlaybackIntent = nil
                 syncPlayerIdentityRenderStore()
                 observePlaybackErrors(standby.playerViewModel, variant: standby.selectedVariant)
                 observeFirstFrameMetrics(
@@ -326,6 +412,7 @@ extension VideoDetailViewModel {
     }
     /// Toggles vertical-only filtering inside 「竖屏刷视频」 mode, persisting preference and updating the live queue.
     func setPortraitFeedVerticalOnly(_ enabled: Bool) {
+        guard portraitFeed?.isUploaderSubmissions != true else { return }
         libraryStore.setPortraitFeedVerticalOnlyEnabled(enabled)
         clearPortraitFeedStandby()
         portraitFeed?.setVerticalOnlyFilter(enabled)
@@ -431,6 +518,14 @@ extension VideoDetailViewModel {
         clearPortraitFeedStandby()
         guard let portraitFeed, portraitFeed.isPresentationActive else { return }
         portraitFeed.endPresentation()
+        // A playback failure can collapse directly to inline detail instead of pushing a detail route.
+        if let saved = portraitFeedStack.saved {
+            saved.session.pagingPresenter = portraitFeed.pagingPresenter
+            portraitFeed.pagingPresenter = nil
+            self.portraitFeed = saved.session
+            portraitFeedStack.saved = nil
+            portraitFeedTopToolbarModel.uploaderName = nil
+        }
         guard portraitFeedNeedsInlineContentReload, !isPlaybackInvalidatedForNavigation else { return }
         portraitFeedNeedsInlineContentReload = false
         scheduleRelatedLoadIfNeeded()

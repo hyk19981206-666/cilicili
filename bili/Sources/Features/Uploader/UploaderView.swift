@@ -70,26 +70,6 @@ extension UploaderViewModel {
     }
 }
 
-nonisolated struct PortraitUploaderRoute: Hashable, Sendable {
-    let owner: VideoOwner
-    let currentBVID: String
-}
-
-nonisolated enum UploaderSpaceEntry: Equatable, Sendable {
-    case standard
-    case portraitSwipe(currentBVID: String)
-
-    var initialSection: UploaderSpaceSection { opensSubmissionFeed ? .videos : .home }
-    var highlightedBVID: String? {
-        if case .portraitSwipe(let bvid) = self { return bvid }
-        return nil
-    }
-    var opensSubmissionFeed: Bool {
-        if case .portraitSwipe = self { return true }
-        return false
-    }
-}
-
 struct UploaderView: View {
     @EnvironmentObject private var dependencies: AppDependencies
     @EnvironmentObject private var sessionStore: SessionStore
@@ -97,13 +77,11 @@ struct UploaderView: View {
     let allowsPullToRefresh: Bool
     let horizontalInset: CGFloat?
     let isPresentedInSheet: Bool
-    let entry: UploaderSpaceEntry
     @StateObject private var holder = UploaderViewModelHolder()
     init(
         owner: VideoOwner, allowsPullToRefresh: Bool = true, horizontalInset: CGFloat? = nil,
-        isPresentedInSheet: Bool = false, entry: UploaderSpaceEntry = .standard
+        isPresentedInSheet: Bool = false
     ) {
-        self.entry = entry
         self.owner = owner
         self.allowsPullToRefresh = allowsPullToRefresh
         self.horizontalInset = horizontalInset
@@ -115,7 +93,7 @@ struct UploaderView: View {
                 UploaderSpaceContentView(
                     owner: owner, viewModel: viewModel, allowsPullToRefresh: allowsPullToRefresh,
                     horizontalInset: horizontalInset ?? LibraryStore.standardPageHorizontalInset,
-                    isPresentedInSheet: isPresentedInSheet, entry: entry)
+                    isPresentedInSheet: isPresentedInSheet)
             } else {
                 InitialContentLoadingView(title: "正在加载 UP 主主页").allowsHitTesting(false).accessibilityLabel(
                     "正在加载 UP 主主页"
@@ -315,24 +293,9 @@ struct UploaderSpaceContentView: View {
     let owner: VideoOwner
     @ObservedObject var viewModel: UploaderViewModel
     let allowsPullToRefresh: Bool
-    let horizontalInset: CGFloat
-    let isPresentedInSheet: Bool
-    let entry: UploaderSpaceEntry
-    @State private var selectedSection: UploaderSpaceSection
-
-    init(
-        owner: VideoOwner, viewModel: UploaderViewModel, allowsPullToRefresh: Bool,
-        horizontalInset: CGFloat, isPresentedInSheet: Bool, entry: UploaderSpaceEntry
-    ) {
-        self.owner = owner
-        self.viewModel = viewModel
-        self.allowsPullToRefresh = allowsPullToRefresh
-        self.horizontalInset = horizontalInset
-        self.isPresentedInSheet = isPresentedInSheet
-        self.entry = entry
-        _selectedSection = State(initialValue: entry.initialSection)
-    }
-
+    var horizontalInset: CGFloat = LibraryStore.regularPageHorizontalInset
+    var isPresentedInSheet = false
+    @State private var selectedSection: UploaderSpaceSection = .home
     @State private var containerSize: CGSize = .zero
     @State private var trailingChromeClearance: CGFloat = 0
     @State private var showsScrolledTitle = false
@@ -596,7 +559,7 @@ struct UploaderSpaceContentView: View {
             }.adaptiveReadableWidth(maxWidth: AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
         case .videos:
             UploaderVideosSection(
-                viewModel: viewModel, metrics: metrics, entry: entry,
+                viewModel: viewModel, metrics: metrics,
                 onActionFeedback: { isSuccess, message in
                     presentActionFeedback(isSuccess: isSuccess, message: message)
                 }

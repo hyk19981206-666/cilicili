@@ -274,13 +274,15 @@ struct SurfaceOnlyPlayerOverlayRoot: View {
             feedActive: isPortraitFeedChromeActive, stageLoaned: state.isFullscreenStageLoaned)
     }
     private var portraitFeedGestures: PlayerSurfacePortraitFeedGestures? {
-        guard isPortraitFeedChromeActive, let session = detailViewModel.portraitFeed, session.allowsVerticalPaging
+        guard isPortraitFeedChromeActive, detailViewModel.portraitFeed?.allowsVerticalPaging == true
         else { return nil }
+        // The surface and its coordinator survive a stream switch. Resolve the active session per gesture.
+        let stack = detailViewModel.portraitFeedStack
         return PlayerSurfacePortraitFeedGestures(
-            onPagingBegan: { session.beginPagingGesture() },
-            onPagingChanged: { session.updatePagingGesture(translationY: $0) },
-            onPagingEnded: { session.endPagingGesture(translationY: $0, velocityY: $1, cancelled: $2) },
-            onAccessibilityPage: { session.page($0) },
+            onPagingBegan: { stack.current?.beginPagingGesture() ?? false },
+            onPagingChanged: { stack.current?.updatePagingGesture(translationY: $0) },
+            onPagingEnded: { stack.current?.endPagingGesture(translationY: $0, velocityY: $1, cancelled: $2) },
+            onAccessibilityPage: { stack.current?.page($0) },
             onOpenUploader: { [weak detailViewModel] in
                 detailViewModel?.portraitFeedDetailActions?.openUploaderSubmissions()
             })

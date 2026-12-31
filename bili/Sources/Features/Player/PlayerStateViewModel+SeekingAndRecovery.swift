@@ -338,28 +338,19 @@ extension PlayerStateViewModel {
         invalidatePictureInPicturePlaybackState()
         rescheduleTimeObserverIfNeeded()
     }
-    @discardableResult func restoreAudioAfterCancelledNavigation(resumingPortraitFeed: Bool = false) -> Bool {
+    @discardableResult func restoreAudioAfterCancelledNavigation() -> Bool {
         guard !isTerminated, let navigationAudioSuspension else { return false }
         self.navigationAudioSuspension = nil
         guard surfaceView != nil else { return false }
         ActivePlaybackCoordinator.shared.activate(self)
         engine.setVolume(navigationAudioSuspension.volume)
         engine.setMuted(navigationAudioSuspension.isMuted)
-        // A paused, retained feed item normally still holds the exact frame. Avoid a second seek on pop.
-        let resumeTime = navigationAudioSuspension.resumeTime
-        let needsSeek = !resumingPortraitFeed
-            || abs((engine.snapshot(durationHint: durationHint).currentTime ?? 0) - resumeTime) > 0.25
-        if resumingPortraitFeed { engine.setTemporaryAudioSuppressed(false) }
-        if resumeTime > 0.25, needsSeek {
-            applyStartupResumeTime(resumeTime, reason: "cancelledNavigation")
+        if navigationAudioSuspension.resumeTime > 0.25 {
+            applyStartupResumeTime(navigationAudioSuspension.resumeTime, reason: "cancelledNavigation")
         }
         if navigationAudioSuspension.shouldResumePlayback {
             wantsAutoplay = true
-            if engine.hasMedia, canActivatePlayback() {
-                resumePreparedPlaybackAfterSeek()
-            } else if resumingPortraitFeed, !engine.hasMedia, canActivatePlayback() {
-                play()
-            }
+            if engine.hasMedia, canActivatePlayback() { resumePreparedPlaybackAfterSeek() }
         }
         return true
     }

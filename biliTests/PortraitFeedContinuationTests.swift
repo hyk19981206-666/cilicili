@@ -1144,7 +1144,7 @@ final class PortraitFeedContinuationTests: XCTestCase {
     func canFinishPortraitFeedAutoAdvance(from bvid: String) -> Bool { canFinishAutoAdvance }
 }
 
-@MainActor private final class FakePagingPresenter: PortraitFeedPagingPresenting {
+@MainActor final class FakePagingPresenter: PortraitFeedPagingPresenting {
     var portraitFeedPagingContainerHeight: CGFloat = 800
     var completesImmediately = true
     private var pendingCompletion: (@MainActor () -> Void)?

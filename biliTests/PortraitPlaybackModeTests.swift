@@ -2315,23 +2315,40 @@ final class PortraitPlaybackModeTests: XCTestCase {
     }
 
     @MainActor
-    func testPagingSurfaceNeverSeeksAndCommitsOnlyRightHalfLeftSwipe() {
+    func testPagingSurfaceNeverSeeksAndCommitsOnlyRightHalfLeftSwipe() throws {
+        let dependencies = AppDependencies()
+        let seed = video("BV1", cid: 42).fillingMissingOwner(VideoOwner(mid: 42, name: "UP", face: nil))
+        let model = VideoDetailViewModel(
+            seedVideo: seed, api: dependencies.api, libraryStore: dependencies.libraryStore,
+            sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService,
+            playbackOptions: .performanceTest)
+        defer { model.stopPlaybackForDeallocation() }
+        let outer = PortraitFeedSession(startVideo: seed, candidates: [seed], source: nil, providers: [])
+        VideoDetailViewModelHolder.applyPortraitFeedIfNeeded(
+            model, portraitFeed: outer, seedVideo: seed, libraryStore: dependencies.libraryStore)
         var seeks = 0
         var opens = 0
         var pages = 0
         let feed = PlayerSurfacePortraitFeedGestures(
             onPagingBegan: { pages += 1; return true }, onPagingChanged: { _ in },
-            onPagingEnded: { _, _, _ in }, onAccessibilityPage: { _ in }, onOpenUploader: { opens += 1 })
-        var overlay = BiliPlayerUIKitSurfaceGestureOverlay(
-            clock: PlayerPlaybackClock(), durationHint: 120, canSeek: true, allowsDoubleTapPlaybackToggle: true,
-            onSingleTap: {}, onDoubleTap: {}, onBeginSpeedBoost: { false }, onUpdateSpeedBoost: { _, _ in },
-            onEndSpeedBoost: { _ in }, onHorizontalSeekStart: { _ in seeks += 1 },
-            onHorizontalSeekChanged: { _, _ in }, onHorizontalSeekEnded: { _ in }, onHorizontalSeekCancelled: {},
-            onHorizontalSeekCancelPendingChanged: { _ in }, threeZoneVerticalGestureEnabled: false,
-            pinchFullscreenGestureEnabled: false, isFullscreenActive: true, onRequestFullscreen: nil,
-            onExitFullscreen: nil, systemValueProvider: { _ in 0.5 }, onVerticalAdjustmentBegan: { _, _ in },
-            onVerticalAdjustmentChanged: { _, _ in }, onVerticalAdjustmentEnded: {},
-            portraitFeedPaging: feed, portraitBackMode: .navigationPop, allowsHorizontalSurfaceSeek: true)
+            onPagingEnded: { _, _, _ in }, onAccessibilityPage: { _ in },
+            onOpenUploader: {
+                opens += 1
+                model.enterUploaderFeed { _, _ in nil }
+            })
+        @MainActor func makeOverlay(fullscreen: Bool) -> BiliPlayerUIKitSurfaceGestureOverlay {
+            BiliPlayerUIKitSurfaceGestureOverlay(
+                clock: PlayerPlaybackClock(), durationHint: 120, canSeek: true, allowsDoubleTapPlaybackToggle: true,
+                onSingleTap: {}, onDoubleTap: {}, onBeginSpeedBoost: { false }, onUpdateSpeedBoost: { _, _ in },
+                onEndSpeedBoost: { _ in }, onHorizontalSeekStart: { _ in seeks += 1 },
+                onHorizontalSeekChanged: { _, _ in }, onHorizontalSeekEnded: { _ in }, onHorizontalSeekCancelled: {},
+                onHorizontalSeekCancelPendingChanged: { _ in }, threeZoneVerticalGestureEnabled: false,
+                pinchFullscreenGestureEnabled: false, isFullscreenActive: fullscreen, onRequestFullscreen: nil,
+                onExitFullscreen: nil, systemValueProvider: { _ in 0.5 }, onVerticalAdjustmentBegan: { _, _ in },
+                onVerticalAdjustmentChanged: { _, _ in }, onVerticalAdjustmentEnded: {},
+                portraitFeedPaging: fullscreen ? feed : nil, portraitBackMode: fullscreen ? .navigationPop : .disabled)
+        }
+        var overlay = makeOverlay(fullscreen: true)
         let view = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         let coordinator = overlay.makeCoordinator()
         coordinator.install(on: view)
@@ -2352,14 +2369,19 @@ final class PortraitPlaybackModeTests: XCTestCase {
         drag(300, -120, dy: -120)
         XCTAssertEqual(pages, 1)
         XCTAssertEqual(opens, 0)
+        XCTAssertTrue(model.portraitFeed === outer)
         drag(220, -120)
         XCTAssertEqual(opens, 1)
+        let submissions = try XCTUnwrap(model.portraitFeed)
+        XCTAssertTrue(submissions.isUploaderSubmissions)
+        XCTAssertTrue(model.portraitFeedStack.saved?.session === outer)
         overlay.allowsHorizontalSurfaceSeek = false
         coordinator.update(parent: overlay, on: view)
         XCTAssertTrue(coordinator.debugShouldBeginPan(
             fallbackLocation: CGPoint(x: 220, y: 280), velocity: CGPoint(x: -700, y: 0), in: view))
         drag(220, -120)
         XCTAssertEqual(opens, 2)
+        XCTAssertTrue(model.portraitFeed === submissions)
         XCTAssertEqual(seeks, 0)
 
         overlay.portraitFeedPaging = nil
@@ -2373,6 +2395,10 @@ final class PortraitPlaybackModeTests: XCTestCase {
         coordinator.update(parent: overlay, on: view)
         drag(420, 110)
         XCTAssertEqual(seeks, 2)
+        view.frame = CGRect(x: 0, y: 0, width: 390, height: 320)
+        coordinator.update(parent: makeOverlay(fullscreen: false), on: view)
+        drag(220, -120)
+        XCTAssertEqual(seeks, 3)
         XCTAssertEqual(opens, 2)
     }
 
@@ -2385,8 +2411,9 @@ final class PortraitPlaybackModeTests: XCTestCase {
 
         let video = try JSONDecoder.bili.decode(
             VideoItem.self,
-            from: Data(#"{"bvid":"BV1portraitPop","title":"竖屏原生右滑返回测试","dimension":{"width":1080,"height":1920}}"#.utf8))
-        let session = PortraitFeedSession(startVideo: video, candidates: [video], source: nil, allowsVerticalPaging: true)
+            from: Data(#"{"bvid":"BV1portraitPop","owner":{"mid":42,"name":"UP"},"title":"竖屏原生右滑返回测试","dimension":{"width":1080,"height":1920}}"#.utf8))
+        var routePops = 0
+        let session = PortraitFeedSession(startVideo: video, candidates: [video], source: nil, providers: [])
         let viewModel = VideoDetailViewModel(
             seedVideo: video, api: dependencies.api, libraryStore: dependencies.libraryStore,
             sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService)
@@ -2403,7 +2430,7 @@ final class PortraitPlaybackModeTests: XCTestCase {
             openVideoOwnerRoute: nil, selectedContentTab: tabBinding, onShowNetworkDiagnostics: {},
             onShowFavoriteFolders: {}, onShowCoinPicker: {}, onOpenCommentComposer: { _ in }, onShowDanmakuSettings: {},
             onPresentPlayerMoreControls: { _, _ in }, onDismissPlayerMoreControls: {}, onReply: { _ in },
-            onSystemChromeVisibilityChange: { _ in }, onNavigateBack: {})
+            onSystemChromeVisibilityChange: { _ in }, onNavigateBack: { routePops += 1 })
         defer {
             bridge.prepareForDismantle()
             viewModel.stopPlaybackForNavigation()
@@ -2427,6 +2454,29 @@ final class PortraitPlaybackModeTests: XCTestCase {
         XCTAssertTrue(bridge.allowsPortraitBackStart(contentPop, touchX: 195, width: 390))
         XCTAssertFalse(bridge.allowsPortraitBackStart(contentPop, touchX: 195.1, width: 390))
         XCTAssertFalse(bridge.gestureRecognizerShouldBegin(contentPop), "没有触摸起点时不能触发返回")
+
+        for enabled in [true, false] {
+            dependencies.libraryStore.setPortraitNativeSwipeBackEnabled(enabled)
+            XCTAssertTrue(viewModel.enterUploaderFeed { _, _ in nil })
+            XCTAssertFalse(bridge.allowsPortraitBackStart(edgePop, touchX: 0, width: 390))
+            XCTAssertFalse(bridge.allowsPortraitBackStart(contentPop, touchX: 195, width: 390))
+            XCTAssertTrue(bridge.allowsPortraitBackStart(bridge.portraitFallbackPan, touchX: 0, width: 390))
+            XCTAssertTrue(bridge.allowsPortraitBackStart(bridge.portraitFallbackPan, touchX: 195, width: 390))
+            XCTAssertFalse(bridge.allowsPortraitBackStart(bridge.portraitFallbackPan, touchX: 195.1, width: 390))
+            if enabled {
+                bridge.commitPortraitFallback(distance: 10, speed: 0)
+                XCTAssertTrue(viewModel.portraitFeed?.isUploaderSubmissions == true)
+                bridge.commitPortraitFallback(distance: 130, speed: 800)
+            } else {
+                viewModel.portraitFeedTopToolbarModel.onBack?()
+            }
+            XCTAssertTrue(viewModel.portraitFeed === session)
+            XCTAssertEqual(routePops, 0)
+            XCTAssertTrue(bridge.allowsPortraitBackStart(edgePop, touchX: 5, width: 390))
+            XCTAssertTrue(bridge.allowsPortraitBackStart(contentPop, touchX: 195, width: 390))
+        }
+        viewModel.portraitFeedTopToolbarModel.onBack?()
+        XCTAssertEqual(routePops, 1)
     }
 }
 

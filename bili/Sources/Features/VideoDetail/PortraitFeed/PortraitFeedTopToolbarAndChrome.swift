@@ -124,7 +124,27 @@ struct PortraitFeedTopToolbarModifier: ViewModifier {
             }
         }.toolbar {
             if model.isVisible {
-                if showsTopBarHomeSwitcherPill {
+                if let name = model.uploaderName {
+                    ToolbarItem(placement: .topBarLeading) {
+                        HStack(spacing: 4) {
+                            Text(name).truncationMode(.tail)
+                            Text("的作品").fixedSize()
+                        }
+                        .font(.system(size: 16, weight: .semibold))
+                        .lineLimit(1)
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: min(208, toolbarContainerWidth * 0.45))
+                        .padding(.horizontal, 14)
+                        .frame(height: PortraitFeedSwipeBottomActionPillLayout.clearGlassButtonDiameter)
+                        .biliPlayerClearGlass(interactive: false, in: Capsule())
+                        .environment(\.colorScheme, .dark)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("\(name) 的作品")
+                        .accessibilityIdentifier("ui.player.portraitFeed.uploaderTitle")
+                    }
+                    .sharedBackgroundVisibility(.hidden)
+                    ToolbarSpacer(.fixed, placement: .topBarLeading)
+                } else if showsTopBarHomeSwitcherPill {
                     ToolbarItem(placement: .topBarLeading) {
                         PortraitFeedHomeSwitcherMenu(
                             visibleOptions: visibleHomePageOptions,
@@ -149,7 +169,9 @@ struct PortraitFeedTopToolbarModifier: ViewModifier {
                         accessibilityLabel: "进入视频详情页",
                         accessibilityIdentifier: "ui.player.portraitFeed.collapse"
                     ) {
-                        if model.showsHomePageSwitcher, let (video, resumeTime) = model.onPrepareOpenDetailRoute?() {
+                        if model.showsHomePageSwitcher || model.uploaderName != nil,
+                            let (video, resumeTime) = model.onPrepareOpenDetailRoute?()
+                        {
                             homeSwitcherActions.onOpenVideoDetail(video, resumeTime)
                         } else {
                             model.onCollapse?()
@@ -232,7 +254,7 @@ struct PortraitFeedTopToolbarModifier: ViewModifier {
                             }
                             .foregroundStyle(.white)
                             .environment(\.colorScheme, .dark)
-                            .accessibilityLabel("返回")
+                            .accessibilityLabel(model.uploaderName == nil ? "返回" : "返回推荐流")
                             .accessibilityIdentifier("ui.player.portraitFeed.back")
                         }
                     }
@@ -291,7 +313,7 @@ struct PortraitFeedTopToolbarModifier: ViewModifier {
                         } else {
                             PortraitFeedClearGlassCircleButton(
                                 systemName: "chevron.backward",
-                                accessibilityLabel: "返回",
+                                accessibilityLabel: model.uploaderName == nil ? "返回" : "返回推荐流",
                                 accessibilityIdentifier: "ui.player.portraitFeed.back"
                             ) {
                                 model.onBack?()

@@ -8,115 +8,265 @@ import XCTest
 
     private func video(_ id: String, owner: VideoOwner? = nil) -> VideoItem {
         VideoItem(
-            bvid: id, aid: 1, title: id, pic: nil, desc: nil, duration: 60, pubdate: nil,
+            bvid: id, aid: nil, title: id, pic: nil, desc: nil, duration: 60, pubdate: nil,
             owner: owner, stat: nil, cid: 7, pages: nil,
             dimension: VideoDimension(width: 1920, height: 1080, rotate: 0))
     }
 
-    func testSpaceEntryScopesInitialSectionBadgeAndPlayback() {
-        let ordinary = UploaderSpaceEntry.standard
-        let swipe = UploaderSpaceEntry.portraitSwipe(currentBVID: "BV2")
-        XCTAssertEqual(ordinary.initialSection, .home)
-        XCTAssertNil(ordinary.highlightedBVID)
-        XCTAssertFalse(ordinary.opensSubmissionFeed)
-        XCTAssertEqual(swipe.initialSection, .videos)
-        XCTAssertEqual(swipe.highlightedBVID, "BV2")
-        XCTAssertTrue(swipe.opensSubmissionFeed)
-    }
-
-    func testUploaderSwipeRequiresActivePagingCurrentVideoAndValidOwner() {
-        let start = video("BV1", owner: owner)
-        let feed = PortraitFeedSession(startVideo: start, candidates: [start], source: nil)
-        XCTAssertEqual(feed.uploaderRoute(for: start), PortraitUploaderRoute(owner: owner, currentBVID: "BV1"))
-        XCTAssertNil(feed.uploaderRoute(for: video("BV2", owner: owner)))
-        XCTAssertNil(feed.uploaderRoute(for: video("BV1")))
-        for mid in [0, -1] {
-            XCTAssertNil(feed.uploaderRoute(for: video("BV1", owner: VideoOwner(mid: mid, name: "", face: nil))))
-        }
-        feed.endPresentation()
-        XCTAssertNil(feed.uploaderRoute(for: start))
-        let single = PortraitFeedSession(
-            startVideo: start, candidates: [start], source: nil, allowsVerticalPaging: false)
-        XCTAssertNil(single.uploaderRoute(for: start))
-    }
-
-    func testSubmissionRoutePreservesNeighborsAndBlocksRecursiveSpaceAndRelatedVideos() throws {
+    private func makeModel(_ seed: VideoItem, paging: Bool = true) -> VideoDetailViewModel {
         let dependencies = AppDependencies()
-        let model = UploaderViewModel(seedOwner: owner, api: dependencies.api)
-        let selected = video("BV2")
-        model.videos = [video("BV1"), selected, video("BV3"), selected]
-        let route = try XCTUnwrap(model.makeSubmissionFeedRoute(startingAt: selected))
-        let session = route.session
-        XCTAssertEqual(route.startVideo.owner, owner)
-        XCTAssertEqual(session.currentVideo?.bvid, selected.bvid)
-        XCTAssertEqual(session.neighbor(.previous)?.bvid, "BV1")
-        XCTAssertEqual(session.neighbor(.next)?.bvid, "BV3")
-        XCTAssertTrue(session.items.allSatisfy { $0.owner == owner })
-        XCTAssertTrue(session.allowsVerticalPaging)
-        XCTAssertFalse(session.verticalOnlyFilter)
-        XCTAssertTrue(session.isUploaderSubmissions)
-        XCTAssertEqual(session.activeStreamSource, .uploaderSubmissions)
-        XCTAssertNil(session.uploaderRoute(for: route.startVideo))
-        model.videos = [selected]
-        let single = try XCTUnwrap(model.makeSubmissionFeedRoute(startingAt: selected)).session
-        single.appendRelatedVideosIfNeeded([video("BVRelated")], for: selected.bvid)
-        single.synchronizeCurrentVideo(video("BVUnrelated"))
-        XCTAssertEqual(single.items.map(\.bvid), [selected.bvid])
-        XCTAssertTrue(PortraitFeedSession.defaultProviders(
-            startBVID: selected.bvid, opensFromSourceList: false, streamKind: .uploaderSubmissions,
-            api: dependencies.api, libraryStore: dependencies.libraryStore).isEmpty)
+        let model = VideoDetailViewModel(
+            seedVideo: seed, api: dependencies.api, libraryStore: dependencies.libraryStore,
+            sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService,
+            playbackOptions: .performanceTest)
+        let feed = PortraitFeedSession(
+            startVideo: seed, candidates: [video("BVBefore"), seed, video("BVAfter")],
+            source: nil, providers: [], allowsVerticalPaging: paging)
+        VideoDetailViewModelHolder.applyPortraitFeedIfNeeded(
+            model, portraitFeed: feed, seedVideo: seed, libraryStore: dependencies.libraryStore)
+        return model
     }
 
-    func testProviderAdvancesCursorDeduplicatesAndStopsAtLastPage() async throws {
-        let old = UploaderVideoPageCursor(aid: "2", next: 3)
-        let next = UploaderVideoPageCursor(aid: "3", next: 4)
-        let overlap = video("BV1")
-        let second = video("BV2")
-        let third = video("BV3", owner: owner)
+    private func attachPlayer(to model: VideoDetailViewModel, playing: Bool) -> PlayerLifecycleEngineSpy {
+        let engine = PlayerLifecycleEngineSpy(isPlaying: playing)
+        engine.snapshotTime = 17
+        let player = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "投稿", referer: "https://www.bilibili.com", engine: engine)
+        player.setPlaybackIntent(playing)
+        model.stablePlayerViewModel = player
+        return engine
+    }
+
+    func testEntryAndSameVideoReturnKeepPlayerAndPausedOrPlayingState() async throws {
+        for playing in [true, false] {
+            let start = video("BV2", owner: owner)
+            let model = makeModel(start)
+            defer { model.stopPlaybackForDeallocation() }
+            let outer = try XCTUnwrap(model.portraitFeed)
+            let engine = attachPlayer(to: model, playing: playing)
+            let player = try XCTUnwrap(model.stablePlayerViewModel)
+            let batch = [video("BV1"), video("BV2"), video("BV3"), video("BV2")]
+            XCTAssertTrue(model.enterUploaderFeed { page, cursor in
+                XCTAssertEqual(page, 1)
+                XCTAssertNil(cursor)
+                return UploaderVideoPageResult(videos: batch, totalCount: 3, hasMore: false, nextCursor: nil)
+            })
+            let feed = try XCTUnwrap(model.portraitFeed)
+            XCTAssertTrue(model.portraitFeedStack.saved?.session === outer)
+            XCTAssertEqual(model.portraitFeedStack.saved?.time, 17)
+            XCTAssertFalse(outer.isPresentationActive)
+            XCTAssertTrue(model.stablePlayerViewModel === player)
+            XCTAssertEqual(feed.currentIndex, 0)
+            XCTAssertTrue(feed.isLoadingMore)
+            XCTAssertEqual(model.portraitFeedTopToolbarModel.uploaderName, owner.name)
+            XCTAssertFalse(model.portraitFeedTopToolbarModel.showsHomePageSwitcher)
+            VideoDetailViewModelHolder.applyPortraitFeedIfNeeded(
+                model, portraitFeed: outer, seedVideo: start, libraryStore: model.libraryStore)
+            XCTAssertTrue(model.portraitFeed === feed)
+            await waitForLoad(feed)
+            XCTAssertEqual(feed.items.map(\.bvid), ["BV1", "BV2", "BV3"])
+            XCTAssertEqual(feed.currentIndex, 1)
+            XCTAssertEqual(feed.currentVideo, start)
+            XCTAssertEqual(feed.neighbor(.previous)?.bvid, "BV1")
+            XCTAssertEqual(feed.neighbor(.next)?.bvid, "BV3")
+            XCTAssertTrue(feed.items.allSatisfy { $0.owner == owner })
+            XCTAssertFalse(feed.canLoadMore)
+            XCTAssertTrue(model.stablePlayerViewModel === player)
+            XCTAssertFalse(model.enterUploaderFeed())
+            XCTAssertTrue(model.portraitFeed === feed)
+            engine.snapshotTime = 29
+            XCTAssertTrue(model.handleUploaderFeedBack())
+            XCTAssertTrue(model.portraitFeed === outer)
+            XCTAssertTrue(outer.isPresentationActive)
+            XCTAssertEqual(outer.currentIndex, 1)
+            XCTAssertNil(model.portraitFeedStack.saved)
+            XCTAssertNil(model.portraitFeedTopToolbarModel.uploaderName)
+            XCTAssertTrue(model.portraitFeedTopToolbarModel.showsHomePageSwitcher)
+            XCTAssertTrue(model.stablePlayerViewModel === player)
+            XCTAssertEqual(model.currentPlaybackResumeTime(), 29)
+            XCTAssertEqual(player.wantsAutoplay, playing)
+            XCTAssertEqual(engine.prepareCallCount, 0)
+            XCTAssertEqual(engine.playCallCount, 0)
+            XCTAssertEqual(engine.pauseCallCount, 0)
+            XCTAssertEqual(engine.seekCallCount, 0)
+            XCTAssertEqual(engine.stopCallCount, 0)
+            XCTAssertTrue(engine.temporaryAudioSuppressionValues.isEmpty)
+            XCTAssertFalse(model.handleUploaderFeedBack())
+        }
+    }
+
+    func testMissingAnchorKeepsZeroAndPaginatesOnlyThisOwner() async throws {
+        let seed = video("BVOld", owner: owner)
+        let model = makeModel(seed)
+        defer { model.stopPlaybackForDeallocation() }
+        let cursor = UploaderVideoPageCursor(aid: "3", next: 4)
+        let other = video("BVOther", owner: VideoOwner(mid: 99, name: "其他", face: nil))
+        let first = [video("BVLatest"), other, video("BVLatest"), video("BV3")]
+        let second = [video("BV3"), seed, video("BV2"), video("BV2")]
         var pages: [Int] = []
-        var cursors: [UploaderVideoPageCursor?] = []
-        let provider = UploaderSubmissionPageProvider(owner: owner, loadedPage: 2, cursor: old, hasMore: true) {
-            page, cursor in
+        XCTAssertTrue(model.enterUploaderFeed { page, received in
             pages.append(page)
-            cursors.append(cursor)
+            XCTAssertEqual(received, page == 1 ? nil : cursor)
             return UploaderVideoPageResult(
-                videos: page == 3 ? [overlap, second, second] : [second, third],
-                totalCount: nil, hasMore: page == 3, nextCursor: page == 3 ? next : nil)
-        }
-        let first = try await provider.nextPortraitFeedPage(excluding: ["BV1"])
-        XCTAssertEqual(first, .videos([second.fillingMissingOwner(owner)]))
-        let last = try await provider.nextPortraitFeedPage(excluding: ["BV1", "BV2"])
-        XCTAssertEqual(last, .videos([third]))
-        let end = try await provider.nextPortraitFeedPage(excluding: [])
-        XCTAssertEqual(end, .exhausted)
-        XCTAssertEqual(pages, [3, 4])
-        XCTAssertEqual(cursors, [old, next])
+                videos: page == 1 ? first : second, totalCount: nil, hasMore: page == 1,
+                nextCursor: page == 1 ? cursor : nil)
+        })
+        let feed = try XCTUnwrap(model.portraitFeed)
+        feed.setVerticalOnlyFilter(true)
+        feed.appendRelatedVideosIfNeeded([video("BVRelated")], for: seed.bvid)
+        feed.synchronizeCurrentVideo(video("BVUnrelated"))
+        await waitForLoad(feed)
+        feed.loadMoreIfNeeded(force: true)
+        XCTAssertEqual(pages, [1, 2])
+        XCTAssertEqual(feed.items.map(\.bvid), ["BVOld", "BVLatest", "BV3", "BV2"])
+        XCTAssertEqual(feed.currentIndex, 0)
+        XCTAssertEqual(feed.currentVideo, seed)
+        XCTAssertTrue(feed.items.allSatisfy { $0.owner == owner })
+        XCTAssertFalse(feed.verticalOnlyFilter)
+        XCTAssertEqual(feed.activeStreamSource, .uploaderSubmissions)
+        XCTAssertFalse(feed.canLoadMore)
+        XCTAssertTrue(PortraitFeedSession.defaultProviders(
+            startBVID: seed.bvid, opensFromSourceList: false, streamKind: .uploaderSubmissions,
+            api: model.api, libraryStore: model.libraryStore).isEmpty)
     }
 
-    func testProviderRetriesSamePageAndEndsWithoutFallback() async {
-        let seed = video("BV1", owner: owner)
-        let next = video("BV2")
-        var pages: [Int] = []
-        let provider = UploaderSubmissionPageProvider(owner: owner, loadedPage: 1, cursor: nil, hasMore: true) {
-            page, _ in
-            pages.append(page)
-            if pages.count == 1 { throw URLError(.timedOut) }
-            if page == 2 {
-                return UploaderVideoPageResult(videos: [seed], totalCount: nil, hasMore: true, nextCursor: nil)
-            }
-            return UploaderVideoPageResult(videos: [seed, next, next], totalCount: 2, hasMore: false, nextCursor: nil)
+    func testBackAfterPagingRestoresSavedPartTimeAndIntentWithoutHistory() async throws {
+        for playing in [true, false] {
+            let seed = video("BVStart", owner: owner)
+            let model = makeModel(seed)
+            defer { model.stopPlaybackForDeallocation() }
+            let outer = try XCTUnwrap(model.portraitFeed)
+            let engine = attachPlayer(to: model, playing: playing)
+            engine.snapshotTime = 23.5
+            model.selectedCID = 88
+            let next = video("BVNext")
+            XCTAssertTrue(model.enterUploaderFeed { _, _ in
+                UploaderVideoPageResult(videos: [seed, next], totalCount: 2, hasMore: false, nextCursor: nil)
+            })
+            let feed = try XCTUnwrap(model.portraitFeed)
+            await waitForLoad(feed)
+            feed.pageWithoutPlayer(.next)
+            XCTAssertEqual(model.detail.bvid, next.bvid)
+            XCTAssertTrue(model.handleUploaderFeedBack())
+            XCTAssertTrue(model.portraitFeed === outer)
+            XCTAssertFalse(feed.isPresentationActive)
+            XCTAssertEqual(outer.neighbor(.next)?.bvid, "BVAfter")
+            XCTAssertEqual(model.detail.bvid, seed.bvid)
+            XCTAssertEqual(model.selectedCID, 88)
+            XCTAssertEqual(model.currentPlaybackIntent(), playing)
+            XCTAssertEqual(model.consumePendingPlaybackHistoryResumeTime(for: 88), 23.5)
         }
-        let session = PortraitFeedSession(
-            startVideo: seed, candidates: [seed], source: nil, providers: [provider], streamKind: .uploaderSubmissions)
-        session.loadMoreIfNeeded()
-        await waitForLoad(session)
-        XCTAssertNotNil(session.loadMoreErrorMessage)
-        session.loadMoreIfNeeded(force: true)
-        await waitForLoad(session)
-        XCTAssertEqual(session.items.map(\.bvid), ["BV1", "BV2"])
-        XCTAssertEqual(session.neighbor(.next)?.owner, owner)
-        XCTAssertFalse(session.canLoadMore)
-        XCTAssertEqual(pages, [2, 2, 3])
+    }
+
+    func testBackDuringPagingSpringCancelsCommitAndRestoresPresenter() async throws {
+        let seed = video("BVStart", owner: owner)
+        let model = makeModel(seed)
+        defer { model.stopPlaybackForDeallocation() }
+        let engine = attachPlayer(to: model, playing: true)
+        let outer = try XCTUnwrap(model.portraitFeed)
+        let presenter = FakePagingPresenter()
+        presenter.completesImmediately = false
+        outer.pagingPresenter = presenter
+        let next = video("BVNext")
+        XCTAssertTrue(model.enterUploaderFeed { _, _ in
+            UploaderVideoPageResult(videos: [seed, next], totalCount: 2, hasMore: false, nextCursor: nil)
+        })
+        let feed = try XCTUnwrap(model.portraitFeed)
+        await waitForLoad(feed)
+        XCTAssertTrue(feed.pagingPresenter === presenter)
+        XCTAssertNil(outer.pagingPresenter)
+        XCTAssertTrue(feed.beginPagingGesture())
+        feed.endPagingGesture(translationY: -300, velocityY: -800, cancelled: false)
+        XCTAssertTrue(model.handleUploaderFeedBack())
+        XCTAssertTrue(model.portraitFeed === feed)
+        presenter.finishPending()
+        XCTAssertTrue(model.portraitFeed === outer)
+        XCTAssertTrue(outer.pagingPresenter === presenter)
+        XCTAssertNil(feed.pagingPresenter)
+        XCTAssertEqual(model.detail.bvid, seed.bvid)
+        XCTAssertEqual(engine.stopCallCount, 0)
+    }
+
+    func testInvalidOwnerSingleVideoAndInactiveFeedIgnoreEntry() throws {
+        let owners: [VideoOwner?] = [
+            nil, VideoOwner(mid: 0, name: "", face: nil), VideoOwner(mid: -1, name: "", face: nil),
+        ]
+        for invalid in owners {
+            let model = makeModel(video("BV1", owner: invalid))
+            defer { model.stopPlaybackForDeallocation() }
+            let outer = try XCTUnwrap(model.portraitFeed)
+            XCTAssertFalse(model.enterUploaderFeed())
+            XCTAssertTrue(model.portraitFeed === outer)
+            XCTAssertNil(model.portraitFeedStack.saved)
+            XCTAssertNil(model.transientFeedbackToast)
+        }
+        let seed = video("BV1", owner: owner)
+        let single = makeModel(seed, paging: false)
+        defer { single.stopPlaybackForDeallocation() }
+        XCTAssertFalse(single.enterUploaderFeed())
+        let inactive = makeModel(seed)
+        defer { inactive.stopPlaybackForDeallocation() }
+        inactive.portraitFeed?.endPresentation()
+        XCTAssertFalse(inactive.enterUploaderFeed())
+    }
+
+    func testRetryPreservesAnchorAndRepeatedOrStalledPagesStop() async {
+        let seed = video("BV2", owner: owner)
+        let batch = [video("BV1"), seed]
+        let cursors: [UploaderVideoPageCursor?] = [nil, UploaderVideoPageCursor(aid: "2", next: 1)]
+        for cursor in cursors {
+            var pages: [Int] = []
+            let provider = UploaderSubmissionPageProvider(owner: owner) { page, _ in
+                pages.append(page)
+                if pages.count == 1 { throw URLError(.timedOut) }
+                return UploaderVideoPageResult(
+                    videos: page == 2 && cursor != nil ? [seed] : batch,
+                    totalCount: nil, hasMore: true, nextCursor: cursor)
+            }
+            let fallback = UnexpectedRecommendationProvider()
+            let feed = PortraitFeedSession(
+                startVideo: seed, candidates: [seed], source: nil, providers: [provider, fallback],
+                verticalOnlyFilter: true, streamKind: .uploaderSubmissions)
+            feed.loadMoreIfNeeded()
+            await waitForLoad(feed)
+            XCTAssertNotNil(feed.loadMoreErrorMessage)
+            feed.loadMoreIfNeeded(force: true)
+            await waitForLoad(feed)
+            XCTAssertEqual(pages, [1, 1, 2])
+            XCTAssertEqual(feed.currentIndex, 1)
+            XCTAssertEqual(feed.currentVideo, seed)
+            XCTAssertEqual(feed.neighbor(.previous)?.owner, owner)
+            XCTAssertFalse(feed.verticalOnlyFilter)
+            XCTAssertFalse(feed.canLoadMore)
+        }
+    }
+
+    func testLateFirstPageAfterPopCannotReplaceRestoredRecommendations() async throws {
+        let seed = video("BVStart", owner: owner)
+        let next = video("BVNext")
+        let model = makeModel(seed)
+        defer { model.stopPlaybackForDeallocation() }
+        let outer = try XCTUnwrap(model.portraitFeed)
+        var started = false
+        var finished = false
+        XCTAssertTrue(model.enterUploaderFeed { _, _ in
+            started = true
+            for _ in 0..<2_000 {
+                if Task.isCancelled { break }
+                await Task.yield()
+            }
+            finished = true
+            return UploaderVideoPageResult(videos: [next, seed], totalCount: 2, hasMore: false, nextCursor: nil)
+        })
+        let feed = try XCTUnwrap(model.portraitFeed)
+        for _ in 0..<2_000 where !started { await Task.yield() }
+        XCTAssertTrue(started)
+        XCTAssertTrue(model.handleUploaderFeedBack())
+        for _ in 0..<2_000 where !finished { await Task.yield() }
+        XCTAssertTrue(finished)
+        XCTAssertTrue(model.portraitFeed === outer)
+        XCTAssertEqual(outer.neighbor(.next)?.bvid, "BVAfter")
+        XCTAssertEqual(feed.items.map(\.bvid), ["BVStart"])
     }
 
     private func waitForLoad(_ session: PortraitFeedSession) async {
@@ -127,18 +277,13 @@ import XCTest
         XCTFail("投稿分页未结束")
     }
 
-    func testProviderStopsOnEmptyStalledOrInvalidatedResults() async throws {
-        let seed = video("BV1")
-        let cursor = UploaderVideoPageCursor(aid: "1", next: 1)
+    func testProviderStopsOnEmptyOrInvalidatedResults() async throws {
         let results: [UploaderVideoPageResult?] = [
-            nil,
-            UploaderVideoPageResult(videos: [], totalCount: nil, hasMore: true, nextCursor: nil),
-            UploaderVideoPageResult(videos: [seed], totalCount: nil, hasMore: true, nextCursor: cursor),
+            nil, UploaderVideoPageResult(videos: [], totalCount: nil, hasMore: true, nextCursor: nil),
         ]
         for result in results {
             var calls = 0
-            let provider = UploaderSubmissionPageProvider(owner: owner, loadedPage: 1, cursor: cursor, hasMore: true) {
-                _, _ in
+            let provider = UploaderSubmissionPageProvider(owner: owner) { _, _ in
                 calls += 1
                 return result
             }
@@ -149,40 +294,11 @@ import XCTest
             XCTAssertEqual(calls, 1)
         }
     }
+}
 
-    func testUploaderCoverWaitsForCompletedReturnAndPreservesPlaybackIntent() async {
-        let dependencies = AppDependencies()
-        let coordinator = ActivePlaybackCoordinator.shared
-        defer { coordinator.stopActivePlayback() }
-        for playing in [true, false] {
-            let model = VideoDetailViewModel(
-                seedVideo: video("BV1", owner: owner), api: dependencies.api, libraryStore: dependencies.libraryStore,
-                sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService,
-                playbackOptions: .performanceTest)
-            let engine = PlayerLifecycleEngineSpy(isPlaying: playing)
-            let player = PlayerStateViewModel(
-                videoURL: nil, audioURL: nil, title: "投稿返回", referer: "https://www.bilibili.com", engine: engine)
-            let surface = VideoSurfaceContainerView()
-            defer { withExtendedLifetime(surface) {} }
-            player.attachSurface(surface, prefersNativePlaybackControls: false)
-            coordinator.activate(player)
-            player.setPlaybackIntent(playing)
-            model.stablePlayerViewModel = player
-            model.suspendForPortraitUploader()
-            XCTAssertFalse(player.wantsAutoplay)
-            XCTAssertEqual(engine.temporaryAudioSuppressionValues.last, true)
-            XCTAssertGreaterThan(engine.pauseCallCount, 0)
-            XCTAssertEqual(player.pendingNavigationResumeState()?.shouldResumePlayback, playing)
-            await model.resumePlaybackAfterCoveredNavigationIfNeeded()
-            XCTAssertTrue(model.isCoveredByPortraitUploader)
-            XCTAssertEqual(engine.playCallCount, 0)
-            await model.resumeAfterPortraitUploader()
-            XCTAssertFalse(model.isCoveredByPortraitUploader)
-            XCTAssertEqual(engine.temporaryAudioSuppressionValues.last, false)
-            XCTAssertEqual(player.wantsAutoplay, playing)
-            XCTAssertEqual(engine.playCallCount, playing ? 1 : 0)
-            XCTAssertEqual(engine.seekCallCount, 0)
-            model.stopPlaybackForDeallocation()
-        }
+@MainActor private final class UnexpectedRecommendationProvider: PortraitFeedPageProvider {
+    func nextPortraitFeedPage(excluding knownBVIDs: Set<String>) async throws -> PortraitFeedPage {
+        XCTFail("作品流不应请求其他来源")
+        return .exhausted
     }
 }

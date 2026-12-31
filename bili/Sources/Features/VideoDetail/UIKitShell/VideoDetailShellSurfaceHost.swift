@@ -1974,6 +1974,16 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
             }
         }
     }
+    func revealPortraitFeedControls() {
+        playbackControlsVisibility.show(scheduleAutoHide: false, showsPlaybackControls: true, fromTap: true)
+    }
+    func portraitFeedPrepareReturn(to video: VideoItem, frame: UIImage?) {
+        nativeDanmakuController.resetForContentSwitch()
+        guard let views = portraitFeedPagingViews else { return }
+        views.showPlaceholder(for: video)
+        views.placeholderImageView.video = video
+        views.placeholderImageView.image = frame
+    }
     func portraitFeedPagingDidSettle(switchedTo video: VideoItem?) {
         guard let views = portraitFeedPagingViews else { return }
         guard let video, let detailViewModel else {

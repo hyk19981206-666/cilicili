@@ -269,7 +269,10 @@ extension UIApplication {
         _ vm: VideoDetailViewModel, portraitFeed: PortraitFeedSession?, seedVideo: VideoItem,
         libraryStore: LibraryStore
     ) {
-        guard let portraitFeed, vm.portraitFeed !== portraitFeed else { return }
+        // SwiftUI can reapply the original route while its uploader feed is on screen.
+        guard let portraitFeed, vm.portraitFeed !== portraitFeed,
+            vm.portraitFeedStack.saved?.session !== portraitFeed
+        else { return }
         vm.portraitFeed = portraitFeed
         portraitFeed.activate(owner: vm)
         let unifiedLayout = PortraitFeedChromePolicy.usesUnifiedPortraitToolbarLayout(
@@ -621,10 +624,13 @@ extension UIApplication {
     var didResolveCloudHistoryResume = false
     var isAwaitingInitialManualPlayback = false
     var isAwaitingRelatedVideoReturnPlayback = false
-    var isCoveredByPortraitUploader = false
     /// Set when the page was opened in the portrait player from the home feed, or entered it from its 竖屏
     /// button (Issue #78).
-    var portraitFeed: PortraitFeedSession?
+    let portraitFeedStack = PortraitFeedStack()
+    var portraitFeed: PortraitFeedSession? {
+        get { portraitFeedStack.current }
+        set { portraitFeedStack.current = newValue }
+    }
     /// True when this standard video detail page was pushed on top of 「刷视频」 (`PortraitFeedDetailRoute`), so
     /// popping via official swipe-back or bottom-left button returns directly to 「刷视频」.
     var returnsToPortraitSwipeFeedOnPop = false

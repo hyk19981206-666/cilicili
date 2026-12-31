@@ -174,7 +174,7 @@ struct MinePlaybackSettingsView: View {
         Section("手势与播放参数") {
             MineSettingsToggle(
                 "竖屏原生右滑返回",
-                info: "单视频竖屏播放默认从左侧 1/6 右滑返回，开启后可从任意位置右滑返回。竖屏刷视频始终从左半屏右滑返回，从右半屏左滑看 UP 主投稿（作品连刷除外），拖动底部进度条调节进度。",
+                info: "单视频竖屏播放默认从左侧 1/6 右滑返回，开启后可从任意位置右滑返回。竖屏刷视频始终从左半屏右滑返回，从右半屏左滑进入当前 UP 主的作品流，在作品流中右滑先回到推荐流，拖动底部进度条调节进度。",
                 get: { libraryStore.portraitNativeSwipeBackEnabled },
                 set: { libraryStore.setPortraitNativeSwipeBackEnabled($0) }
             ).accessibilityIdentifier("mine.settings.playback.portraitNativeSwipeBack")

@@ -229,8 +229,10 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
         return updatingStat(updatedStat)
     }
     nonisolated func fillingMissingOwner(_ fallback: VideoOwner) -> VideoItem {
-        guard (owner?.mid ?? 0) <= 0 else { return self }
-        return replacing(owner: fallback, stat: stat)
+        guard let owner, owner.mid > 0 else { return replacing(owner: fallback, stat: stat) }
+        guard owner.mid == fallback.mid else { return self }
+        let filled = fallback.mergingFilledValues(from: owner)
+        return filled == owner ? self : replacing(owner: filled, stat: stat)
     }
     nonisolated func updatingStat(_ updatedStat: VideoStat?) -> VideoItem {
         replacing(owner: owner, stat: updatedStat)

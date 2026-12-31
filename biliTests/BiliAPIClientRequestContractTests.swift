@@ -2807,48 +2807,40 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         XCTAssertNotNil(opusQuery["w_rid"])
     }
 
-    @MainActor func testPortraitSubmissionFeedKeepsTappedSeriesAndSortWhenSpaceChanges() async throws {
+    @MainActor func testPortraitSubmissionsUsePublicationOrderAndStopAfterAccountChange() async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
         let recorder = RequestContractRecorder()
         RequestContractURLProtocol.install { request in
             recorder.record(request)
-            guard request.url?.path == "/x/series/archives" else { throw URLError(.badServerResponse) }
-            let query = Self.queryValues(for: request)
-            let id = query["pn"] == "2" ? "BVNext" : (query["sort"] == "asc" ? "BVOld" : "BVNew")
-            return Self.response(
-                for: request,
-                body: """
-                    {"code":0,"data":{"archives":[{"bvid":"\(id)","title":"投稿"}],"page":{"total":31}}}
+            switch request.url?.path {
+            case "/x/web-interface/nav":
+                return Self.response(for: request, body: """
+                    {"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/abcdef.png","sub_url":"https://i0.hdslb.com/bfs/wbi/ghijkl.png"}}}
                     """)
+            case "/x/space/wbi/arc/search":
+                return Self.response(for: request, body: """
+                    {"code":0,"data":{"list":{"vlist":[{"bvid":"BVstart","aid":101,"mid":321,"title":"投稿"}]},"page":{"count":61}}}
+                    """)
+            default: throw URLError(.badServerResponse)
+            }
         }
         defer { RequestContractURLProtocol.reset() }
-        let api = try makeAPI(cookieHeader: "")
-        let owner = VideoOwner(mid: 321, name: "UP", face: nil)
-        let model = UploaderViewModel(seedOwner: owner, api: api)
-        let series = UploaderSpaceCollection(
-            kind: .series, collectionID: 1369, name: "系列", description: nil, coverURL: nil, totalCount: 31,
-            updatedAt: nil)
-        await model.selectSubmissionCategory(.series(series))
-        await model.changeActiveCollectionSortOrder(.oldestFirst)
-        let start = try XCTUnwrap(model.activeSubmissionVideos.first)
-        let route = try XCTUnwrap(model.makeSubmissionFeedRoute(startingAt: start))
-        await model.changeActiveCollectionSortOrder(.newestFirst)
-        route.session.loadMoreIfNeeded()
-        for _ in 0..<200 {
-            if !route.session.isLoadingMore { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        XCTAssertFalse(route.session.isLoadingMore)
-        XCTAssertFalse(route.session.canLoadMore)
-        XCTAssertEqual(route.session.items.map(\.bvid), ["BVOld", "BVNext"])
-        XCTAssertEqual(model.activeSubmissionVideos.map(\.bvid), ["BVNew"])
-        let requests = recorder.requests
-        XCTAssertTrue(requests.allSatisfy { $0.url?.path == "/x/series/archives" })
-        let query = Self.queryValues(for: try XCTUnwrap(requests.last))
+        let api = try makeAPI(cookieHeader: "SESSDATA=test; DedeUserID=1001")
+        let provider = UploaderSubmissionPageProvider(owner: VideoOwner(mid: 321, name: "UP", face: nil), api: api)
+        let first = try await provider.nextPortraitFeedPage(excluding: ["BVstart"])
+        guard case .submissions(let videos, true, true) = first else { return XCTFail("首批必须保留当前作品") }
+        XCTAssertEqual(videos.map(\.bvid), ["BVstart"])
+        let request = try XCTUnwrap(recorder.requests.last)
+        XCTAssertEqual(request.url?.path, "/x/space/wbi/arc/search")
+        let query = Self.queryValues(for: request)
         XCTAssertEqual(query["mid"], "321")
-        XCTAssertEqual(query["series_id"], "1369")
-        XCTAssertEqual(query["sort"], "asc")
-        XCTAssertEqual(query["pn"], "2")
+        XCTAssertEqual(query["order"], "pubdate")
+        XCTAssertEqual(query["pn"], "1")
+        try api.sessionStore.saveLoginCookies(["SESSDATA": "other", "DedeUserID": "2002"], credentialKind: .web)
+        let before = recorder.requests.count
+        let next = try await provider.nextPortraitFeedPage(excluding: ["BVstart"])
+        XCTAssertEqual(next, .exhausted)
+        XCTAssertEqual(recorder.requests.count, before)
     }
 
     @MainActor func testUploaderViewModelSubmissionCategoriesAssembleCacheAndSwitchCleanly() async throws {

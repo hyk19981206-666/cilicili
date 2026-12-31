@@ -378,12 +378,6 @@ extension View {
             DuoInnerFullscreenDestinationWrapper {
                 PgcSeasonPlaybackRouteView(route: route).navigationHistoryTitle(route.title)
             }
-        }.navigationDestination(for: PortraitUploaderRoute.self) { route in
-            DuoInnerFullscreenDestinationWrapper {
-                UploaderView(owner: route.owner, entry: .portraitSwipe(currentBVID: route.currentBVID))
-                    .navigationHistoryTitle(route.owner.name).toolbar(.visible, for: .navigationBar)
-                    .toolbarColorScheme(navigationBarColorScheme, for: .navigationBar)
-            }
         }.navigationDestination(for: VideoOwner.self) { owner in
             DuoInnerFullscreenDestinationWrapper {
                 UploaderView(owner: owner).navigationHistoryTitle(owner.name).toolbar(.visible, for: .navigationBar)
