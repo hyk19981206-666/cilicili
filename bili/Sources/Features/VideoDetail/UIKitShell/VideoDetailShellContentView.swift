@@ -168,7 +168,9 @@ struct VideoDetailShellRepresentable: UIViewControllerRepresentable {
         }
         let controller = VideoDetailRotationBridgeViewController(
             initialVideo: seedVideo, viewModel: viewModel, runtimeSettings: runtimeSettings, dependencies: dependencies,
-            openVideoOwnerRoute: openVideoOwnerRoute?.closure, selectedContentTab: $selectedContentTab, sheetRoute: $sheetRoute,
+            openVideoOwnerRoute: openVideoOwnerRoute?.closure,
+            openPortraitUploader: context.environment.openPortraitUploaderAction?.closure,
+            selectedContentTab: $selectedContentTab, sheetRoute: $sheetRoute,
             splitColumnOverlay: splitColumnOverlay, submitReply: submitReply,
             onShowNetworkDiagnostics: { isShowingNetworkDiagnostics = true },
             onShowFavoriteFolders: { favoriteFolders.wrappedValue = true },

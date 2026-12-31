@@ -1535,25 +1535,28 @@ struct SurfaceOnlyMoreControlsSheet: View {
                            let portraitFeed = detailViewModel.portraitFeed,
                            portraitFeed.allowsVerticalPaging
                         {
-                            Picker(selection: Binding(
-                                get: { libraryStore.portraitFeedVerticalOnlyEnabled },
-                                set: { detailViewModel.setPortraitFeedVerticalOnly($0) }
-                            )) {
-                                Text("全部推荐").tag(false)
-                                Text("仅竖屏视频").tag(true)
-                            } label: {
-                                PlaybackSettingsRowLabel(
-                                    title: "视频流内容", subtitle: "切换全部推荐或仅看竖屏视频",
-                                    systemImage: "rectangle.portrait")
+                            if !portraitFeed.isUploaderSubmissions {
+                                Picker(selection: Binding(
+                                    get: { libraryStore.portraitFeedVerticalOnlyEnabled },
+                                    set: { detailViewModel.setPortraitFeedVerticalOnly($0) }
+                                )) {
+                                    Text("全部推荐").tag(false)
+                                    Text("仅竖屏视频").tag(true)
+                                } label: {
+                                    PlaybackSettingsRowLabel(
+                                        title: "视频流内容", subtitle: "切换全部推荐或仅看竖屏视频",
+                                        systemImage: "rectangle.portrait")
+                                }
+                                .pickerStyle(.menu)
+                                .accessibilityIdentifier("ui.player.portraitFeed.verticalOnly")
                             }
-                            .pickerStyle(.menu)
-                            .accessibilityIdentifier("ui.player.portraitFeed.verticalOnly")
                             Toggle(isOn: Binding(
                                 get: { libraryStore.portraitFeedAutoAdvanceEnabled },
                                 set: { libraryStore.setPortraitFeedAutoAdvanceEnabled($0) }
                             )) {
                                 PlaybackSettingsRowLabel(
-                                    title: "播完自动切到下一条", subtitle: "关闭时按原播放顺序播放",
+                                    title: "播完自动切到下一条",
+                                    subtitle: portraitFeed.isUploaderSubmissions ? "仅在当前投稿列表内连播" : "关闭时按原播放顺序播放",
                                     systemImage: "forward.end.fill")
                             }.accessibilityIdentifier("ui.player.portraitFeed.autoAdvance")
                             PortraitFeedStreamSourceRow(session: portraitFeed)
@@ -1804,7 +1807,7 @@ private struct PortraitFeedStreamSourceRow: View {
     var body: some View {
         HStack {
             PlaybackSettingsRowLabel(
-                title: "推荐来源",
+                title: session.isUploaderSubmissions ? "视频来源" : "推荐来源",
                 subtitle: session.activeStreamSource.detailSubtitle,
                 systemImage: "sparkles.tv")
             Spacer()

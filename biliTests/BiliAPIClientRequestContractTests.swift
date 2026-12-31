@@ -2807,6 +2807,50 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         XCTAssertNotNil(opusQuery["w_rid"])
     }
 
+    @MainActor func testPortraitSubmissionFeedKeepsTappedSeriesAndSortWhenSpaceChanges() async throws {
+        await BiliAPIResponseMemoryCache.shared.clear()
+        let recorder = RequestContractRecorder()
+        RequestContractURLProtocol.install { request in
+            recorder.record(request)
+            guard request.url?.path == "/x/series/archives" else { throw URLError(.badServerResponse) }
+            let query = Self.queryValues(for: request)
+            let id = query["pn"] == "2" ? "BVNext" : (query["sort"] == "asc" ? "BVOld" : "BVNew")
+            return Self.response(
+                for: request,
+                body: """
+                    {"code":0,"data":{"archives":[{"bvid":"\(id)","title":"投稿"}],"page":{"total":31}}}
+                    """)
+        }
+        defer { RequestContractURLProtocol.reset() }
+        let api = try makeAPI(cookieHeader: "")
+        let owner = VideoOwner(mid: 321, name: "UP", face: nil)
+        let model = UploaderViewModel(seedOwner: owner, api: api)
+        let series = UploaderSpaceCollection(
+            kind: .series, collectionID: 1369, name: "系列", description: nil, coverURL: nil, totalCount: 31,
+            updatedAt: nil)
+        await model.selectSubmissionCategory(.series(series))
+        await model.changeActiveCollectionSortOrder(.oldestFirst)
+        let start = try XCTUnwrap(model.activeSubmissionVideos.first)
+        let route = try XCTUnwrap(model.makeSubmissionFeedRoute(startingAt: start))
+        await model.changeActiveCollectionSortOrder(.newestFirst)
+        route.session.loadMoreIfNeeded()
+        for _ in 0..<200 {
+            if !route.session.isLoadingMore { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(route.session.isLoadingMore)
+        XCTAssertFalse(route.session.canLoadMore)
+        XCTAssertEqual(route.session.items.map(\.bvid), ["BVOld", "BVNext"])
+        XCTAssertEqual(model.activeSubmissionVideos.map(\.bvid), ["BVNew"])
+        let requests = recorder.requests
+        XCTAssertTrue(requests.allSatisfy { $0.url?.path == "/x/series/archives" })
+        let query = Self.queryValues(for: try XCTUnwrap(requests.last))
+        XCTAssertEqual(query["mid"], "321")
+        XCTAssertEqual(query["series_id"], "1369")
+        XCTAssertEqual(query["sort"], "asc")
+        XCTAssertEqual(query["pn"], "2")
+    }
+
     @MainActor func testUploaderViewModelSubmissionCategoriesAssembleCacheAndSwitchCleanly() async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
         RequestContractURLProtocol.install { request in

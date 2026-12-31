@@ -280,7 +280,10 @@ struct SurfaceOnlyPlayerOverlayRoot: View {
             onPagingBegan: { session.beginPagingGesture() },
             onPagingChanged: { session.updatePagingGesture(translationY: $0) },
             onPagingEnded: { session.endPagingGesture(translationY: $0, velocityY: $1, cancelled: $2) },
-            onAccessibilityPage: { session.page($0) })
+            onAccessibilityPage: { session.page($0) },
+            onOpenUploader: { [weak detailViewModel] in
+                detailViewModel?.portraitFeedDetailActions?.openUploaderSubmissions()
+            })
     }
     /// Bottom toolbar for the single-video portrait player: leading back button plus a shared glass capsule for like,
     /// comments, coin and favorite. Swipe-feed mode mounts these actions directly in iOS's native `.bottomBar`.

@@ -228,7 +228,14 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
         guard updatedStat != stat else { return self }
         return updatingStat(updatedStat)
     }
+    nonisolated func fillingMissingOwner(_ fallback: VideoOwner) -> VideoItem {
+        guard (owner?.mid ?? 0) <= 0 else { return self }
+        return replacing(owner: fallback, stat: stat)
+    }
     nonisolated func updatingStat(_ updatedStat: VideoStat?) -> VideoItem {
+        replacing(owner: owner, stat: updatedStat)
+    }
+    private nonisolated func replacing(owner: VideoOwner?, stat updatedStat: VideoStat?) -> VideoItem {
         VideoItem(
             bvid: bvid, aid: aid, title: title, pic: pic, desc: desc, duration: duration, pubdate: pubdate,
             owner: owner, stat: updatedStat, cid: cid, pages: pages, dimension: dimension,

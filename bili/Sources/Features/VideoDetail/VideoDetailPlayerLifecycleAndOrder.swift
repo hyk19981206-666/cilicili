@@ -564,7 +564,25 @@ extension VideoDetailViewModel {
         isExitingVideoDetailRoute = false
         hasCompletedNavigationExitTransition = false
     }
-    func resumePlaybackAfterCoveredNavigationIfNeeded() async {
+    func suspendForPortraitUploader() {
+        isCoveredByPortraitUploader = true
+        // During a seamless player switch the outgoing player can still own the audio session.
+        if let player = stablePlayerViewModel, let outgoing = player.seamlessPlaybackHandoffSource {
+            player.seamlessPlaybackHandoffSource = nil
+            outgoing.pauseForNavigation()
+        }
+        markRelatedVideoNavigation()
+        stopPlaybackForNavigation()
+    }
+    func resumeAfterPortraitUploader() async {
+        guard isCoveredByPortraitUploader else { return }
+        isCoveredByPortraitUploader = false
+        discardTerminatedStablePlayerIfNeeded()
+        await resumePlaybackAfterCoveredNavigationIfNeeded(resumingPortraitFeed: true)
+    }
+    func resumePlaybackAfterCoveredNavigationIfNeeded(resumingPortraitFeed: Bool = false) async {
+        // SwiftUI may appear during an interactive pop that the user later cancels.
+        guard !isCoveredByPortraitUploader else { return }
         guard isPlaybackInvalidatedForNavigation || isPlaybackTerminatedForNavigation else { return }
         RelatedVideoSuspendedPlaybackRegistry.shared.unregister(self)
         isPlaybackStopPending = false
@@ -574,7 +592,13 @@ extension VideoDetailViewModel {
         isAwaitingRelatedVideoReturnPlayback = false
         if let player = stablePlayerViewModel {
             player.setRelatedVideoReturnPlaybackPrompt(false)
-            _ = player.restoreAudioAfterCancelledNavigation()
+            let restored = player.restoreAudioAfterCancelledNavigation(resumingPortraitFeed: resumingPortraitFeed)
+            if resumingPortraitFeed, !restored {
+                // A detached surface may have been reclaimed while a deeper route was playing.
+                stopAndClearStablePlayer()
+                await load()
+                return
+            }
             shouldResumePlaybackAfterCancelledNavigation = false
             pendingNavigationResumeTime = nil
             hasPendingNavigationInterruption = false

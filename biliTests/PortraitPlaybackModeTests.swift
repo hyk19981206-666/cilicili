@@ -386,6 +386,33 @@ final class PortraitPlaybackModeTests: XCTestCase {
         XCTAssertFalse(PlayerPortraitBackMode.disabled.accepts(touchX: 10, width: 390))
     }
 
+    func testPagingPortraitHalvesUseWindowTouchDownAndRespectDirection() {
+        for width in [375, 390, 430] as [CGFloat] {
+            let pop = PlayerPortraitBackMode.navigationPop
+            let left = CGPoint(x: -120, y: 12)
+            for x in [0, width / 6 + 1, width / 2] {
+                XCTAssertTrue(pop.accepts(touchX: x, width: width, isPaging: true))
+                XCTAssertFalse(PlayerPortraitBackMode.acceptsUploaderSwipe(touchX: x, width: width, translation: left))
+            }
+            for x in [width / 2 + 0.1, width] {
+                XCTAssertFalse(pop.accepts(touchX: x, width: width, isPaging: true))
+                XCTAssertTrue(PlayerPortraitBackMode.acceptsUploaderSwipe(touchX: x, width: width, translation: left))
+                for vector in [CGPoint(x: 120, y: 0), CGPoint(x: -80, y: 80), CGPoint(x: -1, y: 0)] {
+                    XCTAssertFalse(PlayerPortraitBackMode.acceptsUploaderSwipe(
+                        touchX: x, width: width, translation: vector))
+                }
+            }
+            for x in [-1, width + 1] {
+                XCTAssertFalse(pop.accepts(touchX: x, width: width, isPaging: true))
+                XCTAssertFalse(PlayerPortraitBackMode.acceptsUploaderSwipe(touchX: x, width: width, translation: left))
+            }
+            XCTAssertTrue(PlayerPortraitBackMode.isRightSwipe(velocity: .zero, translation: CGPoint(x: 120, y: 12)))
+            XCTAssertFalse(PlayerPortraitBackMode.isRightSwipe(velocity: .zero, translation: left))
+            XCTAssertFalse(PlayerPortraitBackMode.exitFullscreen.accepts(
+                touchX: width / 6 + 0.1, width: width, isPaging: true))
+        }
+    }
+
     func testPortraitBackLeavesVerticalAndLeftDragsToPlayer() {
         let bounds = CGRect(x: 0, y: 0, width: 390, height: 844)
         for x in [CGFloat(10), CGFloat(50), CGFloat(64)] {
@@ -2149,7 +2176,15 @@ final class PortraitPlaybackModeTests: XCTestCase {
 
     func testPortraitNativeSwipeBackPolicyMatrix() {
         // Horizontal surface seek matrix:
-        // Only upright portrait stream / portrait playback disables horizontal surface seek when enabled.
+        for enabled in [false, true] {
+            XCTAssertFalse(PlayerPortraitNativeSwipeBackPolicy.allowsHorizontalSurfaceSeek(
+                isPortraitFeedActive: true, isLandscapeFullscreen: false,
+                nativeSwipeBackEnabled: enabled, isPaging: true))
+            XCTAssertTrue(PlayerPortraitNativeSwipeBackPolicy.allowsHorizontalSurfaceSeek(
+                isPortraitFeedActive: true, isLandscapeFullscreen: true,
+                nativeSwipeBackEnabled: enabled, isPaging: true))
+        }
+        // Single-video portrait, classic detail and landscape retain their previous behavior.
         XCTAssertFalse(
             PlayerPortraitNativeSwipeBackPolicy.allowsHorizontalSurfaceSeek(
                 isPortraitFeedActive: true, isLandscapeFullscreen: false, nativeSwipeBackEnabled: true))
@@ -2280,7 +2315,69 @@ final class PortraitPlaybackModeTests: XCTestCase {
     }
 
     @MainActor
-    func testPortraitRotationBridgeTogglesContentPopGestureWithSetting() throws {
+    func testPagingSurfaceNeverSeeksAndCommitsOnlyRightHalfLeftSwipe() {
+        var seeks = 0
+        var opens = 0
+        var pages = 0
+        let feed = PlayerSurfacePortraitFeedGestures(
+            onPagingBegan: { pages += 1; return true }, onPagingChanged: { _ in },
+            onPagingEnded: { _, _, _ in }, onAccessibilityPage: { _ in }, onOpenUploader: { opens += 1 })
+        var overlay = BiliPlayerUIKitSurfaceGestureOverlay(
+            clock: PlayerPlaybackClock(), durationHint: 120, canSeek: true, allowsDoubleTapPlaybackToggle: true,
+            onSingleTap: {}, onDoubleTap: {}, onBeginSpeedBoost: { false }, onUpdateSpeedBoost: { _, _ in },
+            onEndSpeedBoost: { _ in }, onHorizontalSeekStart: { _ in seeks += 1 },
+            onHorizontalSeekChanged: { _, _ in }, onHorizontalSeekEnded: { _ in }, onHorizontalSeekCancelled: {},
+            onHorizontalSeekCancelPendingChanged: { _ in }, threeZoneVerticalGestureEnabled: false,
+            pinchFullscreenGestureEnabled: false, isFullscreenActive: true, onRequestFullscreen: nil,
+            onExitFullscreen: nil, systemValueProvider: { _ in 0.5 }, onVerticalAdjustmentBegan: { _, _ in },
+            onVerticalAdjustmentChanged: { _, _ in }, onVerticalAdjustmentEnded: {},
+            portraitFeedPaging: feed, portraitBackMode: .navigationPop, allowsHorizontalSurfaceSeek: true)
+        let view = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let coordinator = overlay.makeCoordinator()
+        coordinator.install(on: view)
+        @MainActor func drag(_ x: CGFloat, _ dx: CGFloat, dy: CGFloat = 0, cancelled: Bool = false) {
+            let start = CGPoint(x: x, y: 280)
+            let end = CGPoint(x: x + dx, y: 280 + dy)
+            let delta = CGPoint(x: dx, y: dy)
+            coordinator.debugRecordPanTouchBegan(at: start)
+            coordinator.debugSimulatePan(state: .began, location: start, translation: .zero, in: view)
+            coordinator.debugSimulatePan(state: .changed, location: end, translation: delta, in: view)
+            coordinator.debugSimulatePan(state: cancelled ? .cancelled : .ended, location: end, translation: delta, in: view)
+        }
+        drag(195, -120)
+        drag(220, 120)
+        drag(20, 120)
+        drag(300, -30)
+        drag(300, -120, cancelled: true)
+        drag(300, -120, dy: -120)
+        XCTAssertEqual(pages, 1)
+        XCTAssertEqual(opens, 0)
+        drag(220, -120)
+        XCTAssertEqual(opens, 1)
+        overlay.allowsHorizontalSurfaceSeek = false
+        coordinator.update(parent: overlay, on: view)
+        XCTAssertTrue(coordinator.debugShouldBeginPan(
+            fallbackLocation: CGPoint(x: 220, y: 280), velocity: CGPoint(x: -700, y: 0), in: view))
+        drag(220, -120)
+        XCTAssertEqual(opens, 2)
+        XCTAssertEqual(seeks, 0)
+
+        overlay.portraitFeedPaging = nil
+        overlay.portraitBackMode = .exitFullscreen
+        overlay.allowsHorizontalSurfaceSeek = true
+        coordinator.update(parent: overlay, on: view)
+        drag(220, -120)
+        XCTAssertEqual(seeks, 1)
+        view.frame = CGRect(x: 0, y: 0, width: 844, height: 390)
+        overlay.portraitBackMode = .disabled
+        coordinator.update(parent: overlay, on: view)
+        drag(420, 110)
+        XCTAssertEqual(seeks, 2)
+        XCTAssertEqual(opens, 2)
+    }
+
+    @MainActor
+    func testPagingPortraitBridgeKeepsHalfWidthPopWithEitherSetting() throws {
         let dependencies = AppDependencies()
         let previousSetting = dependencies.libraryStore.portraitNativeSwipeBackEnabled
         dependencies.libraryStore.setPortraitNativeSwipeBackEnabled(true)
@@ -2322,11 +2419,13 @@ final class PortraitPlaybackModeTests: XCTestCase {
         // Check touch eligibility separately from direction and the live window/transition gates.
         XCTAssertTrue(bridge.allowsPortraitBackStart(edgePop, touchX: 5, width: 390))
         XCTAssertTrue(bridge.allowsPortraitBackStart(contentPop, touchX: 195, width: 390))
+        XCTAssertFalse(bridge.allowsPortraitBackStart(contentPop, touchX: 195.1, width: 390))
         dependencies.libraryStore.setPortraitNativeSwipeBackEnabled(false)
         XCTAssertTrue(bridge.allowsPortraitBackStart(edgePop, touchX: 5, width: 390))
         XCTAssertTrue(bridge.allowsPortraitBackStart(contentPop, touchX: 65, width: 390))
-        XCTAssertFalse(bridge.allowsPortraitBackStart(contentPop, touchX: 65.1, width: 390))
-        XCTAssertFalse(bridge.allowsPortraitBackStart(contentPop, touchX: 195, width: 390))
+        XCTAssertTrue(bridge.allowsPortraitBackStart(contentPop, touchX: 65.1, width: 390))
+        XCTAssertTrue(bridge.allowsPortraitBackStart(contentPop, touchX: 195, width: 390))
+        XCTAssertFalse(bridge.allowsPortraitBackStart(contentPop, touchX: 195.1, width: 390))
         XCTAssertFalse(bridge.gestureRecognizerShouldBegin(contentPop), "没有触摸起点时不能触发返回")
     }
 }

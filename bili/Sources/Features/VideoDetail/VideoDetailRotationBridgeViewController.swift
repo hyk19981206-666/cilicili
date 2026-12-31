@@ -130,6 +130,7 @@ import UIKit
     init(
         initialVideo: VideoItem, viewModel: VideoDetailViewModel, runtimeSettings: VideoDetailRuntimeSettingsStore,
         dependencies: AppDependencies, openVideoOwnerRoute: ((VideoOwner) -> Void)?,
+        openPortraitUploader: ((PortraitUploaderRoute) -> Void)? = nil,
         selectedContentTab: Binding<VideoDetailContentTab>,
         sheetRoute: Binding<VideoDetailSheetRoute?> = .constant(nil),
         splitColumnOverlay: VideoDetailSplitColumnOverlayController = VideoDetailSplitColumnOverlayController(),
@@ -181,6 +182,14 @@ import UIKit
         viewModel.portraitFeedDetailActions = PortraitFeedDetailActions(
             showCoinPicker: onShowCoinPicker, showFavoriteFolders: onShowFavoriteFolders,
             openUploaderSpace: { owner in openVideoOwnerRoute?(owner) },
+            openUploaderSubmissions: { [weak self] in
+                guard let self, self.canNavigateFromPortraitFeed, let openPortraitUploader else { return }
+                let model = self.contentController.viewModel
+                guard model.allowsPortraitFeedPaging, let route = model.portraitFeed?.uploaderRoute(for: model.detail)
+                else { return }
+                model.suspendForPortraitUploader()
+                openPortraitUploader(route)
+            },
             enterPortraitFeed: { [weak self] in
                 guard let self else { return }
                 if self.contentController.viewModel.returnsToPortraitSwipeFeedOnPop {
@@ -608,6 +617,13 @@ import UIKit
         }
         syncPortraitFeedDarkBarAppearance()
         contentController.setBackgroundRenderFreezeActive(false)
+        let model = contentController.viewModel
+        if model.isCoveredByPortraitUploader {
+            Task { @MainActor [weak self] in
+                guard let self, self.isViewActive, !self.didPrepareForDismantle else { return }
+                await model.resumeAfterPortraitUploader()
+            }
+        }
     }
     private func reconcileTransparentNavigationBarSafeAreaIfNeeded() {
         guard !isCoveredByNativePlayerFullscreenPresentation, let navHost = parent,
@@ -1382,15 +1398,20 @@ extension VideoDetailRotationBridgeViewController {
         return true
     }
 
-    // The custom left sixth remains available even when full-width native pop is off.
+    private var isPagingPortraitFeed: Bool {
+        isPortraitFeedPresentationActive && contentController.viewModel.portraitFeed?.allowsVerticalPaging == true
+    }
+
+    // The single-video setting must never expand a paging session beyond the midpoint.
     func allowsPortraitBackStart(_ gesture: UIGestureRecognizer, touchX: CGFloat, width: CGFloat) -> Bool {
         guard let navigationController, width > 0, touchX >= 0, touchX <= width else { return false }
-        let inBackZone = PlayerPortraitBackMode.navigationPop.accepts(touchX: touchX, width: width)
+        let inBackZone = PlayerPortraitBackMode.navigationPop.accepts(
+            touchX: touchX, width: width, isPaging: isPagingPortraitFeed)
         return PlayerPortraitNativeSwipeBackPolicy.allowsPortraitSystemBackGesture(
             isEdgeBackGesture: gesture === navigationController.interactivePopGestureRecognizer && inBackZone,
             isContentBackGesture: gesture === navigationController.interactiveContentPopGestureRecognizer
                 || gesture === portraitFallbackPan,
-            nativeSwipeBackEnabled: inBackZone || libraryStore.portraitNativeSwipeBackEnabled)
+            nativeSwipeBackEnabled: inBackZone || (!isPagingPortraitFeed && libraryStore.portraitNativeSwipeBackEnabled))
     }
 
     private func isTouchInsidePortraitSystemBackExclusion(_ touch: UITouch) -> Bool {
@@ -1457,7 +1478,7 @@ extension VideoDetailRotationBridgeViewController: UIGestureRecognizerDelegate {
             else { return false }
             let velocity = pan.velocity(in: nil)
             let translation = pan.translation(in: nil)
-            if libraryStore.portraitNativeSwipeBackEnabled,
+            if !isPagingPortraitFeed, libraryStore.portraitNativeSwipeBackEnabled,
                 pan === navigationController?.interactiveContentPopGestureRecognizer
             {
                 guard PlayerPortraitNativeSwipeBackPolicy.shouldBeginPortraitSystemBackGesture(

@@ -409,7 +409,10 @@ extension VideoDetailViewModel {
             isUserSeeking: player?.isUserSeeking == true,
             secondsSinceUserSeek: player?.lastUserSeekAt.map { Date().timeIntervalSince($0) })
         switch decision {
-        case .keepPlaybackOrder: return false
+        case .keepPlaybackOrder:
+            // The global playlist (including related autoplay) must not replace the uploader queue.
+            return portraitFeed.isPresentationActive && portraitFeed.isUploaderSubmissions
+                && libraryStore.videoPlaybackOrder != .singleCycle
         case .stayAtEnd:
             PlayerMetricsLog.record(
                 .playbackRecovery, metricsID: detail.bvid, title: detail.title,

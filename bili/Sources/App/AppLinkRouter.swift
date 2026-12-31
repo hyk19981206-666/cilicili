@@ -454,6 +454,8 @@ extension EnvironmentValues {
     @Entry var prewarmVideoRouteAction: EnvironmentAction<VideoItem>? = nil
     @Entry var openPgcSeasonRouteAction: EnvironmentAction<PgcSeasonRoute>? = nil
     @Entry var openVideoOwnerRouteAction: EnvironmentAction<VideoOwner>? = nil
+    @Entry var openPortraitUploaderAction: EnvironmentAction<PortraitUploaderRoute>? = nil
+    @Entry var openSubmissionFeedAction: EnvironmentAction<PortraitFeedRoute>? = nil
     @Entry var shouldAllowVideoRouteTap: EnvironmentQuery<Bool>? = nil
 }
 

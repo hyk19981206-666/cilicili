@@ -621,6 +621,7 @@ extension UIApplication {
     var didResolveCloudHistoryResume = false
     var isAwaitingInitialManualPlayback = false
     var isAwaitingRelatedVideoReturnPlayback = false
+    var isCoveredByPortraitUploader = false
     /// Set when the page was opened in the portrait player from the home feed, or entered it from its 竖屏
     /// button (Issue #78).
     var portraitFeed: PortraitFeedSession?

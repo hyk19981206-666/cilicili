@@ -21,6 +21,7 @@ nonisolated enum PortraitFeedPage: Equatable, Sendable {
 
 nonisolated enum PortraitFeedStreamKind: Equatable, Sendable {
     case recommend
+    case uploaderSubmissions
     case story(initialDisplayID: Int, seedAID: Int?)
 }
 
@@ -28,12 +29,14 @@ nonisolated enum PortraitFeedActiveStreamSource: Equatable, Sendable {
     case story
     case storyFallbackToRecommend
     case recommend
+    case uploaderSubmissions
 
     var displayTitle: String {
         switch self {
         case .story: "官方 Story 推荐流"
         case .storyFallbackToRecommend: "普通推荐流（Story 回退）"
         case .recommend: "首页推荐流"
+        case .uploaderSubmissions: "UP 主投稿"
         }
     }
 
@@ -42,6 +45,7 @@ nonisolated enum PortraitFeedActiveStreamSource: Equatable, Sendable {
         case .story: "/x/v2/feed/index/story"
         case .storyFallbackToRecommend: "Story 接口异常或过滤后为空，已自动回退"
         case .recommend: "来自当前推荐流"
+        case .uploaderSubmissions: "按打开作品时的分类和排序播放"
         }
     }
 }
@@ -237,9 +241,8 @@ nonisolated enum PortraitFeedPagingPolicy {
 /// State of one portrait-feed visit: the list, the current index and whether the portrait player is still shown.
 /// The detail page's view model owns it; swiping switches that view model to another video in place.
 ///
-/// The list starts with the videos the player was opened from (the home feed, or a detail page's video and its
-/// related videos). Near its end, `providers` add more: the start video's whole related list, then a
-/// recommendation stream with its own cursor, so swiping never runs out and the home feed is never paged.
+/// The opening list and providers belong to one visit. Uploader submissions use only their own pagination.
+/// Other feeds may continue with related videos, recommendations or Story without paging the home feed.
 @MainActor final class PortraitFeedSession: ObservableObject {
     @Published private(set) var items: [VideoItem]
     @Published private(set) var currentIndex: Int
@@ -249,7 +252,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     /// The last load's error, cleared by a load that adds videos. The current video always stays.
     @Published private(set) var loadMoreErrorMessage: String?
     /// Whether vertical swipe paging (and continuation loading) is enabled. False for single-video portrait playback
-    /// opened from Home 自动/竖屏 mode or the detail page's 竖屏 button; true for 首页「竖屏刷视频」mode.
+    /// opened from Home 自动/竖屏 mode or the detail page's 竖屏 button; true for swipe feeds and UP 主投稿.
     let allowsVerticalPaging: Bool
     /// When enabled in swipe-feed mode, filters upcoming videos to vertical (aspect ratio < 0.9) only.
     @Published private(set) var verticalOnlyFilter: Bool
@@ -257,6 +260,15 @@ nonisolated enum PortraitFeedPagingPolicy {
     private weak var source: (any PortraitFeedSource)?
     private let opensFromSourceList: Bool
     private let streamKind: PortraitFeedStreamKind
+    var isUploaderSubmissions: Bool { streamKind == .uploaderSubmissions }
+
+    func uploaderRoute(for video: VideoItem) -> PortraitUploaderRoute? {
+        guard allowsVerticalPaging, isPresentationActive, !isUploaderSubmissions,
+            !isPagingGestureActive, !isPagingAnimationInFlight, currentVideo?.bvid == video.bvid,
+            let owner = video.owner, owner.mid > 0
+        else { return nil }
+        return PortraitUploaderRoute(owner: owner, currentBVID: video.bvid)
+    }
     private let startBVID: String
     private let relatedAnchorBVID: String?
     weak var pagingPresenter: (any PortraitFeedPagingPresenting)?
@@ -289,9 +301,13 @@ nonisolated enum PortraitFeedPagingPolicy {
         didFallbackFromStory: Bool = false
     ) {
         self.allowsVerticalPaging = allowsVerticalPaging
-        self.verticalOnlyFilter = allowsVerticalPaging ? verticalOnlyFilter : false
+        let isUploader = streamKind == .uploaderSubmissions
+        let filterVertical = allowsVerticalPaging && !isUploader && verticalOnlyFilter
+        self.verticalOnlyFilter = filterVertical
         self.streamKind = streamKind
-        if case .story = streamKind {
+        if isUploader {
+            self.activeStreamSource = .uploaderSubmissions
+        } else if case .story = streamKind {
             self.activeStreamSource = .story
         } else if didFallbackFromStory {
             self.activeStreamSource = .storyFallbackToRecommend
@@ -300,13 +316,13 @@ nonisolated enum PortraitFeedPagingPolicy {
         }
         if allowsVerticalPaging {
             let initial = PortraitFeedPagingPolicy.initialItems(
-                start: startVideo, candidates: candidates, verticalOnly: verticalOnlyFilter)
+                start: startVideo, candidates: candidates, verticalOnly: filterVertical)
             items = initial.items
             currentIndex = initial.index
-            self.source = source
-            opensFromSourceList = source != nil
+            self.source = isUploader ? nil : source
+            opensFromSourceList = !isUploader && source != nil
             startBVID = startVideo.bvid
-            if case .story = streamKind {
+            if streamKind != .recommend {
                 relatedAnchorBVID = nil
             } else {
                 relatedAnchorBVID = source == nil && initial.items.count == 1 ? startVideo.bvid : nil
@@ -341,7 +357,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     }
     /// Toggles vertical-only filtering in swipe-feed mode without interrupting the currently playing video.
     func setVerticalOnlyFilter(_ enabled: Bool) {
-        guard allowsVerticalPaging, verticalOnlyFilter != enabled else { return }
+        guard allowsVerticalPaging, !isUploaderSubmissions, verticalOnlyFilter != enabled else { return }
         verticalOnlyFilter = enabled
         automaticEmptyLoads = 0
         lastFailureAt = nil
@@ -382,6 +398,8 @@ nonisolated enum PortraitFeedPagingPolicy {
         verticalOnlyProvider: @escaping @MainActor () -> Bool = { false },
         onStorySourceStateChange: (@MainActor (PortraitFeedActiveStreamSource) -> Void)? = nil
     ) -> [any PortraitFeedPageProvider] {
+        // A missing or exhausted uploader provider must never fall through to recommendations.
+        if streamKind == .uploaderSubmissions { return [] }
         if case .story(let initialDisplayID, let seedAID) = streamKind {
             return [
                 PortraitFeedStoryProvider(
@@ -413,6 +431,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     /// Autoplay and episode selection can change the detail page without a paging gesture.
     func synchronizeCurrentVideo(_ video: VideoItem) {
         guard isPresentationActive, currentVideo?.bvid != video.bvid,
+            !isUploaderSubmissions || items.contains(where: { $0.bvid == video.bvid }),
             HomePortraitPlaybackPolicy.isEligible(video)
         else { return }
         pendingAutoAdvanceBVID = nil
@@ -423,7 +442,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     private func alignCurrentIndex(with video: VideoItem) {
         if let index = items.firstIndex(where: { $0.bvid == video.bvid }) {
             currentIndex = index
-        } else if HomePortraitPlaybackPolicy.isEligible(video) {
+        } else if !isUploaderSubmissions, HomePortraitPlaybackPolicy.isEligible(video) {
             let insertionIndex = min(currentIndex + 1, items.count)
             items.insert(video, at: insertionIndex)
             currentIndex = insertionIndex
@@ -574,9 +593,9 @@ nonisolated enum PortraitFeedPagingPolicy {
         if !canLoad {
             message = "已经是最后一个视频了"
         } else if hadError {
-            message = "正在重试加载推荐"
+            message = isUploaderSubmissions ? "正在重试加载投稿" : "正在重试加载推荐"
         } else {
-            message = "正在加载更多推荐"
+            message = isUploaderSubmissions ? "正在加载更多投稿" : "正在加载更多推荐"
         }
         host?.showPortraitFeedNotice(message)
     }
@@ -654,7 +673,7 @@ nonisolated enum PortraitFeedPagingPolicy {
         isLoadingMore = true
         loadGeneration += 1
         let generation = loadGeneration
-        let watchedBVIDs = host?.portraitFeedWatchedBVIDs() ?? []
+        let watchedBVIDs: Set<String> = isUploaderSubmissions ? [] : (host?.portraitFeedWatchedBVIDs() ?? [])
         loadMoreTask = Task { [weak self] in
             guard let self else { return }
             let outcome = await self.fetchNextBatch(watchedBVIDs: watchedBVIDs)
@@ -735,7 +754,7 @@ nonisolated enum PortraitFeedPagingPolicy {
             loadMoreIfNeeded()
         case .empty:
             automaticEmptyLoads += 1
-            reportNoNextVideo("暂时没有更多推荐，稍后上滑重试")
+            reportNoNextVideo(isUploaderSubmissions ? "没有更多投稿了" : "暂时没有更多推荐，稍后上滑重试")
         case .failed(let message):
             lastFailureAt = clock()
             loadMoreErrorMessage = message
@@ -981,6 +1000,7 @@ struct PortraitFeedDetailActions {
     let showFavoriteFolders: () -> Void
     /// Tapping the uploader's avatar opens their space.
     let openUploaderSpace: (VideoOwner) -> Void
+    let openUploaderSubmissions: () -> Void
     /// The detail player's 竖屏 button: enters the portrait player, or goes back to it.
     let enterPortraitFeed: () -> Void
     /// The portrait player's bottom-toolbar back button: pops directly back to the previous page.

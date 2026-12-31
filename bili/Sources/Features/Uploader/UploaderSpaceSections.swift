@@ -2,12 +2,15 @@ import Combine
 import SwiftUI
 
 struct UploaderVideosSection: View {
+    @Environment(\.openSubmissionFeedAction) private var openSubmissionFeed
+    @Environment(\.openVideoAction) private var openVideo
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.appThemeSoftBadgeTextColor) private var softBadgeTextColor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var viewModel: UploaderViewModel
     let metrics: HomeFeedLayoutMetrics
+    let entry: UploaderSpaceEntry
     var onActionFeedback: ((Bool, String) -> Void)? = nil
 
     var body: some View {
@@ -200,6 +203,14 @@ struct UploaderVideosSection: View {
         }
     }
 
+    private var submissionVideoAction: EnvironmentAction<VideoItem>? {
+        guard entry.opensSubmissionFeed, let openSubmissionFeed else { return openVideo }
+        return EnvironmentAction { [weak viewModel] video in
+            guard let route = viewModel?.makeSubmissionFeedRoute(startingAt: video) else { return }
+            openSubmissionFeed(route)
+        }
+    }
+
     @ViewBuilder private func videoGridContent(selectedCategory: UploaderSubmissionCategory) -> some View {
         let videos = viewModel.activeSubmissionVideos
         let loadingState = viewModel.activeSubmissionLoadingState
@@ -224,6 +235,7 @@ struct UploaderVideosSection: View {
                 .padding(.top, 48)
             }
         } else {
+            let routeAction = submissionVideoAction
             let videoTriggerID = videos.count > 6 ? videos[videos.count - 6].id : videos.first?.id
             let videoLastID = videos.last?.id
             LazyVGrid(columns: metrics.feedColumns, spacing: metrics.feedSpacing) {
@@ -232,6 +244,17 @@ struct UploaderVideosSection: View {
                         HomeFeedVideoCardLabel(
                             metrics: metrics, display: viewModel.cachedVideoCardDisplayModel(for: video),
                             showsAuthorIdentity: false, usesGenericAuthorIcon: false)
+                        .overlay(alignment: .topTrailing) {
+                            if entry.highlightedBVID == video.bvid {
+                                Text("当前播放")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 7).padding(.vertical, 3)
+                                    .background(Color.black.opacity(0.76), in: Capsule())
+                                    .padding(6).allowsHitTesting(false)
+                            }
+                        }
                         .overlay(alignment: .topLeading) {
                             if video.isChargingExclusive {
                                 HStack(spacing: 3) {
@@ -249,7 +272,7 @@ struct UploaderVideosSection: View {
                                 .allowsHitTesting(false)
                             }
                         }
-                    }.searchVideoContextMenu(
+                    }.environment(\.openVideoAction, routeAction).searchVideoContextMenu(
                         video: video, showsOwnerAction: false, showsWatchLaterAction: true,
                         onActionFeedback: onActionFeedback
                     ).uploaderLoadMoreSentinel(

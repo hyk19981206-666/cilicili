@@ -529,13 +529,12 @@ struct UploaderOpusCategoryBucket: Equatable {
         activeCategoryRequestTokens[category] = token
         var bucket = categoryVideoBuckets[category] ?? UploaderVideoCategoryBucket()
         bucket.state = .loading
-        bucket.page = 1
-        bucket.hasMore = true
         categoryVideoBuckets[category] = bucket
 
         do {
             let result = try await fetchCategoryVideoPage(category: category, page: 1, bucket: bucket)
             guard canApplyResponse, activeCategoryRequestTokens[category] == token else { return }
+            bucket.page = 1
             if category == .charging, result.videos.isEmpty, videos.contains(where: \.isChargingExclusive) {
                 let fallback = videos.filter(\.isChargingExclusive)
                 bucket.videos = fallback
@@ -606,20 +605,35 @@ struct UploaderOpusCategoryBucket: Equatable {
         page: Int,
         bucket: UploaderVideoCategoryBucket
     ) async throws -> UploaderVideoPageResult {
-        switch category {
-        case .charging:
-            return try await api.fetchUploaderChargingVideoPage(
-                mid: seedOwner.mid, page: page, order: bucket.videoOrder)
-        case .season(let collection), .series(let collection):
-            return try await api.fetchUploaderCollectionArchivePage(
-                mid: seedOwner.mid,
-                collection: collection,
-                authorName: currentOwnerSnapshot.name,
-                page: page,
-                sortOrder: bucket.collectionSort)
-        case .allVideos, .opus:
-            return UploaderVideoPageResult(videos: [], totalCount: nil, hasMore: false, nextCursor: nil)
+        let query = UploaderSubmissionQuery(
+            owner: currentOwnerSnapshot, category: category, order: bucket.videoOrder, sort: bucket.collectionSort)
+        return try await query.fetch(api: api, page: page, cursor: nil)
+    }
+
+    func makeSubmissionFeedRoute(startingAt video: VideoItem) -> PortraitFeedRoute? {
+        guard isCurrentViewerContext, seedOwner.mid > 0, selectedSubmissionCategory != .opus,
+            activeSubmissionVideos.contains(where: { $0.bvid == video.bvid })
+        else { return nil }
+        let query = UploaderSubmissionQuery(
+            owner: currentOwnerSnapshot, category: selectedSubmissionCategory,
+            order: activeVideoOrder, sort: activeCollectionSortOrder)
+        let allVideos = selectedSubmissionCategory == .allVideos
+        let loadedPage = allVideos ? page : (categoryVideoBuckets[selectedSubmissionCategory]?.page ?? 1)
+        let provider = UploaderSubmissionPageProvider(
+            owner: query.owner, loadedPage: loadedPage, cursor: allVideos ? videoCursor : nil,
+            hasMore: activeSubmissionHasMore
+        ) { [api, viewerIdentity] page, cursor in
+            guard UploaderSpaceRequestIdentity(api.requestSnapshot()) == viewerIdentity else { return nil }
+            let result = try await query.fetch(api: api, page: page, cursor: cursor)
+            guard UploaderSpaceRequestIdentity(api.requestSnapshot()) == viewerIdentity else { return nil }
+            return result
         }
+        let start = video.fillingMissingOwner(query.owner)
+        let candidates = activeSubmissionVideos.map { $0.fillingMissingOwner(query.owner) }
+        let session = PortraitFeedSession(
+            startVideo: start, candidates: candidates, source: nil, providers: [provider],
+            allowsVerticalPaging: true, verticalOnlyFilter: false, streamKind: .uploaderSubmissions)
+        return PortraitFeedRoute(startVideo: start, session: session)
     }
 
     private func loadOpusIfNeeded() async {
@@ -665,12 +679,10 @@ struct UploaderOpusCategoryBucket: Equatable {
         guard isCurrentViewerContext, !state.isLoading else { return }
         state = .loading
         defer { if Task.isCancelled, isCurrentViewerContext { state = .idle } }
-        page = 1
-        videoCursor = nil
-        hasMoreVideos = true
         do {
-            let result = try await fetchUploaderVideosWithTimeout(page: page)
+            let result = try await fetchUploaderVideosWithTimeout(page: 1)
             guard canApplyResponse else { return }
+            page = 1
             applyVideoPage(result, appending: false)
             scheduleVideoCoverPrefetch(for: result.videos)
             state = .loaded
@@ -681,26 +693,17 @@ struct UploaderOpusCategoryBucket: Equatable {
             Self.paginationPrefetchWindow.contains(video, in: videos)
         else { return }
         state = .loading
-        var didApplyResponse = false
-        defer {
-            if Task.isCancelled, isCurrentViewerContext, !didApplyResponse {
-                page = max(1, page - 1)
-                state = .idle
-            }
-        }
-        page += 1
+        // A tap during prefetch must snapshot the last committed page and its matching cursor.
+        defer { if Task.isCancelled, isCurrentViewerContext, state.isLoading { state = .idle } }
+        let nextPage = page + 1
         do {
-            let result = try await fetchUploaderVideosWithTimeout(page: page)
+            let result = try await fetchUploaderVideosWithTimeout(page: nextPage)
             guard canApplyResponse else { return }
+            page = nextPage
             applyVideoPage(result, appending: true)
             scheduleVideoCoverPrefetch(for: result.videos)
-            didApplyResponse = true
             state = .loaded
-        } catch {
-            guard canApplyResponse else { return }
-            page = max(1, page - 1)
-            state = .failed(error.localizedDescription)
-        }
+        } catch { if canApplyResponse { state = .failed(error.localizedDescription) } }
     }
     func changeVideoOrder(_ order: UploaderVideoOrder) async {
         guard isCurrentViewerContext, order != videoOrder, !state.isLoading else { return }
@@ -779,7 +782,7 @@ struct UploaderOpusCategoryBucket: Equatable {
         try await withThrowingTaskGroup(of: UploaderVideoPageResult.self) { group in
             let mid = seedOwner.mid
             let timeout = uploaderVideosTimeoutNanoseconds
-            let cursor = videoCursor
+            let cursor = page == 1 ? nil : videoCursor
             let order = videoOrder
             group.addTask(priority: .userInitiated) {
                 try await self.api.fetchUploaderVideoPage(mid: mid, page: page, cursor: cursor, order: order)

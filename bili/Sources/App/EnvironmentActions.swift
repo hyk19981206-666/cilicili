@@ -121,6 +121,8 @@ extension EnvironmentValues {
     private let prewarmVideoRouteSlot = EnvironmentActionSlot<VideoItem, Void> { _ in }
     private let openPgcSeasonRouteSlot = EnvironmentActionSlot<PgcSeasonRoute, Void> { _ in }
     private let openVideoOwnerRouteSlot = EnvironmentActionSlot<VideoOwner, Void> { _ in }
+    private let openPortraitUploaderSlot = EnvironmentActionSlot<PortraitUploaderRoute, Void> { _ in }
+    private let openSubmissionFeedSlot = EnvironmentActionSlot<PortraitFeedRoute, Void> { _ in }
     private let openAppURLSlot = EnvironmentActionSlot<URL, Void> { _ in }
     private let openSearchKeywordSlot = EnvironmentActionSlot<String, Void> { _ in }
 
@@ -130,6 +132,8 @@ extension EnvironmentValues {
     let prewarmVideoRoute: EnvironmentAction<VideoItem>
     let openPgcSeasonRoute: EnvironmentAction<PgcSeasonRoute>
     let openVideoOwnerRoute: EnvironmentAction<VideoOwner>
+    let openPortraitUploader: EnvironmentAction<PortraitUploaderRoute>
+    let openSubmissionFeed: EnvironmentAction<PortraitFeedRoute>
     let openAppURL: EnvironmentAction<URL>
     let openSearchKeyword: EnvironmentAction<String>
 
@@ -140,6 +144,8 @@ extension EnvironmentValues {
         prewarmVideoRoute = prewarmVideoRouteSlot.handle
         openPgcSeasonRoute = openPgcSeasonRouteSlot.handle
         openVideoOwnerRoute = openVideoOwnerRouteSlot.handle
+        openPortraitUploader = openPortraitUploaderSlot.handle
+        openSubmissionFeed = openSubmissionFeedSlot.handle
         openAppURL = openAppURLSlot.handle
         openSearchKeyword = openSearchKeywordSlot.handle
     }
@@ -151,6 +157,8 @@ extension EnvironmentValues {
         prewarmVideoRoute: @escaping (VideoItem) -> Void,
         openPgcSeasonRoute: @escaping (PgcSeasonRoute) -> Void,
         openVideoOwnerRoute: @escaping (VideoOwner) -> Void,
+        openPortraitUploader: @escaping (PortraitUploaderRoute) -> Void = { _ in },
+        openSubmissionFeed: @escaping (PortraitFeedRoute) -> Void = { _ in },
         openAppURL: @escaping (URL) -> Void,
         openSearchKeyword: @escaping (String) -> Void
     ) {
@@ -160,6 +168,8 @@ extension EnvironmentValues {
         prewarmVideoRouteSlot.update(prewarmVideoRoute)
         openPgcSeasonRouteSlot.update(openPgcSeasonRoute)
         openVideoOwnerRouteSlot.update(openVideoOwnerRoute)
+        openPortraitUploaderSlot.update(openPortraitUploader)
+        openSubmissionFeedSlot.update(openSubmissionFeed)
         openAppURLSlot.update(openAppURL)
         openSearchKeywordSlot.update(openSearchKeyword)
     }
@@ -180,6 +190,10 @@ struct RootRoutingEnvironment: ViewModifier {
             \.prewarmVideoRouteAction, routingActions.prewarmVideoRoute
         ).environment(\.openPgcSeasonRouteAction, routingActions.openPgcSeasonRoute).environment(
             \.openVideoOwnerRouteAction, routingActions.openVideoOwnerRoute
+        ).environment(
+            \.openPortraitUploaderAction, routingActions.openPortraitUploader
+        ).environment(
+            \.openSubmissionFeedAction, routingActions.openSubmissionFeed
         ).environment(\.openAppURLAction, routingActions.openAppURL).environment(
             \.openSearchKeywordAction, routingActions.openSearchKeyword)
     }
