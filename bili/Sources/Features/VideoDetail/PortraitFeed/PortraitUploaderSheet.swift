@@ -196,21 +196,31 @@ private struct PortraitSubmissionCard: View {
                 showsViewCount: false, showsDurationBadge: false
             )
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
-            .overlay(alignment: .bottom) {
+            .overlay {
                 VideoCoverBottomScrim(opacity: 0.72, heightFraction: 0.48)
-                HStack(spacing: 4) {
+            }
+            .overlay(alignment: .bottom) {
+                HStack(spacing: 6) {
                     if video.stat?.view != nil {
-                        Image(systemName: "play.rectangle")
-                        Text(display.viewText)
+                        HStack(spacing: 2) {
+                            Image(systemName: "play.rectangle")
+                            Text(display.viewText)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
                     }
-                    if (video.pubdate ?? 0) > 0 { Text(display.publishTimeText) }
+                    if (video.pubdate ?? 0) > 0 {
+                        Text(display.publishTimeText)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
                     Spacer(minLength: 0)
                     if (video.duration ?? 0) > 0 {
                         VideoCoverDurationBadge(display.durationText, style: .lightweight).fixedSize()
                     }
                 }
-                .font(.caption2.weight(.medium)).foregroundStyle(.white)
-                .lineLimit(1).minimumScaleFactor(0.72).padding(6)
+                .font(.caption2.monospacedDigit().weight(.medium)).foregroundStyle(.white)
+                .lineLimit(1).padding(.horizontal, 6).padding(.bottom, 5)
+                .allowsHitTesting(false)
             }
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             Group {
