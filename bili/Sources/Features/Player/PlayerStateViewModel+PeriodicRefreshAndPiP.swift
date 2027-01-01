@@ -744,6 +744,7 @@ extension PlayerStateViewModel {
             syncRemotePlaybackControls()
             return }
         let snapshot = engine.snapshot(durationHint: durationHint)
+        if portraitWatchOwner != nil { samplePortraitWatch(snapshot) }
         if snapshot.isPlaying { recordManualResumeTransportPlaying(at: CACurrentMediaTime()) }
         updateSeekBufferProgressIfNeeded(snapshot)
         var acceptedSnapshotTime: TimeInterval?
@@ -923,6 +924,7 @@ extension PlayerStateViewModel {
         surfaceReadinessConfirmationTask?.cancel()
         surfaceReadinessConfirmationTask = nil
         hasPresentedPlayback = true
+        defer { if shouldNotifyFirstFrame, portraitWatchOwner != nil { samplePortraitWatch() } }
         completeSeamlessPlaybackHandoffIfNeeded()
         engine.setTemporaryAudioSuppressed(false)
         if shouldNotifyFirstFrame {
@@ -964,6 +966,14 @@ extension PlayerStateViewModel {
     func handleEnginePlaybackState(_ state: PlayerEnginePlaybackState) {
         guard !isTerminated else { return }
         let wasPlaybackEnded = playbackPhase == .ended
+        if portraitWatchOwner != nil {
+            switch state {
+            case .ended where !wasPlaybackEnded: samplePortraitWatch(naturalEnd: true)
+            case .playing: break
+            case .paused, .buffering: samplePortraitWatch(transportStopped: true)
+            default: portraitWatch.interrupt()
+            }
+        }
         syncEngineDiagnostics()
         switch state {
         case .idle: cancelDeferredBufferingIndicator()
@@ -1085,6 +1095,7 @@ extension PlayerStateViewModel {
         }
         syncRemotePlaybackControls()
         rescheduleTimeObserverIfNeeded()
+        if case .playing = state, portraitWatchOwner != nil { samplePortraitWatch() }
         if case .ended = state, !wasPlaybackEnded {
             Task { @MainActor [weak self] in
                 guard let self, !self.isTerminated, self.playbackPhase == .ended else { return }

@@ -476,6 +476,8 @@ extension LibraryStore {
         updateValue(s, \.homeRecommendFeedSourcePreference,
             readRaw(Self.homeRecommendFeedSourcePreferenceKey, default: Self.defaultHomeRecommendFeedSourcePreference),
             subject: s.homeRecommendFeedSourcePreferenceSubject, notifyObjectWillChange: n)
+        updateValue(s, \.portraitFeedSkipWatchedEnabled,
+            readBool(Self.portraitFeedSkipWatchedEnabledKey, default: true), notifyObjectWillChange: n)
         updateValue(s, \.portraitFeedStreamSourcePreference,
             readRaw(Self.portraitFeedStreamSourcePreferenceKey, default: Self.defaultPortraitFeedStreamSourcePreference),
             notifyObjectWillChange: n)

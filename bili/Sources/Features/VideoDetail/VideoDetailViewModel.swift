@@ -503,7 +503,14 @@ extension UIApplication {
     var stablePlayerIdentity: String?
     var stablePlayerErrorCancellable, stablePlayerFirstFrameCancellable: AnyCancellable?
     @Published var stablePlayerViewModel: PlayerStateViewModel? {
+        willSet {
+            if stablePlayerViewModel !== newValue {
+                stablePlayerViewModel?.samplePortraitWatch()
+                stablePlayerViewModel?.portraitWatchOwner = nil
+            }
+        }
         didSet {
+            if portraitFeed?.isPresentationActive == true { stablePlayerViewModel?.portraitWatchOwner = self }
             playbackSession.replaceActivePlayer(with: stablePlayerViewModel)
             cleanupStablePlaybackBeforeDeinit = stablePlayerViewModel.map { player in
                 { @Sendable in Task { @MainActor [player] in player.stop(reason: .deallocated) } }

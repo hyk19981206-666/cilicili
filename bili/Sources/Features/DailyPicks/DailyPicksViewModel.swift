@@ -353,7 +353,7 @@ struct DailyPicksDisplayedCellGroups {
             source: self,
             allowsVerticalPaging: true,
             verticalOnlyFilter: false,
-            streamKind: .recommend)
+            streamKind: .recommend, origin: .dailyPicks)
         return PortraitFeedRoute(startVideo: start, session: session)
     }
 

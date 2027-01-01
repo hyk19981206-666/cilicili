@@ -876,6 +876,7 @@ struct MineHomeSettingsSection: View {
                 set: { libraryStore.setPortraitFeedStreamSourcePreference($0) }
             ) { ForEach(PortraitFeedStreamSourcePreference.allCases) { source in Text(source.title).tag(source) } }
                 .accessibilityIdentifier("settings.home.portraitFeedStreamSource")
+            PortraitWatchedSettings(library: libraryStore, records: libraryStore.portraitWatched)
             MineSettingsMenuPicker(
                 "视频播放模式", info: HomeVideoPlaybackMode.settingsInfo,
                 get: { libraryStore.homeVideoPlaybackMode }, set: { libraryStore.setHomeVideoPlaybackMode($0) }
@@ -1553,6 +1554,45 @@ struct MineSettingsBackupView: View {
             statusIsError = true
             statusMessage = "恢复失败：\(error.localizedDescription)"
             Haptics.warning()
+        }
+    }
+}
+
+private struct PortraitWatchedSettings: View {
+    let library: LibraryStore
+    @ObservedObject var records: PortraitWatchedVideoStore
+    @State private var confirming = false
+    @State private var generation = 0
+
+    var body: some View {
+        Toggle(isOn: Binding(
+            get: { library.portraitFeedSkipWatchedEnabled },
+            set: { library.setPortraitFeedSkipWatchedEnabled($0) }
+        )) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("跳过已看视频")
+                Text("竖屏实际播放满 3 秒后，后续推荐流不再重复出现；不影响主动点播、回滑和 UP 主投稿。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        Button {
+            generation = records.generation
+            confirming = true
+        } label: {
+            HStack {
+                Text("清除视频流已看记录")
+                Spacer()
+                Text(records.isPrivate ? "无痕模式" : "\(records.count) 条").foregroundStyle(.secondary)
+            }
+        }
+        .disabled(records.isPrivate || records.count == 0)
+        .alert("清除当前账号的视频流已看记录？", isPresented: $confirming) {
+            Button("取消", role: .cancel) {}
+            Button("清除", role: .destructive) {
+                if generation == records.generation { records.clear() }
+            }
+        } message: {
+            Text("仅清除此设备上的竖屏已看记录，不会删除 B 站观看历史、收藏或播放进度。")
         }
     }
 }

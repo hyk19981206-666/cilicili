@@ -161,6 +161,7 @@ struct RootTabView: View {
     @State private var defaultPortraitStreamRetryTask: Task<Void, Never>?
     @State var inAppBrowserItem: InAppBrowserItem?
     @State var recentPlaybackPreloadGate = RecentPlaybackPreloadGate()
+    @State private var portraitRetryNotice: String?
     @State var homePortraitFeedOpenGate = HomePortraitFeedOpenGate()
     let shouldStartDetail = ProcessInfo.processInfo.arguments.contains("--start-detail")
     let startBVID = Self.argumentValue(after: "--start-bvid")
@@ -242,6 +243,8 @@ struct RootTabView: View {
         return rootTabBar.nativeBottomScrollEdgeBlur().overlay {
             if showsColdLaunchPortraitCurtain {
                 PortraitFeedColdLaunchCurtain()
+            } else if let portraitRetryNotice, selectedTab == .home, homeNavigationPath.isEmpty {
+                portraitRetryBanner(portraitRetryNotice)
             }
         }.onGeometryChange(for: AdaptiveGeometryInput.self) { proxy in
             AdaptiveGeometryInput(size: proxy.size, safeAreaInsets: proxy.safeAreaInsets)
@@ -1062,6 +1065,21 @@ struct RootTabView: View {
     /// Opens the dedicated 「视频流」 mode from the Home switcher menu: plays Bilibili's official Story
     /// recommendation stream (`/x/v2/feed/index/story`) with continuous up/down swiping and falls back to the
     /// portrait recommend stream if Story fails or returns empty.
+    private func portraitRetryBanner(_ message: String) -> some View {
+        VStack {
+            Spacer()
+            HStack {
+                Button(message) { openPortraitSwipeFeed() }
+                Button("关闭", systemImage: "xmark") { portraitRetryNotice = nil }.labelStyle(.iconOnly)
+            }
+            .padding().background(.regularMaterial, in: Capsule())
+            .gesture(DragGesture().onEnded { value in
+                if value.translation.height < -30 { openPortraitSwipeFeed() }
+            })
+            .padding(.bottom, 96)
+        }
+    }
+
     func openPortraitSwipeFeed(suppressPushAnimation: Bool = false, onComplete: (() -> Void)? = nil) {
         guard HomePortraitPlaybackPolicy.isPortraitSwipeFeedEligibleEnvironment(
             window: UIApplication.shared.playbackDetailForegroundKeyWindow)
@@ -1077,81 +1095,93 @@ struct RootTabView: View {
             onComplete?()
             return
         }
-        let blockedMIDs = libraryStore.blockedHomeRecommendationUPMIDs
-        let filterConfiguration = libraryStore.videoRecommendationFilterConfiguration
+        portraitRetryNotice = nil
         let api = dependencies.api
+        let store = libraryStore.portraitWatched
+        let generation = store.generation
         Task { @MainActor in
-            defer { onComplete?() }
-            func filterStoryPage(_ raw: [VideoItem]) -> [VideoItem] {
-                let filtered = VideoRecommendationFilter.filtered(
-                    HomeRecommendationFeedbackPolicy.filtered(raw, blockedMIDs: blockedMIDs),
-                    configuration: filterConfiguration, context: .feed)
-                return PortraitFeedPagingPolicy.eligibleItems(filtered, verticalOnly: verticalOnly)
+            defer {
+                _ = gate.consume(token)
+                onComplete?()
             }
-
+            await store.ready()
+            guard generation == store.generation else { return }
+            var networkFailed = false
+            let opening = PortraitOpeningCandidates { libraryStore.portraitRecommendationExclusions }
             let usesStoryStream = PortraitFeedStreamSourcePreference.usesStoryStream(
                 preference: libraryStore.portraitFeedStreamSourcePreference,
                 isLoggedIn: dependencies.sessionStore.isLoggedIn,
                 guestModeEnabled: libraryStore.guestModeEnabled)
-            var storyPool: [VideoItem] = []
-            var nextStoryDisplayID = 2
-            var didFetchStorySuccessfully = false
-            if usesStoryStream {
-                if let page1 = try? await api.fetchStoryRecommendFeed(displayID: 1) {
-                    didFetchStorySuccessfully = true
-                    storyPool = filterStoryPage(page1)
-                }
-                if didFetchStorySuccessfully, storyPool.isEmpty,
-                    let page2 = try? await api.fetchStoryRecommendFeed(displayID: 2)
-                {
-                    storyPool = filterStoryPage(page2)
-                    nextStoryDisplayID = 3
-                }
-            }
-
-            var pool = storyPool
-            var streamKind: PortraitFeedStreamKind = .story(initialDisplayID: nextStoryDisplayID, seedAID: nil)
+            var pool: [VideoItem] = []
+            var streamKind: PortraitFeedStreamKind = .recommend
             var didFallbackFromStory = false
-            var candidateSource: HomeViewModel? = nil
-            if pool.isEmpty {
-                if usesStoryStream {
+            var candidateSource: HomeViewModel?
+            let coordinator = HomeFeedPageCoordinator(
+                api: api, libraryStore: libraryStore, recommendCursorScope: .portraitFeed)
+            if usesStoryStream {
+                do {
+                    let story = try await opening.story(vertical: verticalOnly) { displayID in
+                        let raw = try await api.fetchStoryRecommendFeed(displayID: displayID)
+                        guard generation == store.generation else { throw CancellationError() }
+                        return coordinator.filterFeedRecommendations(raw)
+                    }
+                    if let story {
+                        pool = story.videos
+                        streamKind = .story(initialDisplayID: story.next, seedAID: nil)
+                    }
+                } catch {
+                    networkFailed = true
+                }
+                guard generation == store.generation else { return }
+                if pool.isEmpty {
                     didFallbackFromStory = true
                     dependencies.homeRecommendDiagnosticsStore.recordStoryFallback(
-                        reason: didFetchStorySuccessfully ? "过滤后无可用视频（已切换普通推荐）" : "Story 接口请求失败（已切换普通推荐）")
+                        reason: networkFailed ? "Story 接口请求失败（已切换普通推荐）" : "过滤后无可用视频（已切换普通推荐）")
                 }
-                var existingCandidates = PortraitFeedPagingPolicy.eligibleItems(homeViewModel?.portraitFeedVideos ?? [])
-                if existingCandidates.isEmpty,
-                    let cachedSnapshot = HomeFeedSnapshotCache.load(
-                        mode: .recommend,
-                        guestModeEnabled: libraryStore.guestModeEnabled,
-                        recommendSource: libraryStore.homeRecommendFeedSourcePreference,
-                        accountIdentityKey: dependencies.sessionStore.recommendCacheIdentityKey(
-                            guestModeEnabled: libraryStore.guestModeEnabled))
+            }
+            if pool.isEmpty {
+                candidateSource = viewModelCache.existingHomeViewModel ?? homeViewModel
+                pool = opening.filtered(candidateSource?.portraitFeedVideos ?? [])
+                if pool.isEmpty, let snapshot = HomeFeedSnapshotCache.load(
+                    mode: .recommend, guestModeEnabled: libraryStore.guestModeEnabled,
+                    recommendSource: libraryStore.homeRecommendFeedSourcePreference,
+                    accountIdentityKey: dependencies.sessionStore.recommendCacheIdentityKey(
+                        guestModeEnabled: libraryStore.guestModeEnabled))
                 {
-                    existingCandidates = PortraitFeedPagingPolicy.eligibleItems(cachedSnapshot.videos)
+                    pool = opening.filtered(snapshot.videos)
                 }
-                pool = existingCandidates
-                if pool.isEmpty {
-                    let coordinator = HomeFeedPageCoordinator(
-                        api: api, libraryStore: libraryStore, recommendCursorScope: .portraitFeed)
-                    coordinator.resetCursor(for: .recommend)
-                    pool = (try? await coordinator.fetchCurrentPage(for: .recommend, existingIDs: [])) ?? []
-                    pool = PortraitFeedPagingPolicy.eligibleItems(pool)
+                coordinator.resetCursor(for: .recommend)
+                var progress = PortraitPageProgress()
+                for attempt in 0..<PortraitFeedLoadPolicy.maximumRequestsPerLoad where pool.isEmpty {
+                    guard generation == store.generation else { return }
+                    if attempt > 0 { coordinator.advanceCursor(for: .recommend) }
+                    do {
+                        let page = try await coordinator.fetchCurrentPage(for: .recommend, existingIDs: [])
+                        guard generation == store.generation else { return }
+                        networkFailed = false
+                        pool = opening.filtered(page)
+                        if progress.stalled(page, cursor: coordinator.freshIndex) { break }
+                    } catch {
+                        networkFailed = true
+                        break
+                    }
                 }
                 if verticalOnly {
-                    pool = await PortraitFeedRecommendProvider.hydrateMissingDimensionsIfNeeded(pool, api: api)
-                    let verticalPool = pool.filter { PortraitFeedPagingPolicy.isVerticalVideo($0) }
-                    if !verticalPool.isEmpty { pool = verticalPool }
+                    let hydrated = await PortraitFeedRecommendProvider.hydrateMissingDimensionsIfNeeded(pool, api: api)
+                    let verticalPool = opening.filtered(hydrated, vertical: true)
+                    pool = verticalPool.isEmpty ? opening.filtered(hydrated) : verticalPool
                 }
-                streamKind = .recommend
-                candidateSource = viewModelCache.existingHomeViewModel ?? homeViewModel
             }
-
-            guard gate.consume(token), selectedTab == .home, homeNavigationPath.isEmpty,
-                HomePortraitPlaybackPolicy.isPortraitSwipeFeedEligibleEnvironment(
-                    window: UIApplication.shared.playbackDetailForegroundKeyWindow),
-                let first = pool.first
+            guard gate.consume(token), generation == store.generation, selectedTab == .home,
+                homeNavigationPath.isEmpty, HomePortraitPlaybackPolicy.isPortraitSwipeFeedEligibleEnvironment(
+                    window: UIApplication.shared.playbackDetailForegroundKeyWindow)
             else { return }
+            pool = opening.filtered(pool)
+            guard let first = pool.first else {
+                portraitRetryNotice = networkFailed ? "加载失败，上滑重试"
+                    : (opening.excludedWatched ? PortraitFeedCandidatePolicy.watchedNotice : "暂时没有更多推荐，上滑重试")
+                return
+            }
             openPortraitFeed(
                 startingAt: first, candidates: pool, source: candidateSource,
                 allowsVerticalPaging: true, verticalOnlyFilter: verticalOnly,
@@ -1170,7 +1200,9 @@ struct RootTabView: View {
         let session = PortraitFeedSession(
             startVideo: video, candidates: initialCandidates, source: allowsVerticalPaging ? source : nil,
             allowsVerticalPaging: allowsVerticalPaging, verticalOnlyFilter: verticalOnlyFilter,
-            streamKind: streamKind, didFallbackFromStory: didFallbackFromStory)
+            streamKind: streamKind, didFallbackFromStory: didFallbackFromStory,
+            origin: allowsVerticalPaging ? .homeRecommendation : .explicitSelection,
+            watchedBVIDs: dependencies.libraryStore.portraitRecommendationExclusions)
         openVideoPayload(
             video: video, route: PortraitFeedRoute(startVideo: video, session: session),
             traceSource: allowsVerticalPaging ? "openPortraitSwipeFeed" : "openPortraitSingleVideo",

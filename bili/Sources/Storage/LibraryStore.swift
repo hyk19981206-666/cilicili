@@ -277,6 +277,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     let playbackState: LibraryPlaybackState
     let overlayState: LibraryPlaybackOverlayState
     let contentFilterState: LibraryContentFilterState
+    let portraitWatched = PortraitWatchedVideoStore()
+    var portraitRecommendationExclusions: Set<String> {
+        portraitFeedSkipWatchedEnabled ? portraitWatched.ids : []
+    }
     let accountState: LibraryAccountState
 
     // Properties with Combine `$property` subscribers use `@TrackedPublished` so Swift synthesizes

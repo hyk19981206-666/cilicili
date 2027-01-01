@@ -141,6 +141,82 @@ final class PortraitFeedContinuationTests: XCTestCase {
         XCTAssertTrue(recommend.excludedSnapshots.last?.isSuperset(of: ["H1", "H2", "P1-1"]) == true)
     }
 
+    @MainActor func testResponseUsesWatchedSetAtDeliveryAndStopsWithoutRecycling() async {
+        let provider = ScriptedPortraitFeedProvider(responses: Array(repeating: .videos(["W"]), count: 20))
+        provider.holdsResponses = true
+        let (feed, host, _) = makeSession(start: "A", candidates: [], providers: [provider])
+        feed.loadMoreIfNeeded()
+        await waitUntil { provider.requestCount == 1 }
+        host.watched = ["W"]
+        provider.holdsResponses = false
+        provider.release()
+        await waitForLoad(feed)
+        XCTAssertEqual(host.notices.last, PortraitFeedCandidatePolicy.watchedNotice)
+        XCTAssertNil(feed.loadMoreErrorMessage)
+        for _ in 0..<6 {
+            feed.advanceAfterPlaybackEnded(bvid: "A")
+            await waitForLoad(feed)
+        }
+        XCTAssertEqual(provider.requestCount, 4)
+        XCTAssertEqual(feed.items.map(\.bvid), ["A"])
+        XCTAssertTrue(host.switched.isEmpty)
+        XCTAssertNil(feed.pendingAutoAdvanceBVID)
+    }
+
+    @MainActor func testRepeatedCursorStopsEvenWhenWatchedPagesDiffer() async {
+        let provider = ScriptedPortraitFeedProvider(responses: [.videos(["W"]), .videos(["X"]), .videos(["N"])])
+        provider.portraitCursor = 42
+        let (feed, host, _) = makeSession(start: "A", candidates: [], providers: [provider])
+        host.watched = ["W", "X"]
+        feed.loadMoreIfNeeded()
+        await waitForLoad(feed)
+        XCTAssertEqual(provider.requestCount, 2)
+        XCTAssertEqual(feed.items.map(\.bvid), ["A"])
+        XCTAssertEqual(host.notices.last, PortraitFeedCandidatePolicy.watchedNotice)
+    }
+
+    @MainActor func testDistinctEmptyPagesUseFiniteBatchBudget() async {
+        let provider = ScriptedPortraitFeedProvider(responses: Array(repeating: .videos([]), count: 40))
+        let (feed, _, _) = makeSession(start: "A", candidates: [], providers: [provider])
+        for _ in 0..<10 {
+            feed.loadMoreIfNeeded()
+            await waitForLoad(feed)
+        }
+        XCTAssertEqual(provider.requestCount,
+            PortraitFeedLoadPolicy.maximumRequestsPerLoad * PortraitFeedLoadPolicy.maximumAutomaticEmptyLoads)
+        XCTAssertEqual(feed.items.map(\.bvid), ["A"])
+    }
+
+    @MainActor func testRetainsReachedPrefixAndReturnPathWhilePruningFutureItems() {
+        let (feed, host, _) = makeSession(start: "A", candidates: ["B", "C", "D", "E"], providers: [])
+        feed.page(.next)
+        feed.page(.next)
+        host.watched = ["A", "B", "C", "D"]
+        feed.page(.previous)
+        feed.page(.previous)
+        XCTAssertEqual(feed.currentVideo?.bvid, "A")
+        feed.page(.next)
+        feed.page(.next)
+        XCTAssertEqual(feed.currentVideo?.bvid, "C")
+        XCTAssertEqual(feed.items.map(\.bvid), ["A", "B", "C", "E"])
+    }
+
+    @MainActor func testNoQueueMutationDuringSwipeAndSourceAndRelatedUseLiveRules() {
+        let source = FakeHomeSource(videos: videos(["A", "W", "N"]))
+        let (feed, host, _) = makeSession(start: "A", candidates: ["W"], source: source, providers: [])
+        XCTAssertTrue(feed.beginPagingGesture())
+        host.watched = ["W"]
+        feed.reconcileWatchedTail()
+        XCTAssertEqual(feed.neighbor(.next)?.bvid, "W")
+        feed.endPagingGesture(translationY: 0, velocityY: 0, cancelled: true)
+        feed.loadMoreIfNeeded()
+        XCTAssertEqual(feed.items.map(\.bvid), ["A", "N"])
+        let (related, second, _) = makeSession(start: "A", candidates: [], providers: [])
+        second.watched = ["W"]
+        related.appendRelatedVideosIfNeeded(videos(["W", "N"]), for: "A")
+        XCTAssertEqual(related.items.map(\.bvid), ["A", "N"])
+    }
+
     // MARK: - Empty, repeated and failed pages
 
     @MainActor func testRepeatedAndEmptyPagesAreRetriedWithinABoundThenWaitForASwipe() async {
@@ -150,14 +226,14 @@ final class PortraitFeedContinuationTests: XCTestCase {
         session.clock = { now }
         session.loadMoreIfNeeded()
         await waitForLoad(session)
-        XCTAssertEqual(recommend.requestCount, PortraitFeedLoadPolicy.maximumRequestsPerLoad)
+        XCTAssertEqual(recommend.requestCount, 2, "two identical pages stop the batch")
         XCTAssertEqual(session.items.map(\.bvid), ["A", "B"])
         for _ in 0..<5 {
             session.loadMoreIfNeeded()
             await waitForLoad(session)
         }
         let automaticLimit =
-            PortraitFeedLoadPolicy.maximumRequestsPerLoad * PortraitFeedLoadPolicy.maximumAutomaticEmptyLoads
+            2 * PortraitFeedLoadPolicy.maximumAutomaticEmptyLoads
         XCTAssertEqual(recommend.requestCount, automaticLimit, "automatic loading must stop after empty loads")
         session.page(.next)
         XCTAssertEqual(session.currentVideo?.bvid, "B")
@@ -166,10 +242,10 @@ final class PortraitFeedContinuationTests: XCTestCase {
         // A swipe past the end asks again, at most once a second.
         session.page(.next)
         await waitForLoad(session)
-        XCTAssertEqual(recommend.requestCount, automaticLimit + PortraitFeedLoadPolicy.maximumRequestsPerLoad)
+        XCTAssertEqual(recommend.requestCount, automaticLimit + 2)
         session.page(.next)
         await waitForLoad(session)
-        XCTAssertEqual(recommend.requestCount, automaticLimit + PortraitFeedLoadPolicy.maximumRequestsPerLoad)
+        XCTAssertEqual(recommend.requestCount, automaticLimit + 2)
         XCTAssertTrue(host.notices.contains("暂时没有更多推荐，稍后上滑重试"))
         XCTAssertEqual(session.currentVideo?.bvid, "B")
     }
@@ -1185,6 +1261,7 @@ final class PortraitFeedContinuationTests: XCTestCase {
     enum Response { case videos([String]), failure, cancelledElsewhere, exhausted }
     private var responses: [Response]
     var holdsResponses = false
+    var portraitCursor: Int?
     var pgcIDs: Set<String> = []
     private var releasedRequestCount = 0
     private(set) var requestCount = 0

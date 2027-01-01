@@ -24,6 +24,68 @@ final class PortraitPlaybackModeTests: XCTestCase {
             dimension: VideoDimension(width: width, height: height, rotate: rotate))
     }
 
+    @MainActor func testThirdStoryPageAndEmptyBudgetUseCurrentWatchSet() async throws {
+        var watched: Set<String> = ["W1"]
+        let opening = PortraitOpeningCandidates { watched }
+        var calls: [Int] = []
+        let story = try await opening.story(vertical: false) { page in
+            calls.append(page)
+            if page == 2 { watched.insert("W2") }
+            return [self.video("W\(page)")]
+        }
+        XCTAssertEqual(calls, [1, 2, 3])
+        XCTAssertEqual(story?.videos.first?.bvid, "W3")
+        XCTAssertEqual(story?.next, 4)
+        calls.removeAll()
+        watched.insert("W3")
+        let empty = try await opening.story(vertical: false) { page in
+            calls.append(page)
+            return [self.video("W\(page)")]
+        }
+        XCTAssertNil(empty)
+        XCTAssertEqual(calls, [1, 2, 3])
+        XCTAssertTrue(opening.excludedWatched)
+        XCTAssertEqual(opening.filtered([video("W1"), video("N")]).first?.bvid, "N")
+    }
+
+    func testOpeningStoryAndCachedPoolsSkipWatchedBeforeChoosingFirst() {
+        let rules = PortraitFeedCandidatePolicy(origin: .homeRecommendation, watched: ["W", "Y"])
+        XCTAssertTrue(rules.openingPool([video("W"), video("Y")]).isEmpty)
+        let cached = [video("W"), video("N"), video("Y")]
+        XCTAssertEqual(rules.openingPool(cached).first?.bvid, "N")
+        let initial = PortraitFeedPagingPolicy.initialItems(start: video("W"), candidates: cached, policy: rules)
+        XCTAssertEqual(initial.items.map(\.bvid), ["N"])
+        var progress = PortraitPageProgress()
+        XCTAssertFalse(progress.stalled([video("W")], cursor: 1))
+        XCTAssertTrue(progress.stalled([video("Y")], cursor: 1))
+        XCTAssertTrue(progress.stalled([video("Y")], cursor: 2))
+    }
+
+    @MainActor func testExplicitSelectionAndOrderedCollections() {
+        let all = [video("A"), video("B"), video("C")]
+        for origin in [PortraitFeedOrigin.explicitSelection, .dailyPicks, .uploaderSubmissions] {
+            let feed = PortraitFeedSession(
+                startVideo: all[1], candidates: all, source: nil, providers: [],
+                streamKind: origin == .uploaderSubmissions ? .uploaderSubmissions : .recommend,
+                origin: origin, watchedBVIDs: ["A", "B", "C"])
+            XCTAssertEqual(feed.items.map(\.bvid), origin == .explicitSelection ? ["B"] : ["A", "B", "C"])
+            XCTAssertEqual(feed.currentVideo?.bvid, "B")
+        }
+    }
+
+    @MainActor func testSkipWatchedPreferenceAndHorizontalIsolation() throws {
+        let suite = "PortraitSkip.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = LibraryStore(userDefaults: defaults)
+        XCTAssertTrue(store.portraitFeedSkipWatchedEnabled)
+        store.recordSessionWatchedVideo(bvid: "horizontal")
+        XCTAssertFalse(store.portraitRecommendationExclusions.contains("horizontal"))
+        store.setPortraitFeedSkipWatchedEnabled(false)
+        XCTAssertFalse(LibraryStore(userDefaults: defaults).portraitFeedSkipWatchedEnabled)
+        XCTAssertTrue(SettingsBackupKeyFilter.isEligibleKey(LibraryStore.portraitFeedSkipWatchedEnabledKey))
+    }
+
     // MARK: - Setting
 
     @MainActor func testPlaybackModeDefaultsToAutomaticAndPersists() {

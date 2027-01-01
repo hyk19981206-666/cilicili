@@ -128,6 +128,7 @@ extension LibraryStore {
     static let homeVideoPlaybackModeKey = "cc.bili.home.videoPlaybackMode.v1"
     static let nativePullRefreshSensitivityKey = "cc.bili.feed.pullRefreshSensitivity.v1"
     static let homeRecommendFeedSourcePreferenceKey = "cc.bili.home.recommendFeedSourcePreference.v1"
+    static let portraitFeedSkipWatchedEnabledKey = "cc.bili.home.portraitFeedSkipWatchedEnabled.v1"
     static let portraitFeedStreamSourcePreferenceKey = "cc.bili.home.portraitFeedStreamSourcePreference.v1"
     static let showsHotSearchesKey = "cc.bili.search.showsHotSearches.v1"
     static let coldLaunchMigrationVersionKey = "cc.bili.coldLaunchMigrationVersion.v1"

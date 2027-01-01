@@ -84,7 +84,7 @@ extension VideoDetailViewModel {
         }
         let submissions = PortraitFeedSession(
             startVideo: detail, candidates: [detail], source: nil, providers: [provider],
-            allowsVerticalPaging: true, verticalOnlyFilter: false, streamKind: .uploaderSubmissions)
+            allowsVerticalPaging: true, verticalOnlyFilter: false, streamKind: .uploaderSubmissions, origin: .uploaderSubmissions)
         portraitFeedStack.saved = PortraitFeedStack.ReturnPoint(
             session: outer, video: detail, cid: selectedCID, time: currentPlaybackResumeTime(),
             wasPlaying: currentPlaybackIntent(),
@@ -102,7 +102,7 @@ extension VideoDetailViewModel {
         playbackCompletionTask = nil
         playbackCompletionTaskToken = nil
         clearPortraitFeedStandby()
-        old.endPresentation()
+        old.endPresentation(preservingPlayback: true)
         new.pagingPresenter = old.pagingPresenter
         old.pagingPresenter = nil
         portraitFeed = new
@@ -150,6 +150,7 @@ extension VideoDetailViewModel {
     }
     func preparePortraitFeedCommit(to video: VideoItem) {
         guard allowsPortraitFeedPaging, video.bvid != detail.bvid else { return }
+        stablePlayerViewModel?.samplePortraitWatch()
         let api = self.api
         let preferredQuality = libraryStore.effectivePreferredVideoQuality
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
@@ -246,6 +247,7 @@ extension VideoDetailViewModel {
         _ video: VideoItem, startsPlayback: Bool, restoring saved: PortraitFeedStack.ReturnPoint?
     ) {
         guard allowsPortraitFeedPaging, !VideoListenQueueBuilder.representsSameVideo(video, detail) else { return }
+        stablePlayerViewModel?.samplePortraitWatch()
         if portraitFeedStack.saved?.video.bvid == detail.bvid, portraitFeedStack.saved?.frame == nil {
             _ = capturePortraitFeedDepartureFrame()
         }
@@ -421,7 +423,7 @@ extension VideoDetailViewModel {
             return
         }
         let session = PortraitFeedSession(
-            startVideo: detail, candidates: [detail], source: nil, allowsVerticalPaging: false)
+            startVideo: detail, candidates: [detail], source: nil, allowsVerticalPaging: false, origin: .explicitSelection)
         portraitFeed = session
         session.activate(owner: self)
     }
@@ -552,7 +554,7 @@ extension VideoDetailViewModel: PortraitFeedSessionHost {
     func showPortraitFeedNotice(_ message: String) {
         transientFeedbackToast = VideoDetailTransientToast(message: message)
     }
-    func portraitFeedWatchedBVIDs() -> Set<String> { libraryStore.watchedVideoBVIDs() }
+    func portraitFeedWatchedBVIDs() -> Set<String> { libraryStore.portraitRecommendationExclusions }
     /// A next page that arrives late only advances while the ended video is still shown, still at its end, the
     /// app is in front and the setting is still on. Replaying, leaving or swiping cancels it.
     func canFinishPortraitFeedAutoAdvance(from bvid: String) -> Bool {

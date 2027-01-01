@@ -73,7 +73,12 @@ nonisolated enum PortraitFeedPagingOverlayFadePolicy {
 /// Supplies the videos after the opening list: the related list of a detail page's video, then a recommendation
 /// stream of the portrait player's own. A provider throws on a network or API error.
 @MainActor protocol PortraitFeedPageProvider: AnyObject {
+    var portraitCursor: Int? { get }
     func nextPortraitFeedPage(excluding knownBVIDs: Set<String>) async throws -> PortraitFeedPage
+}
+
+extension PortraitFeedPageProvider {
+    var portraitCursor: Int? { nil }
 }
 
 /// What the portrait feed needs from the detail page that shows it.
@@ -240,10 +245,15 @@ nonisolated enum PortraitFeedPagingPolicy {
         }
     }
     /// Starts at the tapped video. Videos above it stay reachable by swiping down.
-    static func initialItems(start: VideoItem, candidates: [VideoItem], verticalOnly: Bool = false)
+    static func initialItems(
+        start: VideoItem, candidates: [VideoItem], verticalOnly: Bool = false,
+        policy: PortraitFeedCandidatePolicy = .init(origin: .explicitSelection, watched: []))
         -> (items: [VideoItem], index: Int)
     {
-        let items = eligibleItems(candidates, verticalOnly: verticalOnly)
+        let items = policy.candidates(
+            eligibleItems(candidates, verticalOnly: verticalOnly),
+            keeping: policy.origin == .explicitSelection ? start.bvid : nil)
+        if policy.origin == .homeRecommendation && policy.excludes(start) { return (items, 0) }
         if let index = items.firstIndex(where: { $0.bvid == start.bvid }) {
             var resolved = items
             resolved[index] = start
@@ -256,14 +266,17 @@ nonisolated enum PortraitFeedPagingPolicy {
     static func freshItems(
         _ page: [VideoItem], knownBVIDs: Set<String>, watchedBVIDs: Set<String>, verticalOnly: Bool = false
     ) -> [VideoItem] {
-        var seen = knownBVIDs
-        return eligibleItems(page, verticalOnly: verticalOnly).filter {
-            !watchedBVIDs.contains($0.bvid) && seen.insert($0.bvid).inserted
+        let policy = PortraitFeedCandidatePolicy(origin: .homeRecommendation, watched: watchedBVIDs)
+        var seen = Set(knownBVIDs.map { BiliVideoID.canonicalPlayableID($0) })
+        return policy.openingPool(page, verticalOnly: verticalOnly).filter {
+            seen.insert(BiliVideoID.canonicalPlayableID($0.bvid)).inserted
         }
     }
     /// Videos the source gained after `existing.last`. When the source was replaced (a refresh, an account
     /// change), every new eligible video is appended instead, so the current position never jumps.
-    static func appendedItems(existing: [VideoItem], sourceVideos: [VideoItem], verticalOnly: Bool = false)
+    static func appendedItems(
+        existing: [VideoItem], sourceVideos: [VideoItem], verticalOnly: Bool = false,
+        policy: PortraitFeedCandidatePolicy = .init(origin: .homeRecommendation, watched: []))
         -> [VideoItem]
     {
         let eligible = eligibleItems(sourceVideos, verticalOnly: verticalOnly)
@@ -274,7 +287,7 @@ nonisolated enum PortraitFeedPagingPolicy {
         } else {
             tail = eligible[...]
         }
-        return tail.filter { seen.insert($0.bvid).inserted }
+        return tail.filter { !policy.excludes($0) && seen.insert($0.bvid).inserted }
     }
 }
 
@@ -300,6 +313,39 @@ nonisolated enum PortraitFeedPagingPolicy {
     @Published private(set) var verticalOnlyFilter: Bool
     @Published private(set) var activeStreamSource: PortraitFeedActiveStreamSource
     private weak var source: (any PortraitFeedSource)?
+    let origin: PortraitFeedOrigin
+    private var reached = Set<String>()
+    private var watchedSubscription: AnyCancellable?
+    private var autoLoadAnchor: String?
+    private var allWatched = false
+    private var watchedGeneration: Int? {
+        origin.filtersRecommendations ? owner?.libraryStore.portraitWatched.generation : nil
+    }
+    private var waitingForWatchedIndex: Bool {
+        guard origin.filtersRecommendations, let library = owner?.libraryStore else { return false }
+        return library.portraitFeedSkipWatchedEnabled && library.portraitWatched.loading
+    }
+    private var policy: PortraitFeedCandidatePolicy {
+        let watched = origin.filtersRecommendations ? (host?.portraitFeedWatchedBVIDs() ?? []) : []
+        return PortraitFeedCandidatePolicy(origin: origin, watched: watched)
+    }
+
+    func reconcileWatchedTail() {
+        guard origin.filtersRecommendations, allowsVerticalPaging, isPresentationActive,
+            !isPagingGestureActive, !isPagingAnimationInFlight, pagingPresenter?.isHorizontalPageActive != true,
+            currentIndex + 1 < items.count else { return }
+        let rules = policy
+        guard !rules.watched.isEmpty else { return }
+        let future = items[(currentIndex + 1)...]
+        let kept = future.filter { reached.contains($0.bvid) || !rules.excludes($0) }
+        guard kept.count != future.count else { return }
+        neighborPreloadTask?.cancel()
+        owner?.clearPortraitFeedStandby()
+        let firstFuture = currentIndex + 1
+        position.items.replaceSubrange(firstFuture..., with: kept)
+        preloadNeighbors()
+    }
+
     private let opensFromSourceList: Bool
     private let streamKind: PortraitFeedStreamKind
     var isUploaderSubmissions: Bool { streamKind == .uploaderSubmissions }
@@ -353,10 +399,14 @@ nonisolated enum PortraitFeedPagingPolicy {
         providers: [any PortraitFeedPageProvider]? = nil,
         allowsVerticalPaging: Bool = true, verticalOnlyFilter: Bool = false,
         streamKind: PortraitFeedStreamKind = .recommend,
-        didFallbackFromStory: Bool = false
+        didFallbackFromStory: Bool = false, origin: PortraitFeedOrigin = .explicitSelection,
+        watchedBVIDs: Set<String> = []
     ) {
         self.allowsVerticalPaging = allowsVerticalPaging
         let isUploader = streamKind == .uploaderSubmissions
+        let resolvedOrigin: PortraitFeedOrigin = isUploader ? .uploaderSubmissions : origin
+        self.origin = resolvedOrigin
+        self.reached = [startVideo.bvid]
         let filterVertical = allowsVerticalPaging && !isUploader && verticalOnlyFilter
         self.verticalOnlyFilter = filterVertical
         self.streamKind = streamKind
@@ -371,7 +421,8 @@ nonisolated enum PortraitFeedPagingPolicy {
         }
         if allowsVerticalPaging {
             let initial = PortraitFeedPagingPolicy.initialItems(
-                start: startVideo, candidates: candidates, verticalOnly: filterVertical)
+                start: startVideo, candidates: candidates, verticalOnly: filterVertical,
+                policy: .init(origin: resolvedOrigin, watched: watchedBVIDs))
             position = initial
             self.source = isUploader ? nil : source
             opensFromSourceList = !isUploader && source != nil
@@ -412,7 +463,10 @@ nonisolated enum PortraitFeedPagingPolicy {
     func video(atOffset offset: Int) -> VideoItem? {
         if offset != 0, !allowsVerticalPaging { return nil }
         let index = currentIndex + offset
-        return items.indices.contains(index) ? items[index] : nil
+        guard items.indices.contains(index) else { return nil }
+        let item = items[index]
+        if offset > 0, !reached.contains(item.bvid), waitingForWatchedIndex { return nil }
+        return item
     }
     /// Toggles vertical-only filtering in swipe-feed mode without interrupting the currently playing video.
     func setVerticalOnlyFilter(_ enabled: Bool) {
@@ -424,7 +478,9 @@ nonisolated enum PortraitFeedPagingPolicy {
         cancelLoad()
         if enabled, currentIndex + 1 < items.count {
             let keptPrefix = Array(items[...currentIndex])
-            let filteredTail = items[(currentIndex + 1)...].filter { PortraitFeedPagingPolicy.isVerticalVideo($0) }
+            let filteredTail = items[(currentIndex + 1)...].filter {
+                reached.contains($0.bvid) || PortraitFeedPagingPolicy.isVerticalVideo($0)
+            }
             position.items = keptPrefix + filteredTail
         }
         preloadNeighbors()
@@ -438,7 +494,16 @@ nonisolated enum PortraitFeedPagingPolicy {
     func activate(owner: VideoDetailViewModel) {
         self.owner = owner
         host = owner
+        owner.stablePlayerViewModel?.portraitWatchOwner = owner
         guard allowsVerticalPaging else { return }
+        if origin.filtersRecommendations {
+            watchedSubscription = owner.libraryStore.portraitWatched.$count.sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isPresentationActive else { return }
+                    self.reconcileWatchedTail()
+                }
+            }
+        }
         if providers == nil {
             providers = Self.defaultProviders(
                 startBVID: startBVID, opensFromSourceList: opensFromSourceList, streamKind: streamKind,
@@ -482,6 +547,8 @@ nonisolated enum PortraitFeedPagingPolicy {
         guard !isPresentationActive else { return }
         alignCurrentIndex(with: video)
         isPresentationActive = true
+        owner?.stablePlayerViewModel?.portraitWatchOwner = owner
+        reconcileWatchedTail()
         automaticEmptyLoads = 0
         lastFailureAt = nil
         preloadNeighbors()
@@ -499,6 +566,8 @@ nonisolated enum PortraitFeedPagingPolicy {
         loadMoreIfNeeded()
     }
     private func alignCurrentIndex(with video: VideoItem) {
+        reached.insert(video.bvid)
+        autoLoadAnchor = nil
         if let index = items.firstIndex(where: { $0.bvid == video.bvid }) {
             position.index = index
         } else if !isUploaderSubmissions, HomePortraitPlaybackPolicy.isEligible(video) {
@@ -509,10 +578,10 @@ nonisolated enum PortraitFeedPagingPolicy {
     }
     /// The related list can arrive after the user has already opened the portrait player.
     func appendRelatedVideosIfNeeded(_ videos: [VideoItem], for bvid: String) {
-        guard allowsVerticalPaging, relatedAnchorBVID == bvid, currentVideo?.bvid == bvid, items.count == 1 else {
+        guard allowsVerticalPaging, !waitingForWatchedIndex, relatedAnchorBVID == bvid, currentVideo?.bvid == bvid, items.count == 1 else {
             return
         }
-        let additions = PortraitFeedPagingPolicy.eligibleItems(videos, verticalOnly: verticalOnlyFilter).filter {
+        let additions = policy.openingPool(videos, verticalOnly: verticalOnlyFilter).filter {
             $0.bvid != bvid
         }
         guard !additions.isEmpty else { return }
@@ -520,8 +589,10 @@ nonisolated enum PortraitFeedPagingPolicy {
         preloadNeighbors()
     }
     /// Ends the portrait presentation: the page becomes a regular detail page and paging stops.
-    func endPresentation() {
+    func endPresentation(preservingPlayback: Bool = false) {
         guard isPresentationActive else { return }
+        owner?.stablePlayerViewModel?.samplePortraitWatch()
+        if !preservingPlayback { owner?.stablePlayerViewModel?.portraitWatch.interrupt() }
         isPresentationActive = false
         pendingUploaderReturn = false
         pendingSubmissionBVID = nil
@@ -557,6 +628,7 @@ nonisolated enum PortraitFeedPagingPolicy {
             }
             return
         }
+        reconcileWatchedTail()
         if let direction, let target { commit(direction, to: target) }
     }
 
@@ -564,6 +636,7 @@ nonisolated enum PortraitFeedPagingPolicy {
 
     /// Called when a vertical swipe starts in the middle zone. Returns false to leave the swipe unhandled.
     func beginPagingGesture() -> Bool {
+        reconcileWatchedTail()
         guard pagingPresenter?.isHorizontalPageActive != true, allowsVerticalPaging, isPresentationActive, !isPagingAnimationInFlight,
             host?.allowsPortraitFeedPaging == true, let pagingPresenter
         else { return false }
@@ -576,6 +649,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     }
     /// Pages without a drag (VoiceOver actions, 播完自动切到下一条).
     func page(_ direction: PortraitFeedDirection) {
+        reconcileWatchedTail()
         guard pagingPresenter?.isHorizontalPageActive != true, allowsVerticalPaging, isPresentationActive, !isPagingGestureActive, !isPagingAnimationInFlight,
             host?.allowsPortraitFeedPaging == true, let pagingPresenter
         else { return }
@@ -592,6 +666,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     }
     /// A failed first load has no mounted player surface to animate.
     func pageWithoutPlayer(_ direction: PortraitFeedDirection) {
+        reconcileWatchedTail()
         guard pagingPresenter?.isHorizontalPageActive != true, allowsVerticalPaging, isPresentationActive, !isPagingGestureActive, !isPagingAnimationInFlight,
             host?.allowsPortraitFeedPaging == true
         else { return }
@@ -637,7 +712,8 @@ nonisolated enum PortraitFeedPagingPolicy {
     private func commit(_ direction: PortraitFeedDirection, to video: VideoItem) {
         let index = currentIndex + direction.offset
         guard isPresentationActive, let host, host.allowsPortraitFeedPaging, items.indices.contains(index),
-            items[index].bvid == video.bvid
+            items[index].bvid == video.bvid,
+            direction != .next || reached.contains(video.bvid) || (!waitingForWatchedIndex && !policy.excludes(video))
         else {
             autoAdvanceTargetBVID = nil
             pagingPresenter?.portraitFeedPagingDidSettle(switchedTo: nil)
@@ -672,6 +748,8 @@ nonisolated enum PortraitFeedPagingPolicy {
     ) {
         autoAdvanceTargetBVID = nil
         pendingAutoAdvanceBVID = nil
+        reached.insert(video.bvid)
+        autoLoadAnchor = nil
         position.index = index
         host.switchToPortraitFeedVideo(video, startsPlayback: startsPlayback)
         pagingPresenter?.portraitFeedPagingDidSettle(switchedTo: video)
@@ -716,6 +794,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     /// The current video ended on its own with 播完自动切到下一条 on. Pages to the next video, or waits for the
     /// next page and pages once it arrives. Does nothing while the user is already swiping.
     func advanceAfterPlaybackEnded(bvid: String) {
+        reconcileWatchedTail()
         guard pagingPresenter?.isHorizontalPageActive != true, isPresentationActive, currentVideo?.bvid == bvid, !isPagingGestureActive, !isPagingAnimationInFlight
         else { return }
         if neighbor(.next) != nil {
@@ -729,7 +808,15 @@ nonisolated enum PortraitFeedPagingPolicy {
             finishPendingAutoAdvanceIfNeeded()
             return
         }
-        startLoad(isManual: true, at: clock())
+        if !isUploaderSubmissions && !isLoadingMore {
+            guard autoLoadAnchor != bvid, automaticEmptyLoads < PortraitFeedLoadPolicy.maximumAutomaticEmptyLoads else {
+                let empty = allWatched ? PortraitFeedCandidatePolicy.watchedNotice : "暂时没有更多推荐，稍后上滑重试"
+                reportNoNextVideo(loadMoreErrorMessage == nil ? empty : "加载失败，上滑重试")
+                return
+            }
+            autoLoadAnchor = bvid
+        }
+        startLoad(isManual: false, at: clock())
         guard isLoadingMore else {
             pendingAutoAdvanceBVID = nil
             host?.showPortraitFeedNotice("已经是最后一个视频了")
@@ -760,6 +847,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     /// Keeps a few videos ahead of the current one. `force` is a swipe past the end: it retries at once, after a
     /// failure or after empty pages, at most once a second.
     func loadMoreIfNeeded(force: Bool = false) {
+        reconcileWatchedTail()
         guard allowsVerticalPaging, isPresentationActive else { return }
         mergeSourceVideos()
         let now = clock()
@@ -787,18 +875,25 @@ nonisolated enum PortraitFeedPagingPolicy {
     private func startLoad(isManual: Bool, at now: Date) {
         guard isPresentationActive, loadMoreTask == nil, canLoadMore else { return }
         if isManual {
+            autoLoadAnchor = nil
             lastManualLoadAt = now
             automaticEmptyLoads = 0
         }
         isLoadingMore = true
         loadGeneration += 1
         let generation = loadGeneration
-        let watchedBVIDs: Set<String> = isUploaderSubmissions ? [] : (host?.portraitFeedWatchedBVIDs() ?? [])
+        let identity = watchedGeneration
         loadMoreTask = Task { [weak self] in
             guard let self else { return }
-            let outcome = await self.fetchNextBatch(watchedBVIDs: watchedBVIDs)
+            if self.origin.filtersRecommendations { await self.owner?.libraryStore.portraitWatched.ready() }
+            guard !Task.isCancelled, generation == self.loadGeneration else { return }
+            guard self.watchedGeneration == identity else {
+                self.finishLoad(.cancelled)
+                return
+            }
+            let outcome = await self.fetchNextBatch(identity: identity)
             guard generation == self.loadGeneration, !Task.isCancelled else { return }
-            self.finishLoad(outcome)
+            self.finishLoad(self.watchedGeneration == identity ? outcome : .cancelled)
         }
     }
     private func cancelLoad() {
@@ -816,7 +911,10 @@ nonisolated enum PortraitFeedPagingPolicy {
     }
     /// Asks the providers in order until one returns videos the feed does not have. Bounded by
     /// `maximumRequestsPerLoad`, so empty or repeated pages never turn into an endless request loop.
-    private func fetchNextBatch(watchedBVIDs: Set<String>) async -> LoadOutcome {
+    private func fetchNextBatch(identity: Int?) async -> LoadOutcome {
+        var progress = PortraitPageProgress()
+        var progressProvider = providerIndex
+        allWatched = false
         var requests = 0
         var lastError: Error?
         let verticalOnly = verticalOnlyFilter
@@ -826,6 +924,10 @@ nonisolated enum PortraitFeedPagingPolicy {
             : PortraitFeedLoadPolicy.maximumRequestsPerLoad
         var rejectedBVIDs = Set<String>()
         while requests < requestBudget, let providers, providerIndex < providers.count {
+            if progressProvider != providerIndex {
+                progress = PortraitPageProgress()
+                progressProvider = providerIndex
+            }
             let provider = providers[providerIndex]
             let isLastProvider = providerIndex == providers.count - 1
             let page: PortraitFeedPage
@@ -843,7 +945,9 @@ nonisolated enum PortraitFeedPagingPolicy {
                 providerIndex += 1
                 continue
             }
-            if Task.isCancelled || !isPresentationActive { return .cancelled }
+            if Task.isCancelled || !isPresentationActive || watchedGeneration != identity {
+                return .cancelled
+            }
             switch page {
             case .exhausted:
                 providerIndex += 1
@@ -856,9 +960,14 @@ nonisolated enum PortraitFeedPagingPolicy {
                 if !videos.isEmpty { return .appended(videos) }
             case .videos(let videos):
                 requests += 1
+                let rules = policy
+                lastError = nil
+                let watchedBVIDs = rules.watched
+                if videos.contains(where: { rules.excludes($0) }) { allWatched = true }
                 let fresh = PortraitFeedPagingPolicy.freshItems(
                     videos, knownBVIDs: Set(items.map(\.bvid)), watchedBVIDs: watchedBVIDs, verticalOnly: verticalOnly)
                 if !fresh.isEmpty { return .appended(fresh) }
+                if progress.stalled(videos, cursor: provider.portraitCursor) { return .empty }
                 for video in videos { rejectedBVIDs.insert(video.bvid) }
             }
         }
@@ -873,17 +982,27 @@ nonisolated enum PortraitFeedPagingPolicy {
             pendingAutoAdvanceBVID = nil
         case .anchored(let videos):
             guard let anchor = currentVideo else { return }
-            position = PortraitFeedPagingPolicy.initialItems(start: anchor, candidates: videos)
+            position = PortraitFeedPagingPolicy.initialItems(
+                start: anchor, candidates: videos, policy: .init(origin: .uploaderSubmissions, watched: []))
             hasSubmissionList = !videos.isEmpty
             finishSuccessfulLoad(preload: true)
         case .appended(let videos):
             let hadNext = neighbor(.next) != nil
-            position.items.append(contentsOf: videos)
+            let accepted = isUploaderSubmissions ? videos : policy.candidates(videos)
+            guard !accepted.isEmpty else {
+                allWatched = true
+                finishLoad(.empty)
+                return
+            }
+            position.items.append(contentsOf: accepted)
             if isUploaderSubmissions && !hasSubmissionList { hasSubmissionList = true }
             finishSuccessfulLoad(preload: !hadNext)
         case .empty:
             automaticEmptyLoads += 1
-            reportNoNextVideo(isUploaderSubmissions ? "没有更多投稿了" : "暂时没有更多推荐，稍后上滑重试")
+            lastFailureAt = nil
+            loadMoreErrorMessage = nil
+            let emptyNotice = allWatched ? PortraitFeedCandidatePolicy.watchedNotice : "暂时没有更多推荐，稍后上滑重试"
+            reportNoNextVideo(isUploaderSubmissions ? "没有更多投稿了" : emptyNotice)
         case .failed(let message):
             lastFailureAt = clock()
             loadMoreErrorMessage = message
@@ -895,7 +1014,7 @@ nonisolated enum PortraitFeedPagingPolicy {
         lastFailureAt = nil
         loadMoreErrorMessage = nil
         if preload { preloadNeighbors() }
-        if pendingAutoAdvanceBVID != nil, neighbor(.next) == nil, canLoadMore {
+        if isUploaderSubmissions, pendingAutoAdvanceBVID != nil, neighbor(.next) == nil, canLoadMore {
             startLoad(isManual: false, at: clock())
             return
         }
@@ -910,9 +1029,9 @@ nonisolated enum PortraitFeedPagingPolicy {
     }
     /// Adds videos the home feed gained on its own (a page it loaded or a refresh), without paging it.
     private func mergeSourceVideos() {
-        guard allowsVerticalPaging, let source else { return }
+        guard allowsVerticalPaging, !waitingForWatchedIndex, let source else { return }
         let appended = PortraitFeedPagingPolicy.appendedItems(
-            existing: items, sourceVideos: source.portraitFeedVideos, verticalOnly: verticalOnlyFilter)
+            existing: items, sourceVideos: source.portraitFeedVideos, verticalOnly: verticalOnlyFilter, policy: policy)
         guard !appended.isEmpty else { return }
         let hadNext = neighbor(.next) != nil
         position.items.append(contentsOf: appended)
@@ -1008,6 +1127,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     private let coordinator: HomeFeedPageCoordinator
     private let api: BiliAPIClient
     private let verticalOnlyProvider: @MainActor () -> Bool
+    var portraitCursor: Int? { coordinator.freshIndex }
     private var hasLoadedFirstPage = false
     init(
         api: BiliAPIClient, libraryStore: LibraryStore,
@@ -1060,6 +1180,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     private let verticalOnlyProvider: @MainActor () -> Bool
     private let onSourceStateChange: (@MainActor (PortraitFeedActiveStreamSource) -> Void)?
     private let api: BiliAPIClient?
+    var portraitCursor: Int? { nextDisplayID }
     private(set) var nextDisplayID: Int
 
     convenience init(

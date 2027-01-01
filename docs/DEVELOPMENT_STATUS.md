@@ -1,6 +1,15 @@
 # 开发接续状态
 
-更新于 2026-12-31（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+更新于 2027-01-02（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+
+## 2027-01-02 · 竖屏刷视频已看去重 2.3.2（Build 1374）
+
+- 分支 `main`，基线 `5aef1a92`（Build 1373）。按本轮要求仅保留工作区修改，未提交、未推送。
+- 仅竖屏刷视频推荐流及其 UP 主投稿流在前台首帧呈现后累计实际播放的媒体时间。满 3 秒或不足 3 秒的短片自然播完记入专库。切流复用播放器时保留累计，切片、退出和暂停时结算。普通详情、单条竖屏和每日必看不写入专库，原进度与历史上报路径未改。
+- 首页 Story 首批最多 3 页，首页列表、8 小时快照、普通推荐和会话续页均复核当前已看集合。保护主动点播、已到达队列及投稿和每日必看排序。重复页、停滞游标、连续空批与连播补页有限制，空页和网络失败分开提示。
+- 首页设置新增默认开启的跳过开关与当前身份清理确认。关闭开关仅停止推荐过滤。按主账号 MID 或游客在 Application Support/PortraitWatchedVideos 保存按最近观看顺序排列的 UTF-8 ID，每身份最多 100,000 条，无时间过期。无痕停用，身份与清理代数隔离迟到结果，actor 防抖原子写入，后台触发 flush。偏好由现有备份前缀规则覆盖，记录不随偏好备份。
+- Windows 静态检查通过。运行 `python Scripts/check-portrait-feed.py` 与安装 tree-sitter、tree-sitter-swift 后的 `--parse`，检查 294 个应用 Swift 文件的三项红线，变更文件与 SDK 条件文件共 116 个配置解析通过。内存注入错误的 Build、震动、手势、SDK 守卫和括号反例均被拦截。
+- 已补充 XCTest，尚未执行。待 Xcode 26.6 / iPhoneOS 26.5 SDK 编译、严格并发与 XCTest 验证。待真机复核播放结束回调时序、切流和回滑、首批全空重试、后台持久化与多账号切换。
 
 ## 2026-12-31 · 竖屏 UP 主作品流切页与更多投稿 2.3.2（Build 1371）
 

@@ -48,6 +48,7 @@ import UIKit
     var nativePullRefreshSensitivity: NativePullRefreshSensitivity = LibraryStore.defaultNativePullRefreshSensitivity
     var homeRecommendFeedSourcePreference: HomeRecommendFeedSourcePreference =
         LibraryStore.defaultHomeRecommendFeedSourcePreference
+    var portraitFeedSkipWatchedEnabled = true
     var portraitFeedStreamSourcePreference: PortraitFeedStreamSourcePreference =
         LibraryStore.defaultPortraitFeedStreamSourcePreference
     var showsHotSearches = true
@@ -408,6 +409,10 @@ extension LibraryStore {
             navigationState, \.homeRecommendFeedSourcePreference, preference,
             key: Self.homeRecommendFeedSourcePreferenceKey,
             subject: navigationState.homeRecommendFeedSourcePreferenceSubject, syncsRequestSettings: true)
+    }
+    var portraitFeedSkipWatchedEnabled: Bool { navigationState.portraitFeedSkipWatchedEnabled }
+    func setPortraitFeedSkipWatchedEnabled(_ enabled: Bool) {
+        store(navigationState, \.portraitFeedSkipWatchedEnabled, enabled, key: Self.portraitFeedSkipWatchedEnabledKey)
     }
     func setPortraitFeedStreamSourcePreference(_ preference: PortraitFeedStreamSourcePreference) {
         storeRaw(

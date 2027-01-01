@@ -3,8 +3,9 @@ import Foundation
 import Observation
 
 @Observable @MainActor final class LibraryAccountState {
-    var incognitoModeEnabled = false
-    var guestModeEnabled = false
+    @ObservationIgnored var onPrivacyChange: (@MainActor () -> Void)?
+    var incognitoModeEnabled = false { didSet { onPrivacyChange?() } }
+    var guestModeEnabled = false { didSet { onPrivacyChange?() } }
     var multiAccountEnabled = true
     var accountLibraryChangeRevision = 0
     var accountFavoriteChangeRevision = 0

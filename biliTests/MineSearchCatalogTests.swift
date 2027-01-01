@@ -5,6 +5,12 @@ import XCTest
 @testable import bili
 
 final class MineSearchCatalogTests: XCTestCase {
+    func testPortraitWatchedKeywords() {
+        for query in ["跳过已看", "看过的视频", "视频流去重", "不重复推荐", "清除已看记录"] {
+            XCTAssertEqual(MineSearchCatalog.search(query).map(\.id), ["home-search-settings"])
+        }
+    }
+
     func testSearchMatchesTitlesAndAliases() {
         XCTAssertEqual(MineSearchCatalog.search("画质").map(\.id), ["playback-settings"])
         XCTAssertEqual(MineSearchCatalog.search("图片质量").map(\.id), ["interface-settings"])

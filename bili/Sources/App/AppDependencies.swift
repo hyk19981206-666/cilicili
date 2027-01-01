@@ -39,6 +39,17 @@ import UIKit
             session: apiSession, sessionStore: sessionStore, libraryStore: libraryStore,
             homeRecommendDiagnosticsStore: homeRecommendDiagnosticsStore)
         self.api = api
+        libraryStore.accountState.onPrivacyChange = { [weak libraryStore, weak sessionStore] in
+            guard let libraryStore else { return }
+            libraryStore.portraitWatched.select(
+                mid: sessionStore?.mainAccountMID, guest: libraryStore.guestModeEnabled,
+                incognito: libraryStore.incognitoModeEnabled)
+        }
+        sessionStore.$mainAccountMID.removeDuplicates().sink { [weak libraryStore] mid in
+            guard let libraryStore else { return }
+            libraryStore.portraitWatched.select(
+                mid: mid, guest: libraryStore.guestModeEnabled, incognito: libraryStore.incognitoModeEnabled)
+        }.store(in: &sessionCancellables)
         self.accountMessageService = AccountMessageService(sessionStore: sessionStore, api: api)
         self.sponsorBlockService = SponsorBlockService.shared
         self.appUpdateStore = AppUpdateStore()
@@ -85,6 +96,7 @@ import UIKit
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification).sink { [weak self] _ in
             HomeFeedSnapshotStorage.shared.flushPendingSaves()
             self?.libraryStore.flushPendingPersistenceForBackground()
+            self?.libraryStore.portraitWatched.flush()
             StageOneBaselineMetricsStore.shared.flushPendingSaves()
             HomeRecommendFeedbackCenter.shared.flushPendingSaves()
             self?.homeRecommendDiagnosticsStore.flushPendingSaves()
