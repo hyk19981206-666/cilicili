@@ -386,16 +386,12 @@ final class PortraitPlaybackModeTests: XCTestCase {
         XCTAssertFalse(PlayerPortraitBackMode.disabled.accepts(touchX: 10, width: 390))
     }
 
-    func testPagingPortraitHalvesUseWindowTouchDownAndRespectDirection() {
+    func testPagingUsesWholeWindowAtTouchDownAndRespectsDirection() {
         for width in [375, 390, 430] as [CGFloat] {
             let pop = PlayerPortraitBackMode.navigationPop
             let left = CGPoint(x: -120, y: 12)
-            for x in [0, width / 6 + 1, width / 2] {
+            for x in [0, width / 6 + 1, width / 2, width / 2 + 0.1, width] {
                 XCTAssertTrue(pop.accepts(touchX: x, width: width, isPaging: true))
-                XCTAssertFalse(PlayerPortraitBackMode.acceptsUploaderSwipe(touchX: x, width: width, translation: left))
-            }
-            for x in [width / 2 + 0.1, width] {
-                XCTAssertFalse(pop.accepts(touchX: x, width: width, isPaging: true))
                 XCTAssertTrue(PlayerPortraitBackMode.acceptsUploaderSwipe(touchX: x, width: width, translation: left))
                 for vector in [CGPoint(x: 120, y: 0), CGPoint(x: -80, y: 80), CGPoint(x: -1, y: 0)] {
                     XCTAssertFalse(PlayerPortraitBackMode.acceptsUploaderSwipe(
@@ -2315,7 +2311,7 @@ final class PortraitPlaybackModeTests: XCTestCase {
     }
 
     @MainActor
-    func testPagingSurfaceNeverSeeksAndCommitsOnlyRightHalfLeftSwipe() throws {
+    func testPagingSurfaceNeverSeeksAndCommitsEligibleLeftSwipeAcrossWholeWidth() throws {
         let dependencies = AppDependencies()
         let seed = video("BV1", cid: 42).fillingMissingOwner(VideoOwner(mid: 42, name: "UP", face: nil))
         let model = VideoDetailViewModel(
@@ -2332,9 +2328,10 @@ final class PortraitPlaybackModeTests: XCTestCase {
         let feed = PlayerSurfacePortraitFeedGestures(
             onPagingBegan: { pages += 1; return true }, onPagingChanged: { _ in },
             onPagingEnded: { _, _, _ in }, onAccessibilityPage: { _ in },
-            onOpenUploader: {
-                opens += 1
-                model.enterUploaderFeed { _, _ in nil }
+            onUploaderBegan: { model.canEnterUploaderFeed }, onUploaderChanged: { _ in },
+            onUploaderEnded: { dx, vx, cancelled in
+                if PortraitFeedStreamTransition.enterUploader.commits(dx: dx, vx: vx, cancelled: cancelled),
+                    model.enterUploaderFeed(animated: false, fetch: { _, _ in nil }) { opens += 1 }
             })
         @MainActor func makeOverlay(fullscreen: Bool) -> BiliPlayerUIKitSurfaceGestureOverlay {
             BiliPlayerUIKitSurfaceGestureOverlay(
@@ -2361,7 +2358,9 @@ final class PortraitPlaybackModeTests: XCTestCase {
             coordinator.debugSimulatePan(state: .changed, location: end, translation: delta, in: view)
             coordinator.debugSimulatePan(state: cancelled ? .cancelled : .ended, location: end, translation: delta, in: view)
         }
-        drag(195, -120)
+        XCTAssertFalse(coordinator.debugShouldBeginPan(
+            fallbackLocation: CGPoint(x: 350, y: 280), velocity: CGPoint(x: 700, y: 0), in: view))
+        drag(195, -20)
         drag(220, 120)
         drag(20, 120)
         drag(300, -30)
@@ -2370,7 +2369,7 @@ final class PortraitPlaybackModeTests: XCTestCase {
         XCTAssertEqual(pages, 1)
         XCTAssertEqual(opens, 0)
         XCTAssertTrue(model.portraitFeed === outer)
-        drag(220, -120)
+        drag(25, -120)
         XCTAssertEqual(opens, 1)
         let submissions = try XCTUnwrap(model.portraitFeed)
         XCTAssertTrue(submissions.isUploaderSubmissions)
@@ -2380,7 +2379,7 @@ final class PortraitPlaybackModeTests: XCTestCase {
         XCTAssertTrue(coordinator.debugShouldBeginPan(
             fallbackLocation: CGPoint(x: 220, y: 280), velocity: CGPoint(x: -700, y: 0), in: view))
         drag(220, -120)
-        XCTAssertEqual(opens, 2)
+        XCTAssertEqual(opens, 1)
         XCTAssertTrue(model.portraitFeed === submissions)
         XCTAssertEqual(seeks, 0)
 
@@ -2399,11 +2398,11 @@ final class PortraitPlaybackModeTests: XCTestCase {
         coordinator.update(parent: makeOverlay(fullscreen: false), on: view)
         drag(220, -120)
         XCTAssertEqual(seeks, 3)
-        XCTAssertEqual(opens, 2)
+        XCTAssertEqual(opens, 1)
     }
 
     @MainActor
-    func testPagingPortraitBridgeKeepsHalfWidthPopWithEitherSetting() throws {
+    func testPagingPortraitBridgeUsesFullWidthPopWithEitherSetting() throws {
         let dependencies = AppDependencies()
         let previousSetting = dependencies.libraryStore.portraitNativeSwipeBackEnabled
         dependencies.libraryStore.setPortraitNativeSwipeBackEnabled(true)
@@ -2446,13 +2445,13 @@ final class PortraitPlaybackModeTests: XCTestCase {
         // Check touch eligibility separately from direction and the live window/transition gates.
         XCTAssertTrue(bridge.allowsPortraitBackStart(edgePop, touchX: 5, width: 390))
         XCTAssertTrue(bridge.allowsPortraitBackStart(contentPop, touchX: 195, width: 390))
-        XCTAssertFalse(bridge.allowsPortraitBackStart(contentPop, touchX: 195.1, width: 390))
+        XCTAssertTrue(bridge.allowsPortraitBackStart(contentPop, touchX: 195.1, width: 390))
         dependencies.libraryStore.setPortraitNativeSwipeBackEnabled(false)
         XCTAssertTrue(bridge.allowsPortraitBackStart(edgePop, touchX: 5, width: 390))
         XCTAssertTrue(bridge.allowsPortraitBackStart(contentPop, touchX: 65, width: 390))
         XCTAssertTrue(bridge.allowsPortraitBackStart(contentPop, touchX: 65.1, width: 390))
         XCTAssertTrue(bridge.allowsPortraitBackStart(contentPop, touchX: 195, width: 390))
-        XCTAssertFalse(bridge.allowsPortraitBackStart(contentPop, touchX: 195.1, width: 390))
+        XCTAssertTrue(bridge.allowsPortraitBackStart(contentPop, touchX: 195.1, width: 390))
         XCTAssertFalse(bridge.gestureRecognizerShouldBegin(contentPop), "没有触摸起点时不能触发返回")
 
         for enabled in [true, false] {
@@ -2462,7 +2461,7 @@ final class PortraitPlaybackModeTests: XCTestCase {
             XCTAssertFalse(bridge.allowsPortraitBackStart(contentPop, touchX: 195, width: 390))
             XCTAssertTrue(bridge.allowsPortraitBackStart(bridge.portraitFallbackPan, touchX: 0, width: 390))
             XCTAssertTrue(bridge.allowsPortraitBackStart(bridge.portraitFallbackPan, touchX: 195, width: 390))
-            XCTAssertFalse(bridge.allowsPortraitBackStart(bridge.portraitFallbackPan, touchX: 195.1, width: 390))
+            XCTAssertTrue(bridge.allowsPortraitBackStart(bridge.portraitFallbackPan, touchX: 390, width: 390))
             if enabled {
                 bridge.commitPortraitFallback(distance: 10, speed: 0)
                 XCTAssertTrue(viewModel.portraitFeed?.isUploaderSubmissions == true)

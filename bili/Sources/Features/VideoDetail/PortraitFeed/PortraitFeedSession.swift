@@ -141,6 +141,25 @@ nonisolated enum PortraitFeedDirection: Equatable, Sendable {
 nonisolated enum PortraitFeedStreamTransition: Equatable, Sendable {
     case enterUploader, returnToFeed
 
+    func progress(dx: CGFloat, width: CGFloat) -> CGFloat {
+        guard width > 0 else { return 0 }
+        return min(1, max(0, (self == .enterUploader ? -dx : dx) / width))
+    }
+    func layers(progress: CGFloat, width: CGFloat, reduceMotion: Bool)
+        -> (front: CGFloat, back: CGFloat, backAlpha: CGFloat) {
+        let p = min(1, max(0, progress))
+        let depth = self == .enterUploader ? p : 1 - p
+        return (reduceMotion ? 0 : width * (1 - depth), reduceMotion ? 0 : -0.28 * width * depth,
+            1 - 0.35 * depth)
+    }
+    func commits(dx: CGFloat, vx: CGFloat, cancelled: Bool) -> Bool {
+        !cancelled && VideoFullscreenInteractiveDragMetrics.shouldCommitRightSwipe(
+            distance: self == .enterUploader ? -dx : dx, speed: self == .enterUploader ? -vx : vx)
+    }
+    func duration(remaining: CGFloat, speed: CGFloat) -> TimeInterval {
+        TimeInterval(min(0.28, max(0.16, abs(remaining) / max(650, abs(speed)))))
+    }
+
     func offsets(width: CGFloat, reduceMotion: Bool) -> (incoming: CGFloat, outgoing: CGFloat) {
         guard !reduceMotion else { return (0, 0) }
         return self == .enterUploader ? (width, -width * 0.28) : (-width * 0.28, width)
@@ -150,6 +169,10 @@ nonisolated enum PortraitFeedStreamTransition: Equatable, Sendable {
 /// Draws the paging transition. The player surface host adopts it while the portrait feed is active.
 @MainActor protocol PortraitFeedPagingPresenting: AnyObject {
     var portraitFeedPagingContainerHeight: CGFloat { get }
+    var isHorizontalPageActive: Bool { get }
+    func beginHorizontalPage(_ direction: PortraitFeedStreamTransition) -> Bool
+    func updateHorizontalPage(_ direction: PortraitFeedStreamTransition, dx: CGFloat)
+    func endHorizontalPage(_ direction: PortraitFeedStreamTransition, dx: CGFloat, vx: CGFloat, cancelled: Bool)
     func portraitFeedTransition(_ transition: PortraitFeedStreamTransition)
     func portraitFeedPagingDidBegin(previous: VideoItem?, next: VideoItem?)
     func portraitFeedPagingUpdate(offset: CGFloat, direction: PortraitFeedDirection?, neighbor: VideoItem?)
@@ -166,6 +189,10 @@ nonisolated enum PortraitFeedStreamTransition: Equatable, Sendable {
 }
 
 extension PortraitFeedPagingPresenting {
+    var isHorizontalPageActive: Bool { false }
+    func beginHorizontalPage(_ direction: PortraitFeedStreamTransition) -> Bool { false }
+    func updateHorizontalPage(_ direction: PortraitFeedStreamTransition, dx: CGFloat) {}
+    func endHorizontalPage(_ direction: PortraitFeedStreamTransition, dx: CGFloat, vx: CGFloat, cancelled: Bool) {}
     func portraitFeedPrepareReturn(to video: VideoItem, frame: UIImage?) {}
     func portraitFeedUpdateStandbyPreview(for video: VideoItem?, player: AVPlayer?) {}
 }
@@ -537,7 +564,7 @@ nonisolated enum PortraitFeedPagingPolicy {
 
     /// Called when a vertical swipe starts in the middle zone. Returns false to leave the swipe unhandled.
     func beginPagingGesture() -> Bool {
-        guard allowsVerticalPaging, isPresentationActive, !isPagingAnimationInFlight,
+        guard pagingPresenter?.isHorizontalPageActive != true, allowsVerticalPaging, isPresentationActive, !isPagingAnimationInFlight,
             host?.allowsPortraitFeedPaging == true, let pagingPresenter
         else { return false }
         pendingAutoAdvanceBVID = nil
@@ -549,7 +576,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     }
     /// Pages without a drag (VoiceOver actions, 播完自动切到下一条).
     func page(_ direction: PortraitFeedDirection) {
-        guard allowsVerticalPaging, isPresentationActive, !isPagingGestureActive, !isPagingAnimationInFlight,
+        guard pagingPresenter?.isHorizontalPageActive != true, allowsVerticalPaging, isPresentationActive, !isPagingGestureActive, !isPagingAnimationInFlight,
             host?.allowsPortraitFeedPaging == true, let pagingPresenter
         else { return }
         guard let target = neighbor(direction) else {
@@ -565,7 +592,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     }
     /// A failed first load has no mounted player surface to animate.
     func pageWithoutPlayer(_ direction: PortraitFeedDirection) {
-        guard allowsVerticalPaging, isPresentationActive, !isPagingGestureActive, !isPagingAnimationInFlight,
+        guard pagingPresenter?.isHorizontalPageActive != true, allowsVerticalPaging, isPresentationActive, !isPagingGestureActive, !isPagingAnimationInFlight,
             host?.allowsPortraitFeedPaging == true
         else { return }
         guard let target = neighbor(direction) else {
@@ -621,7 +648,7 @@ nonisolated enum PortraitFeedPagingPolicy {
 
     @discardableResult
     func selectSubmission(bvid: String) -> Bool {
-        guard isUploaderSubmissions, isPresentationActive, !pendingUploaderReturn,
+        guard pagingPresenter?.isHorizontalPageActive != true, isUploaderSubmissions, isPresentationActive, !pendingUploaderReturn,
             let host, host.allowsPortraitFeedPaging, let currentVideo,
             let index = items.firstIndex(where: { $0.bvid == bvid }), index != currentIndex,
             !VideoListenQueueBuilder.representsSameVideo(currentVideo, items[index])
@@ -689,7 +716,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     /// The current video ended on its own with 播完自动切到下一条 on. Pages to the next video, or waits for the
     /// next page and pages once it arrives. Does nothing while the user is already swiping.
     func advanceAfterPlaybackEnded(bvid: String) {
-        guard isPresentationActive, currentVideo?.bvid == bvid, !isPagingGestureActive, !isPagingAnimationInFlight
+        guard pagingPresenter?.isHorizontalPageActive != true, isPresentationActive, currentVideo?.bvid == bvid, !isPagingGestureActive, !isPagingAnimationInFlight
         else { return }
         if neighbor(.next) != nil {
             pendingAutoAdvanceBVID = nil
@@ -1116,7 +1143,7 @@ struct PortraitFeedDetailActions {
     let showFavoriteFolders: () -> Void
     /// Tapping the uploader's avatar opens their space.
     let openUploaderSpace: (VideoOwner) -> Void
-    let openUploaderSubmissions: () -> Void
+    let permitsInteractiveNavigation: () -> Bool
     /// The detail player's 竖屏 button: enters the portrait player, or goes back to it.
     let enterPortraitFeed: () -> Void
     /// Return to the saved feed first, otherwise leave the player.

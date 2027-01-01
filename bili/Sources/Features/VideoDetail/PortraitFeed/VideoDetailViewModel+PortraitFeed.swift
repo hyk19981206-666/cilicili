@@ -66,12 +66,16 @@ extension VideoDetailViewModel {
             && playbackContentMode == .video && !isPlaybackInvalidatedForNavigation
             && !isPlaybackTerminatedForNavigation && stablePlayerViewModel?.isFullscreenScreenLocked != true
     }
+    var canEnterUploaderFeed: Bool {
+        guard allowsPortraitFeedPaging, let outer = portraitFeed else { return false }
+        return outer.canSwitchStream && portraitFeedStack.saved == nil && !outer.isUploaderSubmissions
+            && outer.currentVideo?.bvid == detail.bvid && (detail.owner?.mid ?? 0) > 0
+    }
     @discardableResult
-    func enterUploaderFeed(fetch: UploaderSubmissionPageProvider.Fetch? = nil) -> Bool {
-        guard allowsPortraitFeedPaging, let outer = portraitFeed, outer.canSwitchStream,
-            portraitFeedStack.saved == nil, !outer.isUploaderSubmissions, outer.currentVideo?.bvid == detail.bvid,
-            let owner = detail.owner, owner.mid > 0
-        else { return false }
+    func enterUploaderFeed(animated: Bool = true, departureFrame: UIImage? = nil,
+        fetch: UploaderSubmissionPageProvider.Fetch? = nil) -> Bool {
+        guard canEnterUploaderFeed, let outer = portraitFeed, let owner = detail.owner,
+            outer.pagingPresenter?.isHorizontalPageActive != true else { return false }
         let provider: UploaderSubmissionPageProvider
         if let fetch {
             provider = UploaderSubmissionPageProvider(owner: owner, fetch: fetch)
@@ -83,8 +87,9 @@ extension VideoDetailViewModel {
             allowsVerticalPaging: true, verticalOnlyFilter: false, streamKind: .uploaderSubmissions)
         portraitFeedStack.saved = PortraitFeedStack.ReturnPoint(
             session: outer, video: detail, cid: selectedCID, time: currentPlaybackResumeTime(),
-            wasPlaying: currentPlaybackIntent())
-        outer.pagingPresenter?.portraitFeedTransition(.enterUploader)
+            wasPlaying: currentPlaybackIntent(),
+            frame: departureFrame ?? stablePlayerViewModel?.makePlaybackTransitionSnapshot()?.image)
+        if animated { outer.pagingPresenter?.portraitFeedTransition(.enterUploader) }
         switchPortraitSession(from: outer, to: submissions)
         portraitFeedTopToolbarModel.uploader = PortraitUploaderContext(owner: owner, session: submissions)
         submissions.activate(owner: self)
@@ -104,12 +109,13 @@ extension VideoDetailViewModel {
     }
 
     /// Consume back even during a paging animation. Never let a second gesture pop the outer route.
-    func handleUploaderFeedBack() -> Bool {
+    func handleUploaderFeedBack(animated: Bool = true) -> Bool {
         guard let saved = portraitFeedStack.saved, let submissions = portraitFeed,
             submissions.isUploaderSubmissions, submissions.isPresentationActive
         else { return false }
-        guard allowsPortraitFeedPaging, !submissions.deferUploaderReturnIfPaging() else { return true }
-        submissions.pagingPresenter?.portraitFeedTransition(.returnToFeed)
+        guard submissions.pagingPresenter?.isHorizontalPageActive != true,
+            allowsPortraitFeedPaging, !submissions.deferUploaderReturnIfPaging() else { return true }
+        if animated { submissions.pagingPresenter?.portraitFeedTransition(.returnToFeed) }
         switchPortraitSession(from: submissions, to: saved.session)
         portraitFeedStack.saved = nil
         portraitFeedTopToolbarModel.uploader = nil

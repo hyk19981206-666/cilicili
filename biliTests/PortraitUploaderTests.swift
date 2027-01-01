@@ -448,6 +448,62 @@ import XCTest
         }
     }
 
+    func testInteractiveGeometryClampsAndMirrorsCommitCancel() {
+        let push = PortraitFeedStreamTransition.enterUploader
+        let pop = PortraitFeedStreamTransition.returnToFeed
+        for (operation, sign) in [(push, CGFloat(-1)), (pop, CGFloat(1))] {
+            XCTAssertEqual(operation.progress(dx: -sign * 50, width: 400), 0)
+            XCTAssertEqual(operation.progress(dx: sign * 500, width: 400), 1)
+            XCTAssertEqual(operation.progress(dx: sign * 100, width: 400), 0.25)
+            let m = operation.layers(progress: 0.25, width: 400, reduceMotion: false)
+            XCTAssertEqual(m.front, operation == push ? 300 : 100, accuracy: 0.01)
+            XCTAssertEqual(m.back, operation == push ? -28 : -84, accuracy: 0.01)
+            XCTAssertEqual(m.backAlpha, operation == push ? 0.9125 : 0.7375, accuracy: 0.0001)
+            let reduced = operation.layers(progress: 0.25, width: 400, reduceMotion: true)
+            XCTAssertEqual(reduced.front, 0)
+            XCTAssertEqual(reduced.back, 0)
+            XCTAssertFalse(operation.commits(dx: 5 * sign, vx: 0, cancelled: false))
+            XCTAssertFalse(operation.commits(dx: 200 * sign, vx: 1300 * sign, cancelled: true))
+            XCTAssertTrue(operation.commits(dx: 200 * sign, vx: 1300 * sign, cancelled: false))
+            XCTAssertEqual(operation.duration(remaining: 400, speed: 0), 0.28)
+            XCTAssertEqual(operation.duration(remaining: 2, speed: 1000), 0.16)
+        }
+    }
+
+    func testInteractiveCommitSkipsBothCannedAnimationsAndPassesSavedFrameToDifferentVideoReturn() async throws {
+        let seed = video("BVStart", owner: owner)
+        let model = makeModel(seed)
+        defer { model.stopPlaybackForDeallocation() }
+        let outer = try XCTUnwrap(model.portraitFeed)
+        let presenter = FakePagingPresenter()
+        outer.pagingPresenter = presenter
+        presenter.isHorizontalPageActive = true
+        XCTAssertFalse(outer.beginPagingGesture())
+        outer.page(.next)
+        XCTAssertEqual(outer.currentVideo?.bvid, seed.bvid)
+        XCTAssertFalse(model.enterUploaderFeed(animated: false))
+        XCTAssertNil(model.portraitFeedStack.saved)
+        presenter.isHorizontalPageActive = false
+        let anchor = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).image { ctx in
+            UIColor.red.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        }
+        let next = video("BVNext")
+        XCTAssertTrue(model.enterUploaderFeed(animated: false, departureFrame: anchor) { _, _ in
+            UploaderVideoPageResult(videos: [seed, next], totalCount: 2, hasMore: false, nextCursor: nil)
+        })
+        XCTAssertTrue(model.portraitFeedStack.saved?.frame === anchor)
+        XCTAssertFalse(model.canEnterUploaderFeed)
+        let feed = try XCTUnwrap(model.portraitFeed)
+        await waitForLoad(feed)
+        feed.pageWithoutPlayer(.next)
+        XCTAssertEqual(model.detail.bvid, next.bvid)
+        XCTAssertTrue(model.handleUploaderFeedBack(animated: false))
+        XCTAssertTrue(model.portraitFeed === outer)
+        XCTAssertEqual(presenter.lastReturnBVID, seed.bvid)
+        XCTAssertTrue(presenter.lastReturnFrame === anchor)
+        XCTAssertTrue(presenter.streamTransitions.isEmpty)
+    }
+
     private func waitForLoad(_ session: PortraitFeedSession) async {
         for _ in 0..<2_000 {
             if !session.isLoadingMore { return }

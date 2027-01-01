@@ -194,7 +194,9 @@ struct PlayerSurfacePortraitFeedGestures {
     let onPagingChanged: (_ translationY: CGFloat) -> Void
     let onPagingEnded: (_ translationY: CGFloat, _ velocityY: CGFloat, _ cancelled: Bool) -> Void
     let onAccessibilityPage: (PortraitFeedDirection) -> Void
-    let onOpenUploader: () -> Void
+    let onUploaderBegan: () -> Bool
+    let onUploaderChanged: (CGFloat) -> Void
+    let onUploaderEnded: (CGFloat, CGFloat, Bool) -> Void
 }
 
 nonisolated enum PlayerPortraitBackMode: Equatable, Sendable {
@@ -205,12 +207,12 @@ nonisolated enum PlayerPortraitBackMode: Equatable, Sendable {
         return feedActive ? .navigationPop : .exitFullscreen
     }
     func accepts(touchX: CGFloat, width: CGFloat, isPaging: Bool = false) -> Bool {
-        let divisor: CGFloat = self == .navigationPop && isPaging ? 2 : 6
+        let divisor: CGFloat = self == .navigationPop && isPaging ? 1 : 6
         return self != .disabled && width > 0 && touchX >= 0 && touchX <= width / divisor
     }
 
     static func acceptsUploaderSwipe(touchX: CGFloat, width: CGFloat, translation: CGPoint) -> Bool {
-        width > 0 && touchX > width / 2 && touchX <= width && translation.x < 0
+        width > 0 && touchX >= 0 && touchX <= width && translation.x < 0
             && PlayerSurfaceGestureAxisPolicy.portraitFeedAxis(
                 translation: CGSize(width: translation.x, height: translation.y), activationDistance: 8) == .horizontal
     }
@@ -227,7 +229,7 @@ nonisolated enum PlayerPortraitBackMode: Equatable, Sendable {
 
 /// Coordinates iOS native full-width swipe-back vs horizontal surface scrubbing in portrait stream / portrait playback.
 nonisolated enum PlayerPortraitNativeSwipeBackPolicy {
-    /// Paging reserves both halves for navigation. Single-video portrait keeps its existing setting.
+    /// Paging reserves the full width for directional navigation. Single-video portrait keeps its existing setting.
     static func allowsHorizontalSurfaceSeek(
         isPortraitFeedActive: Bool,
         isLandscapeFullscreen: Bool,
@@ -902,6 +904,8 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 parent.onVerticalAdjustmentEnded()
             } else if case .paging = panMode {
                 parent.portraitFeedPaging?.onPagingEnded(0, 0, true)
+            } else if case .openUploader = panMode {
+                parent.portraitFeedPaging?.onUploaderEnded(0, 0, true)
             }
             resetPanState()
             isPinchInteractionActive = false
@@ -967,6 +971,12 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                         velocity: gesture.velocity(in: nil), translation: gesture.translation(in: nil))
                 {
                     panMode = .exitPortraitFullscreen
+                } else if case .undecided = panMode, parent.portraitFeedPaging != nil {
+                    let delta = gesture.translation(in: nil)
+                    if isUploaderSwipe(translation: delta, width: view.bounds.width) {
+                        panMode = parent.portraitFeedPaging?.onUploaderBegan() == true ? .openUploader : .ignored
+                        if case .openUploader = panMode { parent.portraitFeedPaging?.onUploaderChanged(delta.x) }
+                    }
                 }
             case .changed: guard !isSpeedBoostActive, !isPinchInteractionActive else { return }
                 let translation = gesture.translation(in: view)
@@ -985,6 +995,10 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 if case .paging = panMode {
                     // The paging transition moves this view, so the drag is measured in window space.
                     parent.portraitFeedPaging?.onPagingChanged(gesture.translation(in: nil).y)
+                    return
+                }
+                if case .openUploader = panMode {
+                    parent.portraitFeedPaging?.onUploaderChanged(gesture.translation(in: nil).x)
                     return
                 }
                 updatePan(translation: translation, location: location, velocity: velocity, size: size)
@@ -1044,7 +1058,9 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
             case .horizontal:
                 if isPortraitFeed {
                     // Never let a horizontal feed drag fall through to seeking, even on a wrong-way swipe.
-                    panMode = isUploaderSwipe(translation: translation, width: size.width) ? .openUploader : .ignored
+                    let eligible = !parent.isScreenLocked && !isSpeedBoostActive && !isPinchInteractionActive
+                        && isUploaderSwipe(translation: translation, width: size.width)
+                    panMode = eligible && parent.portraitFeedPaging?.onUploaderBegan() == true ? .openUploader : .ignored
                     return
                 }
                 guard parent.allowsHorizontalSurfaceSeek,
@@ -1155,11 +1171,8 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 parent.portraitFeedPaging?.onPagingEnded(
                     gesture.translation(in: nil).y, gesture.velocity(in: nil).y, rollsBackVerticalAdjustment)
             case .openUploader, .undecided:
-                // A fast flick can end before UIKit delivers a changed event.
-                if commitsSeek, parent.portraitFeedPaging != nil {
-                    finishUploaderSwipe(
-                        translation: gesture.translation(in: nil), velocity: gesture.velocity(in: nil), width: view.bounds.width)
-                }
+                finishUploaderInteraction(translation: gesture.translation(in: nil), velocity: gesture.velocity(in: nil),
+                    width: view.bounds.width, cancelled: !commitsSeek || rollsBackVerticalAdjustment)
             case .exitPortraitFullscreen:
                 if commitsSeek, !parent.isScreenLocked, parent.portraitBackMode == .exitFullscreen,
                     VideoFullscreenInteractiveDragMetrics.shouldCommitRightSwipe(
@@ -1176,13 +1189,22 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
             return parent.portraitBackMode == .navigationPop && PlayerPortraitBackMode.acceptsUploaderSwipe(
                 touchX: start.x, width: start.width, translation: translation)
         }
-        private func finishUploaderSwipe(translation: CGPoint, velocity: CGPoint, width: CGFloat) {
-            guard !parent.isScreenLocked, !isPinchInteractionActive, !isSpeedBoostActive,
-                isUploaderSwipe(translation: translation, width: width),
-                VideoFullscreenInteractiveDragMetrics.shouldCommitRightSwipe(
-                    distance: -translation.x, speed: -velocity.x)
-            else { return }
-            parent.portraitFeedPaging?.onOpenUploader()
+        private func finishUploaderInteraction(translation: CGPoint, velocity: CGPoint, width: CGFloat, cancelled: Bool) {
+            guard let feed = parent.portraitFeedPaging else { return }
+            if case .undecided = panMode {
+                // UIKit may coalesce all changed events on a short, fast flick.
+                guard !cancelled, !parent.isScreenLocked, !isPinchInteractionActive, !isSpeedBoostActive,
+                    isUploaderSwipe(translation: translation, width: width), feed.onUploaderBegan() else { return }
+            }
+            feed.onUploaderEnded(translation.x, velocity.x,
+                cancelled || parent.isScreenLocked || isPinchInteractionActive || isSpeedBoostActive)
+        }
+
+        private func shouldYieldPagingPan(velocity: CGPoint, translation: CGPoint) -> Bool {
+            guard parent.portraitFeedPaging != nil else { return false }
+            let vector = max(abs(velocity.x), abs(velocity.y)) >= 10 ? velocity : translation
+            return vector.x > 0 && PlayerSurfaceGestureAxisPolicy.portraitFeedAxis(
+                translation: CGSize(width: vector.x, height: vector.y), activationDistance: 0) == .horizontal
         }
         private func resetPanState() {
             panMode = .undecided
@@ -1247,6 +1269,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 translation: CGPoint = .zero,
                 in view: UIView
             ) -> Bool {
+                if shouldYieldPagingPan(velocity: velocity, translation: translation) { return false }
                 if parent.portraitFeedPaging == nil && !PlayerPortraitNativeSwipeBackPolicy.shouldBeginSurfacePan(
                     velocity: velocity,
                     translation: translation,
@@ -1297,16 +1320,18 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                             protectsBottomEdge: isTouchingWindowBottomEdge(for: view)
                         )
                     }
+                    if case .openUploader = panMode { parent.portraitFeedPaging?.onUploaderChanged(translation.x) }
                     updatePan(translation: translation, location: location, velocity: velocity, size: size)
                 case .ended:
                     switch panMode {
                     case .openUploader, .undecided:
-                        finishUploaderSwipe(translation: translation, velocity: velocity, width: view.bounds.width)
+                        finishUploaderInteraction(translation: translation, velocity: velocity, width: view.bounds.width, cancelled: false)
                     default: break
                     }
                     if case .adjusting = panMode { parent.onVerticalAdjustmentEnded() }
                     resetPanState()
                 case .cancelled, .failed:
+                    if case .openUploader = panMode { parent.portraitFeedPaging?.onUploaderEnded(translation.x, velocity.x, true) }
                     if case .adjusting(let target, let initialValue, let didApplyValue) = panMode {
                         if didApplyValue { parent.onVerticalAdjustmentChanged(target, initialValue) }
                         parent.onVerticalAdjustmentEnded()
@@ -1321,6 +1346,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
             if gestureRecognizer === panGesture, let view = gestureRecognizer.view {
                 let velocity = panGesture.velocity(in: view)
                 let translation = panGesture.translation(in: view)
+                if shouldYieldPagingPan(velocity: velocity, translation: translation) { return false }
                 if parent.portraitFeedPaging == nil && !PlayerPortraitNativeSwipeBackPolicy.shouldBeginSurfacePan(
                     velocity: velocity,
                     translation: translation,

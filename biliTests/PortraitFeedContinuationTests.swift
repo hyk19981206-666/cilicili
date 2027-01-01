@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import CoreGraphics
 import Foundation
+import UIKit
 import XCTest
 
 @testable import bili
@@ -1146,7 +1147,14 @@ final class PortraitFeedContinuationTests: XCTestCase {
 
 @MainActor final class FakePagingPresenter: PortraitFeedPagingPresenting {
     var portraitFeedPagingContainerHeight: CGFloat = 800
+    var isHorizontalPageActive = false
     private(set) var streamTransitions: [PortraitFeedStreamTransition] = []
+    private(set) var lastReturnBVID: String?
+    private(set) var lastReturnFrame: UIImage?
+    func portraitFeedPrepareReturn(to video: VideoItem, frame: UIImage?) {
+        lastReturnBVID = video.bvid
+        lastReturnFrame = frame
+    }
     func portraitFeedTransition(_ transition: PortraitFeedStreamTransition) {
         streamTransitions.append(transition)
     }

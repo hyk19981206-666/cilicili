@@ -46,6 +46,29 @@ import UIKit
     private let onOpenDanmakuComposer: () -> Void
     private let playerClipContainerView = UIView()
     private weak var outgoingPortraitPage: UIView?
+    @MainActor private final class HorizontalPage {
+        let direction: PortraitFeedStreamTransition
+        let width: CGFloat
+        let preview: PortraitFeedAlignedCoverView
+        let shade = UIView()
+        let frame: UIImage?
+        let chrome: UIView?
+        let reduceMotion: Bool
+        var animator: UIViewPropertyAnimator?
+        var visibilityLink: CADisplayLink?
+        init(_ direction: PortraitFeedStreamTransition, width: CGFloat, preview: PortraitFeedAlignedCoverView,
+            frame: UIImage?, chrome: UIView?, reduceMotion: Bool) {
+            self.direction = direction
+            self.width = width
+            self.preview = preview
+            self.frame = frame
+            self.chrome = chrome
+            self.reduceMotion = reduceMotion
+        }
+    }
+    private var horizontalPage: HorizontalPage?
+    private var returnChrome: UIView?
+    var isHorizontalPageActive: Bool { horizontalPage != nil }
     private let playerContentContainerView = UIView()
     private let playerFadeCoverView = UIView()
     private var pageColorScheme: ColorScheme?
@@ -1087,6 +1110,8 @@ import UIKit
     }
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override func layoutSubviews() {
+        if let page = horizontalPage, abs(page.width - bounds.width) > 0.5
+            || rotationCoordinator.isTransitioning || isScreenLocked { cancelHorizontalPage() }
         let didReconcileFullscreenFrame = reconcileFullscreenBoundsIfNeeded()
         updatePausedHeaderClipLayout()
         super.layoutSubviews()
@@ -1207,9 +1232,10 @@ import UIKit
             if playerFadeCoverView.center != targetCenter { playerFadeCoverView.center = targetCenter }
             let targetTy: CGFloat = (clampedSlide <= 0.5 ? 0 : -clampedSlide) + portraitFeedPagingOffset
             layoutPortraitFeedNeighbor()
-            let targetTransform: CGAffineTransform =
-                targetTy == 0 ? .identity : CGAffineTransform(translationX: 0, y: targetTy)
-            if abs(playerContentContainerView.transform.ty - targetTy) > 0.01
+            let targetTransform = CGAffineTransform(translationX: 0, y: targetTy)
+            // Y layout is independently owned; never interrupt the horizontal gesture/settle animator.
+            let ownsLiveTransform = horizontalPage == nil
+            if ownsLiveTransform, abs(playerContentContainerView.transform.ty - targetTy) > 0.01
                 || playerContentContainerView.transform.a != 1 || playerContentContainerView.transform.d != 1
             {
                 playerContentContainerView.transform = targetTransform
@@ -1223,6 +1249,7 @@ import UIKit
         }
     }
     func loanContentContainerForFullscreenStage() -> UIView? {
+        cancelHorizontalPage()
         guard !isTornDown, !isTransferredToSystemMiniPlayer else { return nil }
         isContentLoanedToFullscreenStage = true
         if !state.isFullscreenStageLoaned { state.isFullscreenStageLoaned = true }
@@ -1381,6 +1408,8 @@ import UIKit
             preferredFrameInWindow: frameInWindow, preferredWindow: preferredWindow)
     }
     func tearDown() {
+        cancelHorizontalPage()
+        returnChrome = nil
         guard !isTornDown else { return }
         if isContentLoanedToFullscreenStage {
             reclaimContentContainerFromFullscreenStage()
@@ -1424,6 +1453,7 @@ import UIKit
         func revealPlaybackControlsForTesting() { state.requestPlaybackControlsRevealForTesting() }
     #endif
     func setBareSurfaceTransitionActive(_ active: Bool, retainsChromeTree: Bool = false) {
+        if active { cancelHorizontalPage() }
         guard
             state.isBareSurfaceTransitionActive != active
                 || state.retainsChromeDuringBareSurfaceTransition != retainsChromeTree
@@ -1676,8 +1706,12 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
         }
         session.pagingPresenter = self
         let center = NotificationCenter.default
+        center.publisher(for: UIApplication.willResignActiveNotification)
+            .sink { [weak self] _ in self?.cancelHorizontalPage() }
+            .store(in: &cancellables)
         center.publisher(for: UIApplication.didEnterBackgroundNotification)
             .sink { [weak self] _ in
+                self?.cancelHorizontalPage()
                 self?.portraitFeedPagingViews?.clearStandbyPreview()
                 self?.detailViewModel?.clearPortraitFeedStandby()
             }
@@ -1855,9 +1889,144 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
         neighborView.transform = CGAffineTransform(
             translationX: 0, y: cachedNeighborBaseY + targetTy - cachedNeighborLift)
     }
+    private var competingSurfaceHold: Bool {
+        func active(_ view: UIView) -> Bool {
+            if (view.gestureRecognizers ?? []).contains(where: {
+                ($0 is UIPinchGestureRecognizer || $0 is UILongPressGestureRecognizer)
+                    && ($0.state == .began || $0.state == .changed)
+            }) { return true }
+            return view.subviews.contains { active($0) }
+        }
+        return active(overlayHostingController.view)
+    }
+    private func canShowHorizontalPage(_ direction: PortraitFeedStreamTransition) -> Bool {
+        guard !isTornDown, !isContentLoanedToFullscreenStage, !isScreenLocked, !isPortraitFeedPagingInteractive,
+            let model = detailViewModel, model.portraitFeedDetailActions?.permitsInteractiveNavigation() == true,
+            model.allowsPortraitFeedPaging, model.portraitFeed?.canSwitchStream == true else { return false }
+        switch direction {
+        case .enterUploader: return model.canEnterUploaderFeed
+        case .returnToFeed: return model.portraitFeed?.isUploaderSubmissions == true && model.portraitFeedStack.saved != nil
+        }
+    }
+
+    func beginHorizontalPage(_ direction: PortraitFeedStreamTransition) -> Bool {
+        guard horizontalPage == nil, !competingSurfaceHold, canShowHorizontalPage(direction), bounds.width > 0,
+            let model = detailViewModel else { return false }
+        let entering = direction == .enterUploader
+        let saved = model.portraitFeedStack.saved
+        let sameVideo = saved?.video.bvid == model.detail.bvid
+        let image = entering ? state.playerViewModel.makePlaybackTransitionSnapshot()?.image
+            : saved?.frame ?? (sameVideo ? state.playerViewModel.makePlaybackTransitionSnapshot()?.image : nil)
+        let preview = PortraitFeedAlignedCoverView(frame: playerClipContainerView.bounds)
+        preview.video = entering ? model.detail : saved?.video
+        preview.image = image
+        if image == nil {
+            preview.backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(0.72)
+            if entering || sameVideo, let still = surfaceHostView.snapshotView(afterScreenUpdates: false) {
+                still.frame = preview.bounds
+                preview.addSubview(still)
+            }
+        }
+        let chrome = entering ? overlayHostingController.view.snapshotView(afterScreenUpdates: false) : returnChrome
+        if let chrome { chrome.frame = preview.bounds; preview.addSubview(chrome) }
+        preview.isUserInteractionEnabled = false
+        preview.accessibilityElementsHidden = true
+        let page = HorizontalPage(direction, width: bounds.width, preview: preview, frame: image, chrome: chrome,
+            reduceMotion: UIAccessibility.isReduceMotionEnabled || model.portraitFeedTopToolbarModel.reduceMotion)
+        horizontalPage = page
+        let link = CADisplayLink(target: self, selector: #selector(revalidateHorizontalPage(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 10, maximum: 15, preferred: 15)
+        page.visibilityLink = link
+        link.add(to: .main, forMode: .common)
+        playerClipContainerView.insertSubview(preview, belowSubview: playerContentContainerView)
+        if !page.reduceMotion {
+            let shadow = CAGradientLayer()
+            let strip = CGRect(x: 0, y: 0, width: 14, height: bounds.height)
+            shadow.frame = strip
+            shadow.colors = [UIColor.clear.cgColor, UIColor.black.withAlphaComponent(0.32).cgColor]
+            shadow.startPoint = CGPoint(x: 0, y: 0.5)
+            shadow.endPoint = CGPoint(x: 1, y: 0.5)
+            page.shade.frame = strip.offsetBy(dx: -strip.width, dy: 0)
+            page.shade.layer.addSublayer(shadow)
+            page.shade.isUserInteractionEnabled = false
+            playerClipContainerView.insertSubview(page.shade, belowSubview: playerContentContainerView)
+        }
+        UIView.performWithoutAnimation { applyHorizontalPage(page, progress: 0) }
+        return true
+    }
+    private func applyHorizontalPage(_ page: HorizontalPage, progress: CGFloat) {
+        let layers = page.direction.layers(progress: progress, width: page.width, reduceMotion: page.reduceMotion)
+        page.preview.transform = CGAffineTransform(translationX: layers.back, y: 0)
+        page.preview.alpha = layers.backAlpha
+        playerContentContainerView.transform = CGAffineTransform(translationX: layers.front, y: 0)
+        page.shade.transform = CGAffineTransform(translationX: layers.front, y: 0)
+        if page.reduceMotion {
+            playerContentContainerView.alpha = page.direction == .enterUploader ? progress : 1 - progress
+        }
+    }
+    func updateHorizontalPage(_ direction: PortraitFeedStreamTransition, dx: CGFloat) {
+        guard let page = horizontalPage, page.direction == direction, page.animator == nil else { return }
+        guard canShowHorizontalPage(direction) else { cancelHorizontalPage(); return }
+        applyHorizontalPage(page, progress: direction.progress(dx: dx, width: page.width))
+    }
+    func endHorizontalPage(_ direction: PortraitFeedStreamTransition, dx: CGFloat, vx: CGFloat, cancelled: Bool) {
+        guard let page = horizontalPage, page.direction == direction, page.animator == nil else { return }
+        guard canShowHorizontalPage(direction) else { cancelHorizontalPage(); return }
+        let p = direction.progress(dx: dx, width: page.width)
+        let commits = direction.commits(dx: dx, vx: vx, cancelled: cancelled)
+        let end: CGFloat = commits ? 1 : 0
+        applyHorizontalPage(page, progress: p)
+        let duration = page.reduceMotion ? 0.15 : direction.duration(remaining: (end - p) * page.width, speed: vx)
+        let animator = UIViewPropertyAnimator(duration: duration, curve: .easeOut) { [weak self, weak page] in
+            guard let self, let page else { return }
+            self.applyHorizontalPage(page, progress: end)
+        }
+        page.animator = animator
+        animator.addCompletion { [weak self, weak page] position in
+            guard let self, let page, self.horizontalPage === page else { return }
+            let commit = commits && position == .end && self.canShowHorizontalPage(direction)
+            page.animator = nil
+            // Install the destination placeholder and restore the live layer in one UIKit transaction.
+            UIView.performWithoutAnimation {
+                self.cancelHorizontalPage()
+                guard commit, let model = self.detailViewModel else { return }
+                if direction == .enterUploader {
+                    if model.enterUploaderFeed(animated: false, departureFrame: page.frame) {
+                        self.returnChrome = page.chrome
+                        self.revealPortraitFeedControls()
+                    }
+                } else if model.handleUploaderFeedBack(animated: false) {
+                    self.returnChrome = nil
+                    self.revealPortraitFeedControls()
+                }
+            }
+        }
+        animator.startAnimation()
+    }
+    @objc private func revalidateHorizontalPage(_ link: CADisplayLink) {
+        guard let page = horizontalPage else { link.invalidate(); return }
+        if window == nil || !canShowHorizontalPage(page.direction) { cancelHorizontalPage() }
+    }
+    func cancelHorizontalPage() {
+        guard let page = horizontalPage else { return }
+        horizontalPage = nil
+        page.visibilityLink?.invalidate()
+        page.visibilityLink = nil
+        page.animator?.stopAnimation(true)
+        page.animator = nil
+        page.preview.removeFromSuperview()
+        page.shade.removeFromSuperview()
+        UIView.performWithoutAnimation {
+            playerContentContainerView.transform = .identity
+            playerContentContainerView.alpha = 1
+        }
+    }
+
     // Only the outgoing page is a still. The incoming page is the original live surface.
     // Animate layer position additively so vertical paging and layout keep their own transforms.
     func portraitFeedTransition(_ transition: PortraitFeedStreamTransition) {
+        cancelHorizontalPage()
+        returnChrome = nil
         guard !isTornDown, !isContentLoanedToFullscreenStage, bounds.width > 0,
             let chrome = overlayHostingController.view
         else { return }

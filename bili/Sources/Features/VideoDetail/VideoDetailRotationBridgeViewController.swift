@@ -181,11 +181,11 @@ import UIKit
         viewModel.portraitFeedDetailActions = PortraitFeedDetailActions(
             showCoinPicker: onShowCoinPicker, showFavoriteFolders: onShowFavoriteFolders,
             openUploaderSpace: { owner in openVideoOwnerRoute?(owner) },
-            openUploaderSubmissions: { [weak self] in
-                guard let self, self.canNavigateFromPortraitFeed,
-                    self.contentController.viewModel.enterUploaderFeed()
-                else { return }
-                self.contentController.contentModel.activeSurfaceHost?.revealPortraitFeedControls()
+            permitsInteractiveNavigation: { [weak self] in
+                guard let self else { return false }
+                return self.canNavigateFromPortraitFeed && self.presentedViewController == nil
+                    && self.contentController.presentedViewController == nil
+                    && UIApplication.shared.applicationState == .active
             },
             enterPortraitFeed: { [weak self] in
                 guard let self else { return }
@@ -647,6 +647,7 @@ import UIKit
         return false
     }
     override func viewWillDisappear(_ animated: Bool) {
+        contentController.contentModel.activeSurfaceHost?.cancelHorizontalPage()
         super.viewWillDisappear(animated)
         collapsedBarDragController.detach()
         navigationBarTouchPassthrough.end()
@@ -817,6 +818,7 @@ import UIKit
     override func viewWillTransition(to size: CGSize, with transitionCoordinator: UIViewControllerTransitionCoordinator)
     {
         super.viewWillTransition(to: size, with: transitionCoordinator)
+        contentController.contentModel.activeSurfaceHost?.cancelHorizontalPage()
         if fullscreenStage.isActive {
             if size.width <= size.height,
                contentController.contentModel.activeSurfaceHost?.isScreenLocked != true
@@ -1407,7 +1409,7 @@ extension VideoDetailRotationBridgeViewController {
         isPortraitFeedPresentationActive && contentController.viewModel.portraitFeed?.allowsVerticalPaging == true
     }
 
-    // The single-video setting must never expand a paging session beyond the midpoint.
+    // Paging uses direction alone; the single-video route keeps its own swipe-back preference.
     func allowsPortraitBackStart(_ gesture: UIGestureRecognizer, touchX: CGFloat, width: CGFloat) -> Bool {
         guard let navigationController, width > 0, touchX >= 0, touchX <= width else { return false }
         let inBackZone = PlayerPortraitBackMode.navigationPop.accepts(
@@ -1449,6 +1451,7 @@ extension VideoDetailRotationBridgeViewController {
 
     private func portraitFeedAllowsSystemBackGesture(_ gesture: UIGestureRecognizer) -> Bool {
         guard canNavigateFromPortraitFeed else { return false }
+        if isPagingPortraitFeed, contentController.contentModel.activeSurfaceHost?.isHorizontalPageActive == true { return false }
         // Reject both UIKit pop recognizers at touch-down and again at shouldBegin.
         if isUploaderFeed { return gesture === portraitFallbackPan }
         guard (navigationController?.viewControllers.count ?? 0) > 1 else { return false }
@@ -1459,10 +1462,24 @@ extension VideoDetailRotationBridgeViewController {
     }
 
     @objc private func finishPortraitFallback(_ pan: UIPanGestureRecognizer) {
+        let host = contentController.contentModel.activeSurfaceHost
+        let dx = pan.translation(in: nil).x
+        let vx = pan.velocity(in: nil).x
+        if isUploaderFeed || host?.isHorizontalPageActive == true {
+            switch pan.state {
+            case .began:
+                guard portraitFeedAllowsSystemBackGesture(pan), host?.beginHorizontalPage(.returnToFeed) == true else { return }
+                host?.updateHorizontalPage(.returnToFeed, dx: dx)
+            case .changed: host?.updateHorizontalPage(.returnToFeed, dx: dx)
+            case .ended, .cancelled, .failed:
+                host?.endHorizontalPage(.returnToFeed, dx: dx, vx: vx, cancelled: pan.state != .ended)
+            default: break
+            }
+            return
+        }
         guard pan.state == .ended, portraitFeedAllowsSystemBackGesture(pan),
-            !observedSystemBackGestures.contains(where: { $0.state == .began || $0.state == .changed })
-        else { return }
-        commitPortraitFallback(distance: pan.translation(in: nil).x, speed: pan.velocity(in: nil).x)
+            !observedSystemBackGestures.contains(where: { $0.state == .began || $0.state == .changed }) else { return }
+        commitPortraitFallback(distance: dx, speed: vx)
     }
 
     func commitPortraitFallback(distance: CGFloat, speed: CGFloat) {
@@ -1497,6 +1514,11 @@ extension VideoDetailRotationBridgeViewController: UIGestureRecognizerDelegate {
                 guard PlayerPortraitNativeSwipeBackPolicy.shouldBeginPortraitSystemBackGesture(
                     isEdgeBackGesture: false, isContentBackGesture: true, nativeSwipeBackEnabled: true,
                     velocity: velocity, translation: translation)
+                else { return false }
+            } else if isPagingPortraitFeed {
+                let v = max(abs(velocity.x), abs(velocity.y)) >= 10 ? velocity : translation
+                guard v.x > 0, PlayerSurfaceGestureAxisPolicy.portraitFeedAxis(
+                    translation: CGSize(width: v.x, height: v.y), activationDistance: 0) == .horizontal
                 else { return false }
             } else if !PlayerPortraitBackMode.isRightSwipe(velocity: velocity, translation: translation) {
                 return false
