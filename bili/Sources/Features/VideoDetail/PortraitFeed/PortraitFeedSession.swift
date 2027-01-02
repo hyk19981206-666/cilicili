@@ -490,11 +490,21 @@ nonisolated enum PortraitFeedPagingPolicy {
         guard activeStreamSource != source else { return }
         activeStreamSource = source
     }
+    private func recordCurrentImpression() {
+        guard let owner, let video = currentVideo else { return }
+        let store = owner.libraryStore.portraitWatched
+        guard PortraitWatchImpressionPolicy.shouldRecord(
+            allowsVerticalPaging: allowsVerticalPaging, isPresentationActive: isPresentationActive,
+            origin: origin, isVideo: owner.playbackContentMode == .video, isPrivate: store.isPrivate)
+        else { return }
+        store.record(video.bvid, generation: store.generation)
+    }
+
     /// Starts the background work for the first video once the detail page owns the session.
     func activate(owner: VideoDetailViewModel) {
         self.owner = owner
         host = owner
-        owner.stablePlayerViewModel?.portraitWatchOwner = owner
+        recordCurrentImpression()
         guard allowsVerticalPaging else { return }
         if origin.filtersRecommendations {
             watchedSubscription = owner.libraryStore.portraitWatched.$count.sink { [weak self] _ in
@@ -547,7 +557,7 @@ nonisolated enum PortraitFeedPagingPolicy {
         guard !isPresentationActive else { return }
         alignCurrentIndex(with: video)
         isPresentationActive = true
-        owner?.stablePlayerViewModel?.portraitWatchOwner = owner
+        if currentVideo?.bvid == video.bvid { recordCurrentImpression() }
         reconcileWatchedTail()
         automaticEmptyLoads = 0
         lastFailureAt = nil
@@ -562,6 +572,7 @@ nonisolated enum PortraitFeedPagingPolicy {
         else { return }
         pendingAutoAdvanceBVID = nil
         alignCurrentIndex(with: video)
+        recordCurrentImpression()
         preloadNeighbors()
         loadMoreIfNeeded()
     }
@@ -589,10 +600,8 @@ nonisolated enum PortraitFeedPagingPolicy {
         preloadNeighbors()
     }
     /// Ends the portrait presentation: the page becomes a regular detail page and paging stops.
-    func endPresentation(preservingPlayback: Bool = false) {
+    func endPresentation() {
         guard isPresentationActive else { return }
-        owner?.stablePlayerViewModel?.samplePortraitWatch()
-        if !preservingPlayback { owner?.stablePlayerViewModel?.portraitWatch.interrupt() }
         isPresentationActive = false
         pendingUploaderReturn = false
         pendingSubmissionBVID = nil
@@ -751,6 +760,7 @@ nonisolated enum PortraitFeedPagingPolicy {
         reached.insert(video.bvid)
         autoLoadAnchor = nil
         position.index = index
+        recordCurrentImpression()
         host.switchToPortraitFeedVideo(video, startsPlayback: startsPlayback)
         pagingPresenter?.portraitFeedPagingDidSettle(switchedTo: video)
         deferredPostCommitTask?.cancel()

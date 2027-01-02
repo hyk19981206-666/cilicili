@@ -8,8 +8,6 @@ import SwiftUI
 import UIKit
 
 @MainActor final class PlayerStateViewModel: NSObject, ObservableObject {
-    weak var portraitWatchOwner: VideoDetailViewModel?
-    var portraitWatch = WatchedPlaybackTracker()
     let title: String
     let authorName: String?
     let artworkURL: URL?
@@ -63,9 +61,7 @@ import UIKit
     private(set) var canRequestNextTrack = false
     private(set) var canRequestPreviousTrack = false
     @Published var videoPresentationSize: CGSize = .zero
-    @Published var isUserSeeking = false {
-        didSet { if isUserSeeking { portraitWatch.interrupt() } }
-    }
+    @Published var isUserSeeking = false
     @Published var isAwaitingInitialManualPlayback = false
     @Published var isAwaitingRelatedVideoReturnPlayback = false
     @Published private(set) var videoAspectMode: PlayerVideoAspectMode = .fit
@@ -399,8 +395,6 @@ import UIKit
         observe(UIApplication.didBecomeActiveNotification) { $0.setAppInBackgroundForNowPlaying(false) }
     }
     func prepareForAppResignActiveNowPlaying() {
-        if portraitWatchOwner != nil { samplePortraitWatch() }
-        portraitWatch.interrupt()
         guard !isTerminated, !isNativeFullScreenPresented else { return }
         guard ActivePlaybackCoordinator.shared.isActive(self) else { return }
         guard continuesPlaybackInBackground, wantsAutoplay || isPlaying else { return }

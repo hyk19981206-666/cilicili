@@ -393,8 +393,6 @@ extension PlayerStateViewModel {
         pauseForNavigation()
     }
     func stop(reason: PlayerStopReason = .navigation) {
-        if portraitWatchOwner != nil { samplePortraitWatch() }
-        portraitWatch.interrupt()
         setFullscreenScreenLocked(false)
         recoveryTestRunnerStorage?.cancel(reason: "播放页面离开或播放器停止", pausePlayback: false)
         manualResumeRecoveryTiming = nil
@@ -608,7 +606,6 @@ extension PlayerStateViewModel {
         return true
     }
     func seek(to progress: Double) {
-        portraitWatch.interrupt()
         guard !isTerminated else { return }
         guard engine.hasMedia else { return }
         markUserSeekIntent()
@@ -907,7 +904,6 @@ extension PlayerStateViewModel {
         rescheduleTimeObserverIfNeeded(force: true)
     }
     func seek(by interval: TimeInterval) {
-        portraitWatch.interrupt()
         guard !isTerminated else { return }
         guard engine.hasMedia else { return }
         markUserSeekIntent()
@@ -989,7 +985,6 @@ extension PlayerStateViewModel {
     private func performTrackedStartupResumeSeek(
         seekTarget: TimeInterval, reportedTarget: TimeInterval, reason: String, logsInfo: Bool) -> String? {
         let seekStart = CACurrentMediaTime()
-        portraitWatch.interrupt()
         guard let time = engine.seek(toTime: seekTarget) else { return nil }
         let seekElapsed = PlayerMetricsLog.elapsedMilliseconds(since: seekStart)
         updatePlaybackTime(time, force: true, countsAsNaturalPlayback: false)

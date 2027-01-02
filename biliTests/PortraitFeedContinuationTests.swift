@@ -61,6 +61,121 @@ final class PortraitFeedContinuationTests: XCTestCase {
         await waitForLoad(session)
     }
 
+    // MARK: - Current impressions
+
+    @MainActor private func withImpressionOwner(
+        _ verify: @MainActor (VideoDetailViewModel, PortraitWatchedVideoStore) -> Void
+    ) async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let store = PortraitWatchedVideoStore(directory: directory)
+        store.select(mid: nil, guest: true, incognito: false)
+        await store.ready()
+        let library = LibraryStore(userDefaults: defaults, portraitWatched: store)
+        let session = SessionStore(keychain: .inMemory(service: suite))
+        let api = BiliAPIClient(sessionStore: session, libraryStore: library, homeRecommendDiagnosticsStore: .shared)
+        let owner = VideoDetailViewModel(
+            seedVideo: video("A"), api: api, libraryStore: library, sessionStore: session,
+            sponsorBlockService: SponsorBlockService())
+        verify(owner, store)
+        store.flush()
+        await store.ready()
+    }
+
+    @MainActor func testImpressionsOnlyOnActivationAndCommitAndKeepReachedReturnPath() async throws {
+        try await withImpressionOwner { owner, store in
+            let feed = PortraitFeedSession(
+                startVideo: self.video("A"), candidates: self.videos(["A", "B", "A", "C", "B", "D"]),
+                source: nil, providers: [], origin: .homeRecommendation)
+            defer { feed.endPresentation() }
+            XCTAssertTrue(store.ids.isEmpty)
+            feed.activate(owner: owner)
+            XCTAssertEqual(store.ids, ["A"])
+            let host = FakeSessionHost()
+            let presenter = FakePagingPresenter()
+            feed.host = host
+            feed.pagingPresenter = presenter
+            presenter.completesImmediately = false
+            feed.preloadNeighbors()
+            feed.page(.next)
+            XCTAssertEqual(host.preparedCommits, ["B"])
+            XCTAssertEqual(store.ids, ["A"])
+            presenter.finishPending()
+            XCTAssertEqual(store.ids, ["A", "B"])
+            presenter.completesImmediately = true
+            feed.page(.previous)
+            XCTAssertEqual(feed.currentVideo?.bvid, "A")
+            store.record("C", generation: store.generation)
+            feed.host = owner
+            feed.reconcileWatchedTail()
+            feed.host = host
+            XCTAssertEqual(feed.items.map(\.bvid), ["A", "B", "D"])
+            feed.page(.next)
+            XCTAssertEqual(feed.currentVideo?.bvid, "B")
+            XCTAssertFalse(store.ids.contains("D"))
+            store.clear()
+            XCTAssertTrue(store.ids.isEmpty)
+            feed.page(.next)
+            XCTAssertEqual(store.ids, ["D"])
+        }
+    }
+
+    @MainActor func testResumeAndSynchronizeOnlyRecordEligibleCurrentItems() async throws {
+        try await withImpressionOwner { owner, store in
+            for (paging, origin) in [(false, PortraitFeedOrigin.explicitSelection), (true, .dailyPicks)] {
+                let excluded = PortraitFeedSession(
+                    startVideo: self.video("A"), candidates: [], source: nil, providers: [],
+                    allowsVerticalPaging: paging, origin: origin)
+                excluded.activate(owner: owner)
+                excluded.endPresentation()
+                XCTAssertTrue(store.ids.isEmpty)
+            }
+            let feed = PortraitFeedSession(
+                startVideo: self.video("A"), candidates: self.videos(["B", "C", "D"]), source: nil, providers: [])
+            defer { feed.endPresentation() }
+            owner.playbackContentMode = .audioOnly
+            feed.activate(owner: owner)
+            XCTAssertTrue(store.ids.isEmpty)
+            feed.endPresentation()
+            owner.playbackContentMode = .video
+            feed.synchronizeCurrentVideo(self.video("D"))
+            XCTAssertTrue(store.ids.isEmpty)
+            feed.resumePresentation(showing: self.video("B"))
+            XCTAssertEqual(store.ids, ["B"])
+            feed.synchronizeCurrentVideo(self.video("C"))
+            XCTAssertEqual(store.ids, ["B", "C"])
+            store.select(mid: nil, guest: true, incognito: true)
+            feed.synchronizeCurrentVideo(self.video("D"))
+            XCTAssertEqual(feed.currentVideo?.bvid, "D")
+            XCTAssertTrue(store.ids.isEmpty)
+        }
+    }
+
+    @MainActor func testUploaderKeepsWatchedSubmissionsButRecordsOnlyDisplayedVideos() async throws {
+        try await withImpressionOwner { owner, store in
+            store.record("C", generation: store.generation)
+            let feed = PortraitFeedSession(
+                startVideo: self.video("A"), candidates: self.videos(["B", "C", "D"]), source: nil,
+                providers: [], streamKind: .uploaderSubmissions, watchedBVIDs: store.ids)
+            defer { feed.endPresentation() }
+            feed.activate(owner: owner)
+            XCTAssertEqual(store.ids, ["A", "C"])
+            let host = FakeSessionHost()
+            host.watched = store.ids
+            feed.host = host
+            feed.pageWithoutPlayer(.next)
+            XCTAssertEqual(host.switched.first?.bvid, "B")
+            XCTAssertEqual(store.ids, ["A", "B", "C"])
+            XCTAssertEqual(feed.neighbor(.next)?.bvid, "C")
+            XCTAssertEqual(feed.items.map(\.bvid), ["A", "B", "C", "D"])
+        }
+    }
+
     // MARK: - Detail page entry
 
     @MainActor func testDetailPageWithSixRelatedKeepsLoadingRelatedThenRecommendations() async {

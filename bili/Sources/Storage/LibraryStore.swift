@@ -277,7 +277,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     let playbackState: LibraryPlaybackState
     let overlayState: LibraryPlaybackOverlayState
     let contentFilterState: LibraryContentFilterState
-    let portraitWatched = PortraitWatchedVideoStore()
+    let portraitWatched: PortraitWatchedVideoStore
     var portraitRecommendationExclusions: Set<String> {
         portraitFeedSkipWatchedEnabled ? portraitWatched.ids : []
     }
@@ -340,7 +340,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     var probeSnapshotLoadTask: Task<Void, Never>?
     var didSkipColdLaunchMigrationOnInit = false
 
-    init(userDefaults: UserDefaults = .standard) {
+    init(userDefaults: UserDefaults = .standard, portraitWatched: PortraitWatchedVideoStore? = nil) {
+        self.portraitWatched = portraitWatched ?? PortraitWatchedVideoStore()
         let appearance = LibraryAppearanceState()
         let navigation = LibraryNavigationState()
         let playback = LibraryPlaybackState()

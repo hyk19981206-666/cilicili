@@ -102,7 +102,7 @@ extension VideoDetailViewModel {
         playbackCompletionTask = nil
         playbackCompletionTaskToken = nil
         clearPortraitFeedStandby()
-        old.endPresentation(preservingPlayback: true)
+        old.endPresentation()
         new.pagingPresenter = old.pagingPresenter
         old.pagingPresenter = nil
         portraitFeed = new
@@ -150,7 +150,6 @@ extension VideoDetailViewModel {
     }
     func preparePortraitFeedCommit(to video: VideoItem) {
         guard allowsPortraitFeedPaging, video.bvid != detail.bvid else { return }
-        stablePlayerViewModel?.samplePortraitWatch()
         let api = self.api
         let preferredQuality = libraryStore.effectivePreferredVideoQuality
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
@@ -247,7 +246,6 @@ extension VideoDetailViewModel {
         _ video: VideoItem, startsPlayback: Bool, restoring saved: PortraitFeedStack.ReturnPoint?
     ) {
         guard allowsPortraitFeedPaging, !VideoListenQueueBuilder.representsSameVideo(video, detail) else { return }
-        stablePlayerViewModel?.samplePortraitWatch()
         if portraitFeedStack.saved?.video.bvid == detail.bvid, portraitFeedStack.saved?.frame == nil {
             _ = capturePortraitFeedDepartureFrame()
         }

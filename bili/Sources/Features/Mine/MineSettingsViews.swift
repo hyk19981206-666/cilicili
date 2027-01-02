@@ -1571,7 +1571,7 @@ private struct PortraitWatchedSettings: View {
         )) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("跳过已看视频")
-                Text("竖屏实际播放满 3 秒后，后续推荐流不再重复出现；不影响主动点播、回滑和 UP 主投稿。")
+                Text("竖屏刷到即自动标记，后续推荐流不再重复出现；不影响主动点播、回滑和 UP 主投稿。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

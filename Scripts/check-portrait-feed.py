@@ -15,7 +15,7 @@ if parse:
 project = (root / "bili.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
 errors = []
 for key, value, count in [
-    ("CURRENT_PROJECT_VERSION", "1374", 6), ("MARKETING_VERSION", "2.3.2", 6),
+    ("CURRENT_PROJECT_VERSION", "1375", 6), ("MARKETING_VERSION", "2.3.2", 6),
     ("SWIFT_VERSION", "5.0", 6), ("SWIFT_STRICT_CONCURRENCY", "complete", 6),
     ("IPHONEOS_DEPLOYMENT_TARGET", "26.1", 6),
     ("SWIFT_DEFAULT_ACTOR_ISOLATION", "MainActor", 2),
